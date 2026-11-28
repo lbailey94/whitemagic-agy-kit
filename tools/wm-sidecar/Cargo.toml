@@ -1,0 +1,17 @@
+[package]
+name = "wm-sidecar"
+version = "4.8.0"
+edition = "2024"
+description = "Native Rust loopback telemetry, live cockpit, CPR bus & CUA stream sidecar (~3MB RSS, <10ms /api/status)"
+
+[dependencies]
+base64 = "0.22"
+hmac = "0.12"
+serde_json = "1.0"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

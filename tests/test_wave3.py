@@ -3106,6 +3106,119 @@ def test_v480_harness_preflight_budget_sim_and_sidecar():
             sc_proc.wait(timeout=4)
 
 
+def test_v490_phase12_native_rust_ocria_sim_and_sidecar():
+    print("\n18. v4.9.0 Phase 1 & 2 Native Rust Binaries (wm-sim, wm-sidecar, wm-ocria):")
+    import hmac, hashlib, urllib.request
+    sim_rs = KIT / "tools" / "wm-sim" / "target" / "release" / "wm-sim"
+    if not sim_rs.is_file():
+        sim_rs = Path.home() / ".local" / "bin" / "wm-sim"
+    sc_rs = KIT / "tools" / "wm-sidecar" / "target" / "release" / "wm-sidecar"
+    if not sc_rs.is_file():
+        sc_rs = Path.home() / ".local" / "bin" / "wm-sidecar"
+    ocr_rs = KIT / "tools" / "wm-ocria" / "target" / "release" / "wm-ocria"
+    if not ocr_rs.is_file():
+        ocr_rs = Path.home() / ".local" / "bin" / "wm-ocria"
+
+    with tempfile.TemporaryDirectory(prefix="wm_v490_") as td:
+        td_path = Path(td)
+        ledger = td_path / "sim_ledger.jsonl"
+        env_s = {**os.environ, "WM_SIM_LEDGER": str(ledger)}
+
+        # 18a) Native Rust wm-sim log + tokenized query + list + scope-plugins parity
+        r1 = subprocess.run(
+            [
+                str(sim_rs), "log",
+                "--domain", "harness", "--group", "rust-sim-v49", "--target", "tools/wm-sim",
+                "--rationale", "Port wm-sim to native Rust",
+                "--predicted", "Sub-10ms query", "--observed", "6ms query parity",
+                "--probe-diff", "py-121ms-vs-rs-6ms",
+                "--downstream", "4.0", "--p-err", "0.5", "--checkability", "1.0", "--cost", "1.0",
+            ],
+            capture_output=True, text=True, env=env_s, timeout=5,
+        )
+        rq = subprocess.run([str(sim_rs), "query", "harness rust-sim", "--json"], capture_output=True, text=True, env=env_s, timeout=5)
+        jq = json.loads(rq.stdout) if rq.returncode == 0 else {}
+        rls = subprocess.run([str(sim_rs), "list", "--json"], capture_output=True, text=True, env=env_s, timeout=5)
+        jls = json.loads(rls.stdout) if rls.returncode == 0 else {}
+        check(
+            "Rust wm-sim log/query/list/priority/probe_diff parity PASS",
+            r1.returncode == 0 and "priority=2" in r1.stdout
+            and jq.get("total_matched") == 1
+            and jq["entries"][0].get("probe_diff") == "py-121ms-vs-rs-6ms"
+            and jls.get("total_matched") == 1,
+            f"r1={r1.stdout!r} jq={jq}",
+        )
+
+        # 18b) Native Rust wm-sidecar full API, CUA, and HMAC-SHA256 receipt round-trip
+        hmac_key = "test-v490-secret-key"
+        sc_env = {
+            **os.environ,
+            "WM_SIM_LEDGER": str(ledger),
+            "WM_SIDECAR_SKIP_BRIDGE_PROBE": "1",
+            "WM_HANDOFF_CACHE_DIR": str(td_path / "sc_cache"),
+            "WM_CPR_HMAC_KEY": hmac_key,
+        }
+        proc = subprocess.Popen([str(sc_rs), "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=sc_env, text=True)
+        try:
+            disc_f = td_path / "sc_cache" / "sidecar.json"
+            port = 0
+            for _ in range(60):
+                if disc_f.is_file():
+                    try:
+                        port = int(json.loads(disc_f.read_text(encoding="utf-8")).get("port") or 0)
+                        if port > 0:
+                            break
+                    except Exception:
+                        pass
+                time.sleep(0.02)
+            base = f"http://127.0.0.1:{port}"
+            hz = json.loads(urllib.request.urlopen(f"{base}/healthz", timeout=3).read())
+            st = json.loads(urllib.request.urlopen(f"{base}/api/status", timeout=3).read())
+            html = urllib.request.urlopen(f"{base}/", timeout=3).read().decode("utf-8", errors="replace")
+            # CUA reset + steer + stop
+            req_r = urllib.request.Request(f"{base}/api/cua/reset", data=json.dumps({"label": "rust-cua-test", "active": True}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            cua_r = json.loads(urllib.request.urlopen(req_r, timeout=3).read())
+            req_st = urllib.request.Request(f"{base}/api/cua/steer", data=json.dumps({"kind": "waypoint", "x": 120, "y": 240}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            steer_r = json.loads(urllib.request.urlopen(req_st, timeout=3).read())
+            # Valid HMAC receipt
+            core = {"schema": "mandala-cpr-pointer/0.5", "bundle_sha256": "abc123def456", "conv_id": "v490"}
+            canon = json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            sig = hmac.new(hmac_key.encode(), canon, hashlib.sha256).hexdigest()
+            good_rec = {**core, "hmac_sha256": f"hmac-sha256:{sig}"}
+            req_ok = urllib.request.Request(f"{base}/api/receipt", data=json.dumps(good_rec).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            rec_ok = json.loads(urllib.request.urlopen(req_ok, timeout=3).read())
+            # Tampered HMAC must be rejected 400
+            bad_rec = {**core, "hmac_sha256": "hmac-sha256:000000"}
+            bad_status = 0
+            try:
+                urllib.request.urlopen(urllib.request.Request(f"{base}/api/receipt", data=json.dumps(bad_rec).encode(), headers={"Content-Type": "application/json"}, method="POST"), timeout=3)
+            except urllib.error.HTTPError as e:
+                bad_status = e.code
+            check(
+                "Rust wm-sidecar serves /healthz, /, /api/status, CUA endpoints & verifies HMAC-SHA256 receipts",
+                hz.get("engine") == "wm-sidecar-rust"
+                and st.get("engine") == "wm-sidecar-rust"
+                and (st.get("sim") or {}).get("experiments") == 1
+                and "WhiteMagic AGY Telemetry" in html
+                and cua_r.get("label") == "rust-cua-test"
+                and steer_r.get("steer_seq") == 1
+                and rec_ok.get("ok") is True
+                and bad_status == 400,
+                f"hz={hz} rec_ok={rec_ok} bad={bad_status}",
+            )
+        finally:
+            proc.terminate()
+            proc.wait(timeout=3)
+
+        # 18c) Native Rust wm-ocria binary exists & responds cleanly
+        r_ocr = subprocess.run([str(ocr_rs), "--help"], capture_output=True, text=True, timeout=5)
+        check(
+            "Rust wm-ocria binary executable & exposes --worker CLI",
+            r_ocr.returncode == 0 and "--worker" in r_ocr.stdout,
+            f"rc={r_ocr.returncode}",
+        )
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="agy_hook_state_") as state_td:
         os.environ["WM_HOOK_STATE_DIR"] = state_td
@@ -3127,7 +3240,8 @@ def main():
         test_c2_grimoire_profiles_mandala_exec_and_sidecar_telemetry()
         test_v470_ultra_efficiency_cockpit_neon_and_spool()
         test_v480_harness_preflight_budget_sim_and_sidecar()
-    print(f"\n=== Wave 3/4/v4.8.0 Test Summary: {PASS} passed, {FAIL} failed ===")
+        test_v490_phase12_native_rust_ocria_sim_and_sidecar()
+    print(f"\n=== Wave 3/4/v4.9.0 Test Summary: {PASS} passed, {FAIL} failed ===")
     sys.exit(0 if FAIL == 0 else 1)
 
 

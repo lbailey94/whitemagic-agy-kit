@@ -128,18 +128,38 @@ fi
 if [ "$(uname -s)" = "Darwin" ] && [ ! -e "${LOCAL_BIN}/cursor" ] && [ -x "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" ]; then
     ln -sf "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" "${LOCAL_BIN}/cursor"
 fi
-echo "=== 1. Building Rust binaries: wm-squeeze, wm-codegraph & Safe-Rust muninn-engine ==="
+echo "=== 1. Building Rust binaries: wm-squeeze, wm-codegraph, wm-sim, wm-sidecar, wm-ocria & muninn-engine ==="
+BUILT_RUST_SIM=0
 if [ "${WM_SKIP_CARGO:-0}" -eq 1 ]; then
     echo "Skipping Cargo build (WM_SKIP_CARGO=1)"
 elif command -v cargo >/dev/null 2>&1; then
     SQ_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-squeeze/target}"
     CG_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-codegraph/target}"
+    SIM_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-sim/target}"
+    SC_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-sidecar/target}"
+    OCR_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-ocria/target}"
     TRI_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-tricameral-engine/target}"
     cargo build --release --manifest-path "${KIT_DIR}/tools/wm-squeeze/Cargo.toml"
     install_bin "${SQ_TARGET}/release/wm-squeeze" "${LOCAL_BIN}/wm-squeeze"
     cargo build --release --manifest-path "${KIT_DIR}/tools/wm-codegraph/Cargo.toml"
     install_bin "${CG_TARGET}/release/wm-codegraph" "${LOCAL_BIN}/wm-codegraph"
-    echo "Installed ${LOCAL_BIN}/wm-squeeze & ${LOCAL_BIN}/wm-codegraph"
+    if [ -f "${KIT_DIR}/tools/wm-sim/Cargo.toml" ]; then
+        if cargo build --release --manifest-path "${KIT_DIR}/tools/wm-sim/Cargo.toml"; then
+            install_bin "${SIM_TARGET}/release/wm-sim" "${LOCAL_BIN}/wm-sim"
+            BUILT_RUST_SIM=1
+        fi
+    fi
+    if [ -f "${KIT_DIR}/tools/wm-sidecar/Cargo.toml" ]; then
+        if cargo build --release --manifest-path "${KIT_DIR}/tools/wm-sidecar/Cargo.toml"; then
+            install_bin "${SC_TARGET}/release/wm-sidecar" "${LOCAL_BIN}/wm-sidecar"
+        fi
+    fi
+    if [ -f "${KIT_DIR}/tools/wm-ocria/Cargo.toml" ]; then
+        if cargo build --release --manifest-path "${KIT_DIR}/tools/wm-ocria/Cargo.toml"; then
+            install_bin "${OCR_TARGET}/release/wm-ocria" "${LOCAL_BIN}/wm-ocria"
+        fi
+    fi
+    echo "Installed ${LOCAL_BIN}/wm-squeeze, wm-codegraph, wm-sim, wm-sidecar & wm-ocria"
     if [ "$SKIP_TRICAMERAL_ENGINE" -eq 0 ] && [ -f "${KIT_DIR}/tools/wm-tricameral-engine/Cargo.toml" ]; then
         if cargo build --release --manifest-path "${KIT_DIR}/tools/wm-tricameral-engine/Cargo.toml"; then
             install_bin "${TRI_TARGET}/release/muninn-engine" "${LOCAL_BIN}/muninn-engine"
@@ -344,6 +364,18 @@ if servers:
     out = target_plugin / "mcp_config.json"
     out.write_text(json.dumps({"mcpServers": servers}, indent=2) + "\n", encoding="utf-8")
     print(f"Wired eager plugin MCPs in {out}: {list(servers.keys())}")
+
+rs_sidecar = local_bin / "wm-sidecar"
+sc_json = target_plugin / "sidecars" / "wm-sidecar" / "sidecar.json"
+if rs_sidecar.is_file() and sc_json.is_file():
+    try:
+        sc_cfg = json.loads(sc_json.read_text(encoding="utf-8"))
+        sc_cfg["command"] = str(rs_sidecar)
+        sc_cfg["args"] = []
+        sc_json.write_text(json.dumps(sc_cfg, indent=2) + "\n", encoding="utf-8")
+        print(f"Wired native Rust wm-sidecar in {sc_json}")
+    except Exception:
+        pass
 PY
 
     # Migrate away from legacy global hooks.json to prevent double-firing with native plugin hooks
@@ -400,6 +432,9 @@ fi # end HAS_AGY plugin install
 
 echo "=== 5. Installing portable CLI tools & model manifest ==="
 for tool in wm-sim agy-bench agy-mode agy-token-audit wm-local-digest wm-dream wm-handoff wm-reset wm-cpr-bridge wm-models wm-huginn wm-muninn wm-tricameral wm-tricameral-mcp wm-grok-swarm wm-grok-fleet wm-grok-mcp wm-vps wm-triage; do
+    if [ "$tool" = "wm-sim" ] && [ "${BUILT_RUST_SIM:-0}" -eq 1 ]; then
+        continue
+    fi
     if [ -f "${KIT_DIR}/bin/${tool}" ]; then
         install_bin "${KIT_DIR}/bin/${tool}" "${LOCAL_BIN}/${tool}"
     fi

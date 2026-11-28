@@ -1,6 +1,9 @@
 tools/wm-squeeze/target/
 tools/wm-codegraph/target/
 tools/wm-tricameral-engine/target/
+tools/wm-ocria/target/
+tools/wm-sim/target/
+tools/wm-sidecar/target/
 tools/agy-turbo-mcp/node_modules/
 tools/agy-turbo-mcp/.tmp/
 *.tm7b

@@ -1,0 +1,19 @@
+[package]
+name = "wm-ocria"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-token native Rust CPU OCR worker for OCRia-nano-1 (ort load-dynamic, AVX2/NEON)"
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic", "ndarray"] }
+ndarray = "0.16"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

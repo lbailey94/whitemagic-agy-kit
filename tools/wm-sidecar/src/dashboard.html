@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WhiteMagic AGY Telemetry</title>
+<style>
+  :root { color-scheme: dark; --bg: #0e1116; --card: #161b22; --bd: #2a313c; --fg: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950; --warn: #d29922; --bad: #f85149; --purple: #bc8cff; }
+  body { margin: 0; padding: 12px; font: 12.5px/1.42 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--fg); }
+  h1 { margin: 0 0 10px; font-size: 14.5px; display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+  .pill { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--bd); color: var(--ok); font-weight: 600; }
+  .pill.amber { color: var(--warn); border-color: var(--warn); }
+  .pill.red { color: var(--bad); border-color: var(--bad); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 7px; margin-bottom: 10px; }
+  .card { background: var(--card); border: 1px solid var(--bd); border-radius: 8px; padding: 9px 10px; margin-bottom: 9px; }
+  .kpi-lbl { font-size: 10.5px; color: var(--muted); }
+  .kpi-val { font-size: 15px; font-weight: 600; margin-top: 2px; }
+  .kpi-sub { font-size: 10.5px; color: var(--muted); margin-top: 1px; }
+  h2 { margin: 0 0 7px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); display: flex; justify-content: space-between; align-items: center; }
+  .meter-track { width: 100%; height: 8px; background: #0d1117; border: 1px solid var(--bd); border-radius: 999px; overflow: hidden; margin: 6px 0 4px; }
+  .meter-fill { height: 100%; width: 0%; background: var(--ok); transition: width 0.25s ease, background 0.25s ease; }
+  .meter-fill.amber { background: var(--warn); }
+  .meter-fill.red, .meter-fill.cliff { background: var(--bad); }
+  .stack-bar { display: flex; height: 7px; width: 100%; border-radius: 999px; overflow: hidden; background: #0d1117; border: 1px solid var(--bd); margin-bottom: 7px; }
+  .seg-flips { background: var(--bad); }
+  .seg-ttl { background: var(--warn); }
+  .seg-warm { background: var(--ok); }
+  .seg-cmp { background: var(--purple); }
+  .seg-t0 { background: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  th, td { text-align: left; padding: 4px 5px; border-top: 1px solid var(--bd); }
+  th { color: var(--muted); font-weight: 600; border-top: 0; font-size: 10.5px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { padding: 5px 0; border-top: 1px solid var(--bd); font-size: 11.5px; }
+  li:first-child { border-top: 0; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; background: #0d1117; padding: 1px 4px; border-radius: 4px; }
+  .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+  button { background: #1f6feb; color: #fff; border: 0; border-radius: 6px; padding: 5px 9px; font-size: 11.5px; cursor: pointer; font-weight: 500; }
+  button:hover { background: #388bfd; }
+  button.sec { background: #21262d; color: var(--fg); border: 1px solid var(--bd); }
+  button.sec:hover { background: #30363d; }
+  input[type="text"], textarea { width: 100%; box-sizing: border-box; background: #0d1117; color: var(--fg); border: 1px solid var(--bd); border-radius: 6px; padding: 5px 7px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; margin-bottom: 6px; }
+  label.chk { font-size: 11.5px; color: var(--muted); display: inline-flex; align-items: center; gap: 4px; }
+  pre.out { margin: 5px 0 0; font-size: 11px; color: var(--muted); white-space: pre-wrap; word-break: break-word; max-height: 160px; overflow-y: auto; background: #0d1117; padding: 6px; border-radius: 6px; border: 1px solid var(--bd); display: none; }
+  pre.out.show { display: block; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 4px; background: var(--ok); }
+  .dot.amber { background: var(--warn); }
+  .dot.red { background: var(--bad); }
+</style>
+</head>
+<body>
+  <h1>
+    <span>WhiteMagic AGY Telemetry</span>
+    <span><span id="ttl-pill" class="pill">TTL -</span> <span id="ver-pill" class="pill">v4.7.0</span></span>
+  </h1>
+
+  <div class="card">
+    <h2>
+      <span>Live Context Meter (<span id="live-model">idle</span>)</span>
+      <span id="live-zone-pill" class="pill">green</span>
+    </h2>
+    <div class="row" style="justify-content:space-between;margin-bottom:2px;">
+      <strong id="live-ctx-main">0k / 120k tok</strong>
+      <span id="live-meta" style="font-size:11px;color:var(--muted);">hit -% · +0k unc · 0 flips</span>
+    </div>
+    <div class="meter-track"><div id="live-meter" class="meter-fill"></div></div>
+    <div class="row" style="justify-content:space-between;margin-bottom:0;font-size:11px;color:var(--muted);">
+      <span id="live-conv">No active transcript</span>
+      <span id="live-ttl-detail">Neon TTL: -</span>
+    </div>
+  </div>
+
+  <div class="card" id="cua-card">
+    <h2>
+      <span>Live Computer-Use Stream (0-Token)</span>
+      <span id="cua-pill" class="pill">idle</span>
+    </h2>
+    <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+      <span id="cua-meta" style="font-size:11px;color:var(--muted);">No active CDP stream</span>
+      <div class="row" style="margin-bottom:0;">
+        <button id="btn-cua-pause" class="sec" type="button">Pause</button>
+        <button id="btn-cua-stop" type="button" style="background:#da3633;">STOP CUA</button>
+        <button id="btn-cua-reset" class="sec" type="button">Reset</button>
+      </div>
+    </div>
+    <div class="row" style="justify-content:space-between;margin-bottom:4px;font-size:11px;color:var(--muted);">
+      <span id="cua-telem">Crystal: -</span>
+      <span id="cua-coord">Click stream to inspect/steer (0 tok)</span>
+    </div>
+    <img id="cua-stream" alt="Live CUA Stream" style="width:100%;max-height:360px;object-fit:contain;border-radius:6px;background:#0d1117;border:1px solid var(--bd);display:none;cursor:crosshair;">
+  </div>
+
+  <div class="card">
+    <h2><span>Quick Actions (Zero-LLM)</span><span id="spool-badge" style="color:var(--accent);">spool: 0 pending</span></h2>
+    <div class="row">
+      <button id="btn-handoff" type="button">Crystallize &amp; Copy Handoff (&lt;=150 tok)</button>
+      <button id="btn-compact" class="sec" type="button">Copy /compact</button>
+      <button id="btn-audit-t0" class="sec" type="button">Audit Turn-0 Bloat</button>
+      <button id="btn-flush-spool" class="sec" type="button">Flush Spool</button>
+    </div>
+    <pre id="action-out" class="out"></pre>
+  </div>
+
+  <div class="card">
+    <h2><span>WhiteMagic Memory Recall (Zero-LLM · Read-Only)</span><span id="recall-meta" style="color:var(--muted);">wm3 --readonly</span></h2>
+    <form id="form-recall" class="row" style="margin-bottom:4px;" toolname="wm_sidecar_recall" tooldescription="Zero-LLM-token read-only WhiteMagic Gen3 and crystal spool memory recall.">
+      <input id="recall-q" name="query" type="text" placeholder="Search Gen3 memories &amp; local crystal spool..." style="flex:1;margin-bottom:0;">
+      <button id="btn-recall" type="submit">Recall</button>
+    </form>
+    <ul id="list-recall"></ul>
+  </div>
+
+  <div class="card">
+    <h2><span>Uncached Burn Decomposition</span><span id="bd-total" style="color:var(--muted);">-</span></h2>
+    <div id="bd-bar" class="stack-bar"></div>
+    <table>
+      <thead><tr><th>Bucket</th><th class="num">Turns</th><th class="num">Uncached</th><th class="num">Share</th><th class="num">Avg/Turn</th></tr></thead>
+      <tbody id="tbl-breakdown"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2><span>Active Sessions &amp; Swarm Workers</span><span id="worker-count" style="color:var(--muted);">0</span></h2>
+    <table>
+      <thead><tr><th>Worker</th><th>Model</th><th class="num">Ctx</th><th class="num">Hit%</th><th class="num">Unc</th><th class="num">Idle</th></tr></thead>
+      <tbody id="tbl-workers"></tbody>
+    </table>
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="kpi-lbl">Avg Cache Hit</div><div class="kpi-val" id="kpi-hit">-</div></div>
+    <div class="card"><div class="kpi-lbl">Recent Flips</div><div class="kpi-val" id="kpi-flips">-</div></div>
+    <div class="card"><div class="kpi-lbl">Squeeze Saved</div><div class="kpi-val" id="kpi-sq">-</div></div>
+    <div class="card"><div class="kpi-lbl">Ready Crystals</div><div class="kpi-val" id="kpi-crys">-</div></div>
+  </div>
+
+  <div class="card"><h2>Adaptive Grimoire &amp; wm_fast</h2><div id="grimoire-line">Not detected</div></div>
+  <div class="card"><h2>Ready Handoff Crystals (wm-reset)</h2><ul id="list-crystals"></ul></div>
+  <div class="card"><h2>Recent CPR Ledger (wm-receipt/1.2)</h2><ul id="list-receipts"></ul></div>
+  <div class="card"><h2>Recent Turn Telemetry</h2><ul id="list-stops"></ul></div>
+
+  <div class="card">
+    <h2>WebMCP Interactive Controls</h2>
+    <div class="row">
+      <form id="form-status" toolname="wm_sidecar_status" tooldescription="Refresh telemetry, cache warmth, squeeze savings, and ready handoff crystals." toolautosubmit>
+        <button id="btn-refresh" type="submit">Refresh Telemetry</button>
+      </form>
+      <a href="/api/webmcp" style="font-size:11px;color:var(--accent);text-decoration:none;">/api/webmcp</a>
+    </div>
+    <form id="form-verify" method="post" action="/api/receipt" toolname="wm_sidecar_verify_receipt" tooldescription="Verify and optionally record a CPR wm-receipt/1.2 JSON payload.">
+      <textarea id="receipt-input" name="receipt_json" rows="2" placeholder='{"schema":"wm-receipt/1.2",...}'></textarea>
+      <div class="row">
+        <label class="chk"><input id="verify-dry" type="checkbox" name="dry_run"> Dry-run verify only</label>
+        <button id="btn-verify" type="submit">Verify Receipt</button>
+      </div>
+    </form>
+    <pre id="verify-out" class="out"></pre>
+  </div>
+<script>
+let lastTurnEpoch = null;
+
+function fmtTok(n) {
+  n = Number(n || 0);
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+  if (n >= 1000) return (n / 1000).toFixed(1) + "k";
+  return String(Math.round(n));
+}
+function fmtAge(sec) {
+  sec = Math.max(0, Math.floor(Number(sec || 0)));
+  if (sec < 60) return sec + "s";
+  if (sec < 3600) return Math.floor(sec / 60) + "m" + (sec % 60) + "s";
+  return Math.floor(sec / 3600) + "h" + Math.floor((sec % 3600) / 60) + "m";
+}
+function setList(el, items, emptyText, renderFn) {
+  while (el.firstChild) el.removeChild(el.firstChild);
+  if (!items || items.length === 0) {
+    const li = document.createElement("li");
+    li.textContent = emptyText;
+    el.appendChild(li);
+    return;
+  }
+  for (const item of items) el.appendChild(renderFn(item));
+}
+function showActionOut(text) {
+  const el = document.getElementById("action-out");
+  el.textContent = text;
+  el.classList.add("show");
+}
+async function copyText(txt) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+function tickTtl() {
+  if (!lastTurnEpoch) return;
+  const idle = Math.max(0, Math.floor(Date.now() / 1000 - lastTurnEpoch));
+  const pill = document.getElementById("ttl-pill");
+  const det = document.getElementById("live-ttl-detail");
+  let state = "warm", ret = "97.8%", cls = "pill";
+  if (idle <= 15) { state = "warm"; ret = "97.8%"; cls = "pill"; }
+  else if (idle <= 30) { state = "warm"; ret = "96.1%"; cls = "pill"; }
+  else if (idle <= 60) { state = "cooling"; ret = "90.2%"; cls = "pill amber"; }
+  else if (idle <= 180) { state = "cold"; ret = "84.7%"; cls = "pill red"; }
+  else { state = "cold"; ret = "51.8%"; cls = "pill red"; }
+  pill.className = cls;
+  pill.textContent = "TTL " + fmtAge(idle) + " (" + state + ")";
+  det.textContent = "Neon TTL: " + fmtAge(idle) + " · " + state + " (~" + ret + " keep)";
+}
+function renderBreakdown(active) {
+  const bar = document.getElementById("bd-bar");
+  const tbody = document.getElementById("tbl-breakdown");
+  while (bar.firstChild) bar.removeChild(bar.firstChild);
+  while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+  if (!active || !active.breakdown) {
+    document.getElementById("bd-total").textContent = "No turns yet";
+    return;
+  }
+  const bd = active.breakdown;
+  document.getElementById("bd-total").textContent = fmtTok(active.tot_uncached) + " unc / " + active.turns + " turns";
+  const rows = [
+    ["flips", "Flips", "seg-flips"],
+    ["ttl_expiries", "TTL Expiries", "seg-ttl"],
+    ["warm_work", "Warm Work", "seg-warm"],
+    ["compactions_partial", "Partial/Compactions", "seg-cmp"],
+    ["turn_0", "Turn-0", "seg-t0"],
+  ];
+  for (const [key, lbl, segCls] of rows) {
+    const b = bd[key] || { turns: 0, tokens: 0, pct: 0, avg_per_turn: 0 };
+    if (b.pct > 0) {
+      const seg = document.createElement("div");
+      seg.className = segCls;
+      seg.style.width = b.pct + "%";
+      seg.title = lbl + ": " + fmtTok(b.tokens) + " (" + b.pct + "%)";
+      bar.appendChild(seg);
+    }
+    const tr = document.createElement("tr");
+    for (const [val, isNum] of [[lbl, false], [String(b.turns), true], [fmtTok(b.tokens), true], [b.pct + "%", true], [fmtTok(b.avg_per_turn), true]]) {
+      const td = document.createElement("td");
+      if (isNum) td.className = "num";
+      td.textContent = val;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+}
+function renderWorkers(workers) {
+  const tbody = document.getElementById("tbl-workers");
+  while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+  document.getElementById("worker-count").textContent = String((workers || []).length);
+  if (!workers || workers.length === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.textContent = "No active sessions or swarm workers detected.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const w of workers) {
+    const tr = document.createElement("tr");
+    const nameTd = document.createElement("td");
+    const dot = document.createElement("span");
+    dot.className = "dot" + (w.status === "idle" ? " amber" : (w.status === "cold" ? " red" : ""));
+    nameTd.appendChild(dot);
+    nameTd.appendChild(document.createTextNode(w.name || w.conv_id || "?"));
+    tr.appendChild(nameTd);
+    const shortM = String(w.model || "?").replace("gemini-4-", "").replace("-xhigh", " xh");
+    for (const [val, isNum] of [
+      [shortM, false],
+      [fmtTok(w.last_ctx), true],
+      [w.hit_pct !== null && w.hit_pct !== undefined ? w.hit_pct + "%" : "-", true],
+      [fmtTok(w.tot_uncached), true],
+      [fmtAge(w.idle_sec), true],
+    ]) {
+      const td = document.createElement("td");
+      if (isNum) td.className = "num";
+      td.textContent = val;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+}
+async function refresh() {
+  try {
+    const res = await fetch("/api/status", { cache: "no-store" });
+    if (!res.ok) return;
+    const d = await res.json();
+    document.getElementById("ver-pill").textContent = "v" + (d.version || "4.7.0");
+    document.getElementById("kpi-hit").textContent = d.telemetry.avg_hit_pct !== null ? d.telemetry.avg_hit_pct + "%" : "-";
+    document.getElementById("kpi-flips").textContent = String(d.telemetry.recent_flips || 0);
+    document.getElementById("kpi-sq").textContent = Math.round((d.wm_squeeze.saved_bytes || 0) / 1024) + " KB";
+    document.getElementById("kpi-crys").textContent = String((d.crystals || []).length);
+
+    const sp = d.spool || {};
+    document.getElementById("spool-badge").textContent = "spool: " + (sp.pending_count || 0) + " pending · " + (sp.flushed_count || 0) + " flushed";
+
+    const live = d.live || {};
+    const act = live.active;
+    if (act) {
+      lastTurnEpoch = act.last_turn_epoch || null;
+      document.getElementById("live-model").textContent = act.model || "unknown";
+      const zpill = document.getElementById("live-zone-pill");
+      zpill.textContent = act.ctx_zone === "cliff" ? "200k CLIFF" : act.ctx_zone;
+      zpill.className = "pill" + (act.ctx_zone === "amber" ? " amber" : (act.ctx_zone === "red" || act.ctx_zone === "cliff" ? " red" : ""));
+      const targetLbl = act.is_neon ? "120k Neon" : "200k";
+      document.getElementById("live-ctx-main").textContent = fmtTok(act.last_ctx) + " / " + targetLbl + " (" + act.ctx_pct + "%)";
+      document.getElementById("live-meta").textContent = "hit " + (act.last_hit_pct ?? "-") + "% · +" + fmtTok(act.last_uncached_delta) + " unc · " + (act.flips || 0) + " flips";
+      const meter = document.getElementById("live-meter");
+      meter.style.width = Math.min(100, act.ctx_pct || 0) + "%";
+      meter.className = "meter-fill " + (act.ctx_zone || "green");
+      document.getElementById("live-conv").textContent = act.surface + ":" + act.conv_short + " · " + act.turns + " turns · avg " + (act.avg_hit_pct ?? "-") + "% hit";
+      tickTtl();
+    }
+    renderBreakdown(act);
+    renderWorkers(live.workers || []);
+
+    const gr = d.grimoire || {};
+    const wf = d.wm_fast || {};
+    document.getElementById("grimoire-line").textContent = gr.present
+      ? ("tier=" + gr.hardware_tier + " | conf=" + gr.confinement_profile + " (guard=" + (gr.mandala_guard_mode || "advisory") + ") | model=" + gr.model_family + " | warn/cliff=" + fmtTok(gr.context_warn_tokens) + "/" + fmtTok(gr.context_cliff_tokens) + " | wm_fast=" + (wf.calls || 0) + " (" + (wf.avg_ms || 0) + "ms)")
+      : ("wm_fast=" + (wf.calls || 0) + " calls | Grimoire profile not seeded yet");
+    setList(document.getElementById("list-crystals"), d.crystals, "No cached crystals yet.", (c) => {
+      const li = document.createElement("li");
+      const code = document.createElement("code");
+      code.textContent = c.reset_cmd || "";
+      li.appendChild(code);
+      li.appendChild(document.createTextNode(" | " + (c.model || "?") + " | " + Math.round((c.last_ctx || 0) / 1000) + "k ctx | flips=" + (c.model_flips || 0)));
+      return li;
+    });
+    setList(document.getElementById("list-receipts"), d.cpr_ledger_tail, "No CPR bridge entries yet.", (r) => {
+      const li = document.createElement("li");
+      li.textContent = (r.schema || "receipt") + " sha256=" + (r.digest || "?") + " sig=" + (r.sig_status || "?") + (r.sangha_posted ? " [Sangha]" : " [local]");
+      return li;
+    });
+    setList(document.getElementById("list-stops"), (d.telemetry && d.telemetry.recent_stops) || [], "No Stop telemetry yet.", (s) => {
+      const li = document.createElement("li");
+      li.textContent = (s.conv_id || "?") + " | " + (s.model || "?") + " | " + Math.round((s.last_ctx || 0) / 1000) + "k | hit=" + (s.last_hit_pct ?? "-") + "% | flips=" + (s.model_flips || 0);
+      return li;
+    });
+    renderCua(d.cua || null);
+  } catch (e) {}
+}
+let cuaStreamBound = false;
+function renderCua(c) {
+  const pill = document.getElementById("cua-pill");
+  const meta = document.getElementById("cua-meta");
+  const img = document.getElementById("cua-stream");
+  if (!c || (!c.active && !c.has_frame)) {
+    pill.textContent = "idle";
+    pill.className = "pill";
+    meta.textContent = "No active CDP stream";
+    if (cuaStreamBound) { img.removeAttribute("src"); cuaStreamBound = false; }
+    img.style.display = "none";
+    return;
+  }
+  const stopped = Boolean(c.stop_requested);
+  pill.textContent = stopped ? "STOPPED" : (c.active ? ("LIVE · " + (c.mode || "cdp")) : "FINAL FRAME");
+  pill.className = "pill" + (stopped ? " red" : (c.active ? "" : " amber"));
+  const extra = c.meta && typeof c.meta === "object"
+    ? Object.entries(c.meta).slice(0, 5).map(([k, v]) => k + "=" + (typeof v === "object" ? JSON.stringify(v) : String(v))).join(" · ")
+    : "";
+  meta.textContent = (c.label || "cdp") + " · " + (c.frame_seq || 0) + " frames · " + (c.fps || 0) + " fps" + (extra ? (" · " + extra) : "");
+  const telem = document.getElementById("cua-telem");
+  const t = c.telemetry && typeof c.telemetry === "object" ? c.telemetry : {};
+  const tParts = [];
+  if (t.crystal) tParts.push("crystal=" + t.crystal);
+  if (t.state) tParts.push("state=" + t.state);
+  if (Array.isArray(t.hp) && t.hp.length) tParts.push("hp=[" + t.hp.join(",") + "]");
+  if (t.actions !== undefined) tParts.push("acts=" + t.actions);
+  if (t.traces !== undefined) tParts.push("traces=" + t.traces);
+  if (t.hz !== undefined) tParts.push(t.hz + "Hz");
+  if (c.steer_seq) tParts.push("steer#" + c.steer_seq);
+  telem.textContent = tParts.length ? tParts.join(" · ") : "Crystal: -";
+  if (c.has_frame) {
+    img.style.display = "block";
+    if (c.active && !cuaStreamBound) {
+      img.src = "/api/cua/stream?seq=" + (c.session_id || "live");
+      cuaStreamBound = true;
+    } else if (!c.active) {
+      if (cuaStreamBound) cuaStreamBound = false;
+      img.src = "/api/cua/frame?t=" + (c.frame_seq || 0);
+    }
+  }
+}
+function cuaEventCoords(img, ev) {
+  const rect = img.getBoundingClientRect();
+  const nw = img.naturalWidth || rect.width || 1;
+  const nh = img.naturalHeight || rect.height || 1;
+  const scale = Math.min(rect.width / nw, rect.height / nh);
+  const dispW = nw * scale;
+  const dispH = nh * scale;
+  const offX = (rect.width - dispW) / 2;
+  const offY = (rect.height - dispH) / 2;
+  const x = Math.max(0, Math.min(nw, Math.round((ev.clientX - rect.left - offX) / scale)));
+  const y = Math.max(0, Math.min(nh, Math.round((ev.clientY - rect.top - offY) / scale)));
+  return { x, y, nw, nh };
+}
+document.getElementById("cua-stream").addEventListener("mousemove", (ev) => {
+  const pt = cuaEventCoords(ev.currentTarget, ev);
+  document.getElementById("cua-coord").textContent = "Cursor: (" + pt.x + ", " + pt.y + ") / " + pt.nw + "x" + pt.nh;
+});
+document.getElementById("cua-stream").addEventListener("click", async (ev) => {
+  const pt = cuaEventCoords(ev.currentTarget, ev);
+  const lbl = document.getElementById("cua-coord");
+  lbl.textContent = "Sending waypoint (" + pt.x + ", " + pt.y + ")...";
+  try {
+    await fetch("/api/cua/steer", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "waypoint", x: pt.x, y: pt.y, note: "aux-pane-click" }) });
+    lbl.textContent = "Steer waypoint sent: (" + pt.x + ", " + pt.y + ")";
+    refresh();
+  } catch (e) {}
+});
+document.getElementById("btn-cua-pause").addEventListener("click", async () => {
+  try {
+    await fetch("/api/cua/steer", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "pause", note: "aux-pane-pause" }) });
+    refresh();
+  } catch (e) {}
+});
+document.getElementById("btn-cua-stop").addEventListener("click", async () => {
+  try {
+    await fetch("/api/cua/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "aux-pane-stop" }) });
+    refresh();
+  } catch (e) {}
+});
+document.getElementById("btn-cua-reset").addEventListener("click", async () => {
+  try {
+    await fetch("/api/cua/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ active: false, clear_frame: true }) });
+    refresh();
+  } catch (e) {}
+});
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+setInterval(() => { if (!document.hidden) tickTtl(); }, 1000);
+
+document.getElementById("btn-handoff").addEventListener("click", async () => {
+  showActionOut("Crystallizing active session & spooling...");
+  try {
+    const res = await fetch("/api/actions/handoff", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const j = await res.json();
+    if (!j.ok) { showActionOut("Handoff error: " + (j.error || "unknown")); return; }
+    const copied = await copyText(j.pointer_prompt || "");
+    showActionOut((copied ? "[Copied <=150-tok Handoff to clipboard]\n" : "[Copy Handoff Prompt]\n") + (j.pointer_prompt || "") + "\nsha256=" + j.crystal_sha256 + " | spooled=" + j.spooled);
+    refresh();
+  } catch (err) { showActionOut("Handoff failed: " + String(err)); }
+});
+document.getElementById("btn-compact").addEventListener("click", async () => {
+  const copied = await copyText("/compact");
+  showActionOut(copied ? "Copied `/compact` to clipboard — paste into chat to compact current session." : "Type `/compact` in chat to compact current session.");
+});
+document.getElementById("btn-audit-t0").addEventListener("click", async () => {
+  showActionOut("Auditing Turn-0 plugins & eager MCP tools...");
+  try {
+    const res = await fetch("/api/actions/audit-turn0", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const j = await res.json();
+    showActionOut(
+      "Enabled plugins (" + (j.enabled_plugins || []).length + "): " + (j.enabled_plugins || []).join(", ") + "\n" +
+      "Eager MCP tools (" + (j.eager_tool_count || 0) + "): " + (j.eager_mcp_tools || []).join(", ") + "\n" +
+      "Readonly conflicts: " + ((j.readonly_eager_conflicts || []).join(", ") || "none") + "\n" +
+      "Recommendations:\n- " + (j.recommendations || []).join("\n- ")
+    );
+  } catch (err) { showActionOut("Audit failed: " + String(err)); }
+});
+document.getElementById("btn-flush-spool").addEventListener("click", async () => {
+  showActionOut("Flushing pending_crystals.jsonl to Gen3 LMDB...");
+  try {
+    const res = await fetch("/api/actions/flush-spool", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const j = await res.json();
+    showActionOut(JSON.stringify(j, null, 2));
+    refresh();
+  } catch (err) { showActionOut("Flush failed: " + String(err)); }
+});
+document.getElementById("form-recall").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const q = (document.getElementById("recall-q").value || "").trim();
+  if (!q) return;
+  document.getElementById("recall-meta").textContent = "searching...";
+  try {
+    const res = await fetch("/api/actions/recall", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: q, limit: 6 }) });
+    const j = await res.json();
+    document.getElementById("recall-meta").textContent = (j.mode || "recall") + " · " + (j.elapsed_ms || 0) + "ms · 0 LLM tok";
+    setList(document.getElementById("list-recall"), j.results || [], j.warning ? ("No hits (" + j.warning + ")") : "No matching memories found.", (r) => {
+      const li = document.createElement("li");
+      const code = document.createElement("code");
+      code.textContent = (r.id || "?") + " [" + (r.source || "gen3") + "]";
+      li.appendChild(code);
+      li.appendChild(document.createTextNode(" " + (r.snippet || "")));
+      return li;
+    });
+  } catch (err) {
+    document.getElementById("recall-meta").textContent = "error";
+  }
+});
+document.getElementById("form-status").addEventListener("submit", (e) => { e.preventDefault(); refresh(); });
+document.getElementById("form-verify").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const out = document.getElementById("verify-out");
+  out.classList.add("show");
+  let parsed;
+  try { parsed = JSON.parse(document.getElementById("receipt-input").value || "{}"); }
+  catch (err) { out.textContent = "Invalid JSON: " + String(err); return; }
+  const suffix = document.getElementById("verify-dry").checked ? "?recorded=1" : "";
+  try {
+    const res = await fetch("/api/receipt" + suffix, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(parsed) });
+    const body = await res.json();
+    out.textContent = JSON.stringify(body, null, 2);
+    if (res.ok) refresh();
+  } catch (err) { out.textContent = "Request failed: " + String(err); }
+});
+try {
+  if (navigator.modelContext && typeof navigator.modelContext.registerTool === "function") {
+    const reg = (name, description, inputSchema, execute) => navigator.modelContext.registerTool({ name, description, inputSchema, execute });
+    reg("wm_sidecar_status", "Read live telemetry, context meter, squeeze savings, and ready handoff crystals.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/status", { cache: "no-store" })).json());
+    reg("wm_sidecar_live", "Read active IDE/CLI context meter, Neon TTL timer, uncached breakdown, and swarm workers.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/live", { cache: "no-store" })).json());
+    reg("wm_sidecar_crystals", "List cached handoff crystals from wm-handoff.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/crystals", { cache: "no-store" })).json());
+    reg("wm_sidecar_receipts", "List recent verified CPR bridge ledger receipts.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/receipts", { cache: "no-store" })).json());
+    reg("wm_sidecar_verify_receipt", "Verify and optionally record a CPR wm-receipt/1.2 JSON payload.", { type: "object", properties: { receipt: { type: "object" }, dry_run: { type: "boolean" } }, required: ["receipt"], additionalProperties: false }, async (input) => {
+      const suffix = input && input.dry_run ? "?recorded=1" : "";
+      return (await fetch("/api/receipt" + suffix, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify((input && input.receipt) || {}) })).json();
+    });
+    reg("wm_sidecar_handoff", "Crystallize active session, spool to pending_crystals.jsonl, and return <=150-tok handoff prompt.", { type: "object", properties: { conv_id: { type: "string" }, cwd: { type: "string" } }, additionalProperties: false }, async (input) => (await fetch("/api/actions/handoff", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
+    reg("wm_sidecar_audit_turn0", "Audit Turn-0 plugin and eager MCP tool overhead.", { type: "object", properties: { repo_dir: { type: "string" } }, additionalProperties: false }, async (input) => (await fetch("/api/actions/audit-turn0", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
+    reg("wm_sidecar_recall", "Zero-LLM-token read-only WhiteMagic memory recall.", { type: "object", properties: { query: { type: "string" }, limit: { type: "integer" } }, required: ["query"], additionalProperties: false }, async (input) => (await fetch("/api/actions/recall", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
+    reg("wm_sidecar_flush_spool", "Flush pending_crystals.jsonl into Gen3 LMDB safely.", { type: "object", properties: { dry_run: { type: "boolean" } }, additionalProperties: false }, async (input) => (await fetch("/api/actions/flush-spool", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
+    reg("wm_sidecar_cua_status", "Read live Computer-Use screencast metadata, FPS, and Stop state.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/cua/status", { cache: "no-store" })).json());
+    reg("wm_sidecar_cua_stop", "Trigger an immediate AbortSignal halt on the active Computer-Use CDP session.", { type: "object", properties: { reason: { type: "string" } }, additionalProperties: false }, async (input) => (await fetch("/api/cua/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
+  }
+} catch (e) {}
+</script>
+</body>
+</html>
