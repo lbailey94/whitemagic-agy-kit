@@ -231,6 +231,18 @@ def test_pre_tool_hook():
         d = json.loads(out)
         check("image at 48k ctx -> allow", d.get("decision") == "allow")
 
+        # Repeated CUA screenshot loop guard (1st & 2nd allowed, 3rd -> force_ask)
+        _, out1, _, _ = run_hook(PRE_HOOK, {"conversationId": "cua-loop-conv", "stepIdx": 10, "transcriptPath": str(tr_lo), "toolCall": {"name": "read_file", "args": {"Path": "/tmp/f1.png"}}})
+        _, out2, _, _ = run_hook(PRE_HOOK, {"conversationId": "cua-loop-conv", "stepIdx": 12, "transcriptPath": str(tr_lo), "toolCall": {"name": "read_file", "args": {"Path": "/tmp/f2.png"}}})
+        _, out3, _, _ = run_hook(PRE_HOOK, {"conversationId": "cua-loop-conv", "stepIdx": 14, "transcriptPath": str(tr_lo), "toolCall": {"name": "read_file", "args": {"Path": "/tmp/f3.png"}}})
+        check(
+            "C1b multimodal loop guard allows 1st/2nd PNG and flags 3rd",
+            json.loads(out1).get("decision") == "allow"
+            and json.loads(out2).get("decision") == "allow"
+            and json.loads(out3).get("decision") == "force_ask"
+            and "Multimodal Loop Guard" in json.loads(out3).get("reason", ""),
+        )
+
     # WhiteMagic MCP auto-budget
     _, out, _, _ = run_hook(PRE_HOOK, {"toolCall": {"name": "mcp_whitemagic_session_continuity", "args": {}}})
     d = json.loads(out)
@@ -2359,9 +2371,9 @@ def test_v460_multihost_codex_cursor_and_cpr_translate():
         (cache_dir / "latest_abc12345.md").write_text("# Handoff\nok\n", encoding="utf-8")
         (cache_dir / "latest_abc12345.receipt.json").write_text(json.dumps({"schema": "wm-receipt/1.2", "crystal_sha256": "deadbeef1234"}), encoding="utf-8")
         env_rs = {**os.environ, "WM_HANDOFF_CACHE_DIR": str(cache_dir)}
-        r_cx = subprocess.run([str(reset_bin), "--launcher", "codex", "--conv", "abc12345", "--dry-run"], capture_output=True, text=True, env=env_rs, timeout=5)
+        r_cx = subprocess.run([str(reset_bin), "--launcher", "codex", "--conv", "abc12345", "--dry-run"], capture_output=True, text=True, env=env_rs, cwd=str(td_path), timeout=5)
         j_cx = json.loads(r_cx.stdout) if r_cx.returncode == 0 else {}
-        r_cu = subprocess.run([str(reset_bin), "--launcher", "cursor", "--conv", "abc12345", "--print", "--dry-run"], capture_output=True, text=True, env=env_rs, timeout=5)
+        r_cu = subprocess.run([str(reset_bin), "--launcher", "cursor", "--conv", "abc12345", "--print", "--dry-run"], capture_output=True, text=True, env=env_rs, cwd=str(td_path), timeout=5)
         j_cu = json.loads(r_cu.stdout) if r_cu.returncode == 0 else {}
         check(
             "wm-reset --launcher codex & cursor --dry-run resolve expected CLI flags",
@@ -2866,6 +2878,71 @@ def test_v470_ultra_efficiency_cockpit_neon_and_spool():
             check(
                 "sidecar POST /api/actions/flush-spool drains pending spool to 0",
                 fls_j.get("ok") is True and (fls_j.get("spool") or {}).get("pending_count") == 0,
+            )
+
+            # Live CUA livestream + Stop control (ensures RLock reset/frame/stop stay deadlock-free)
+            req_cr = urllib.request.Request(
+                f"{url}/api/cua/reset",
+                data=json.dumps({"active": True, "label": "wave2-test", "mode": "cdp-full-render"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_cr, timeout=3) as r:
+                cr_j = json.loads(r.read())
+            fake_jpg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+            req_cf = urllib.request.Request(
+                f"{url}/api/cua/frame",
+                data=fake_jpg,
+                headers={"Content-Type": "image/jpeg", "X-CUA-Meta": json.dumps({"label": "wave2-test", "mode": "cdp-full-render"})},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_cf, timeout=3) as r:
+                cf_j = json.loads(r.read())
+            with urllib.request.urlopen(f"{url}/api/cua/frame", timeout=3) as r:
+                got_jpg = r.read()
+            req_cs = urllib.request.Request(
+                f"{url}/api/cua/stop",
+                data=json.dumps({"reason": "unit-stop"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_cs, timeout=3) as r:
+                cs_j = json.loads(r.read())
+            req_tel = urllib.request.Request(
+                f"{url}/api/cua/telemetry",
+                data=json.dumps({"crystal": "dan-ball-stick-ranger", "state": "watching", "hp": [88, 100, 95, 90], "traces": 7}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_tel, timeout=3) as r:
+                tel_j = json.loads(r.read())
+            req_st = urllib.request.Request(
+                f"{url}/api/cua/steer",
+                data=json.dumps({"kind": "waypoint", "x": 256, "y": 195, "note": "unit-steer"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_st, timeout=3) as r:
+                st_post = json.loads(r.read())
+            with urllib.request.urlopen(f"{url}/api/cua/steer?since=0", timeout=3) as r:
+                st_get = json.loads(r.read())
+            with urllib.request.urlopen(f"{url}/api/status", timeout=3) as r:
+                st_cua = json.loads(r.read()).get("cua") or {}
+            check(
+                "sidecar CUA /api/cua/{reset,frame,stop,telemetry,steer} + /api/status.cua round-trip cleanly",
+                cr_j.get("ok") is True
+                and cf_j.get("frame_seq") == 1
+                and cf_j.get("stop_requested") is False
+                and got_jpg == fake_jpg
+                and cs_j.get("stop_requested") is True
+                and tel_j.get("ok") is True
+                and st_post.get("steer_seq") == 1
+                and len(st_get.get("commands") or []) == 1
+                and st_get["commands"][0].get("x") == 256
+                and st_cua.get("stop_requested") is True
+                and st_cua.get("label") == "wave2-test"
+                and (st_cua.get("telemetry") or {}).get("crystal") == "dan-ball-stick-ranger"
+                and st_cua.get("steer_seq") == 1,
             )
         finally:
             sc_proc.send_signal(signal.SIGTERM)

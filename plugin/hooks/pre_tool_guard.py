@@ -1218,6 +1218,43 @@ def track_and_check_burst(conv_id, abs_path, step_idx):
         return False
 
 
+def track_and_check_media_loop(conv_id, raw_path, step_idx):
+    """Return prior media-read count (>=2 triggers CUA screenshot-loop guard) for a conversation."""
+    if not conv_id:
+        return 0
+    try:
+        import time
+        state_dir = _state_dir()
+        os.makedirs(state_dir, exist_ok=True)
+        mf = os.path.join(state_dir, f"media_{_san_conv_id(conv_id)}.json")
+        now_ts = int(time.time())
+        entries = []
+        if os.path.isfile(mf):
+            try:
+                with open(mf, "r", encoding="utf-8") as fh:
+                    raw = json.loads(fh.read())
+                if isinstance(raw, list):
+                    entries = raw
+            except Exception:
+                entries = []
+        kept = []
+        for e in entries:
+            if not (isinstance(e, list) and len(e) == 3):
+                continue
+            _, prev_step, prev_ts = e
+            if step_idx > 0 and isinstance(prev_step, int) and prev_step > 0:
+                if 0 <= (step_idx - prev_step) <= 30:
+                    kept.append(e)
+            elif isinstance(prev_ts, (int, float)) and 0 <= (now_ts - prev_ts) <= 600:
+                kept.append(e)
+        prior_count = len(kept)
+        kept.append([str(raw_path)[-120:], int(step_idx or 0), now_ts])
+        _write_json_atomic(mf, kept[-24:])
+        return prior_count
+    except Exception:
+        return 0
+
+
 def _to_int(val):
     if val is None or isinstance(val, bool):
         return None
@@ -1368,7 +1405,7 @@ def handle_read_file(args, payload):
     transcript = payload.get("transcriptPath") or ""
     cur_ctx = 0
 
-    # C1: Multimodal >=150k cache-cliff guard (must precede disk existence checks)
+    # C1: Multimodal >=150k cache-cliff guard + C1b CUA screenshot-loop guard (must precede disk checks)
     if low.endswith(MEDIA_EXTS):
         cur_ctx = latest_ctx_tokens(transcript)
         if cur_ctx >= 150_000:
@@ -1380,6 +1417,20 @@ def handle_read_file(args, payload):
                     "Prefer delegating visual inspection to a read-only subagent, or approve to load inline."
                 ),
             }
+        conv_id_media = str(payload.get("conversationId") or "")
+        step_idx_media = int(payload.get("stepIdx") or 0)
+        if conv_id_media and os.environ.get("WM_MEDIA_LOOP_GUARD_OFF") != "1":
+            prior_media = track_and_check_media_loop(conv_id_media, raw_path, step_idx_media)
+            if prior_media >= 2:
+                return {
+                    "decision": "force_ask",
+                    "reason": (
+                        f"[Multimodal Loop Guard] {prior_media + 1} inline media reads in this conversation "
+                        f"(~{cur_ctx // 1000}k ctx). Repeated main-context screenshots cause multi-minute stalls "
+                        "and cache bloat. Prefer delegating to a flash_lite vision subagent + cua-vision-prep.mjs "
+                        "grid overlay, or approve to load inline."
+                    ),
+                }
         return {"decision": "allow"}
 
     # Skip internal spill outputs and binary files

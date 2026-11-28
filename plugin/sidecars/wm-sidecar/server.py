@@ -17,6 +17,7 @@ Stdlib-only loopback ThreadingHTTPServer providing:
 """
 from __future__ import annotations
 
+import base64
 import glob
 import hashlib
 import hmac
@@ -25,6 +26,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,6 +39,7 @@ import cockpit  # noqa: E402
 
 VERSION = "4.7.0"
 MAX_RECEIPT_BYTES = 16384
+MAX_CUA_FRAME_BYTES = 2 * 1024 * 1024
 
 WEBMCP_MANIFEST = {
     "schema": "webmcp/1.0",
@@ -142,6 +145,44 @@ WEBMCP_MANIFEST = {
             "inputSchema": {
                 "type": "object",
                 "properties": {"dry_run": {"type": "boolean"}},
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        },
+        {
+            "name": "wm_sidecar_cua_status",
+            "description": "Read live Computer-Use screencast stream metadata, FPS, frame count, and Stop state (0 LLM tokens).",
+            "method": "GET",
+            "path": "/api/cua/status",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+            "annotations": {"readOnlyHint": True, "idempotentHint": True},
+        },
+        {
+            "name": "wm_sidecar_cua_stop",
+            "description": "Trigger an immediate AbortSignal halt on the active Computer-Use CDP session.",
+            "method": "POST",
+            "path": "/api/cua/stop",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"reason": {"type": "string", "description": "Optional stop reason"}},
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        },
+        {
+            "name": "wm_sidecar_cua_steer",
+            "description": "Send a zero-token operator steer command (waypoint x/y, pause, resume, or hint) to the active CUA daemon.",
+            "method": "POST",
+            "path": "/api/cua/steer",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["waypoint", "pause", "resume", "hint"]},
+                    "x": {"type": "number"},
+                    "y": {"type": "number"},
+                    "note": {"type": "string"},
+                },
+                "required": ["kind"],
                 "additionalProperties": False,
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": False},
@@ -371,6 +412,7 @@ def _build_status_payload() -> dict:
         },
         "crystals": crystals,
         "cpr_ledger_tail": list(reversed(receipts)),
+        "cua": _cua_status_snapshot(),
     }
 
 
@@ -480,6 +522,26 @@ DASHBOARD_HTML = """<!doctype html>
       <span id="live-conv">No active transcript</span>
       <span id="live-ttl-detail">Neon TTL: -</span>
     </div>
+  </div>
+
+  <div class="card" id="cua-card">
+    <h2>
+      <span>Live Computer-Use Stream (0-Token)</span>
+      <span id="cua-pill" class="pill">idle</span>
+    </h2>
+    <div class="row" style="justify-content:space-between;margin-bottom:4px;">
+      <span id="cua-meta" style="font-size:11px;color:var(--muted);">No active CDP stream</span>
+      <div class="row" style="margin-bottom:0;">
+        <button id="btn-cua-pause" class="sec" type="button">Pause</button>
+        <button id="btn-cua-stop" type="button" style="background:#da3633;">STOP CUA</button>
+        <button id="btn-cua-reset" class="sec" type="button">Reset</button>
+      </div>
+    </div>
+    <div class="row" style="justify-content:space-between;margin-bottom:4px;font-size:11px;color:var(--muted);">
+      <span id="cua-telem">Crystal: -</span>
+      <span id="cua-coord">Click stream to inspect/steer (0 tok)</span>
+    </div>
+    <img id="cua-stream" alt="Live CUA Stream" style="width:100%;max-height:360px;object-fit:contain;border-radius:6px;background:#0d1117;border:1px solid var(--bd);display:none;cursor:crosshair;">
   </div>
 
   <div class="card">
@@ -733,8 +795,96 @@ async function refresh() {
       li.textContent = (s.conv_id || "?") + " | " + (s.model || "?") + " | " + Math.round((s.last_ctx || 0) / 1000) + "k | hit=" + (s.last_hit_pct ?? "-") + "% | flips=" + (s.model_flips || 0);
       return li;
     });
+    renderCua(d.cua || null);
   } catch (e) {}
 }
+let cuaStreamBound = false;
+function renderCua(c) {
+  const pill = document.getElementById("cua-pill");
+  const meta = document.getElementById("cua-meta");
+  const img = document.getElementById("cua-stream");
+  if (!c || (!c.active && !c.has_frame)) {
+    pill.textContent = "idle";
+    pill.className = "pill";
+    meta.textContent = "No active CDP stream";
+    if (cuaStreamBound) { img.removeAttribute("src"); cuaStreamBound = false; }
+    img.style.display = "none";
+    return;
+  }
+  const stopped = Boolean(c.stop_requested);
+  pill.textContent = stopped ? "STOPPED" : (c.active ? ("LIVE · " + (c.mode || "cdp")) : "FINAL FRAME");
+  pill.className = "pill" + (stopped ? " red" : (c.active ? "" : " amber"));
+  const extra = c.meta && typeof c.meta === "object"
+    ? Object.entries(c.meta).slice(0, 5).map(([k, v]) => k + "=" + (typeof v === "object" ? JSON.stringify(v) : String(v))).join(" · ")
+    : "";
+  meta.textContent = (c.label || "cdp") + " · " + (c.frame_seq || 0) + " frames · " + (c.fps || 0) + " fps" + (extra ? (" · " + extra) : "");
+  const telem = document.getElementById("cua-telem");
+  const t = c.telemetry && typeof c.telemetry === "object" ? c.telemetry : {};
+  const tParts = [];
+  if (t.crystal) tParts.push("crystal=" + t.crystal);
+  if (t.state) tParts.push("state=" + t.state);
+  if (Array.isArray(t.hp) && t.hp.length) tParts.push("hp=[" + t.hp.join(",") + "]");
+  if (t.actions !== undefined) tParts.push("acts=" + t.actions);
+  if (t.traces !== undefined) tParts.push("traces=" + t.traces);
+  if (t.hz !== undefined) tParts.push(t.hz + "Hz");
+  if (c.steer_seq) tParts.push("steer#" + c.steer_seq);
+  telem.textContent = tParts.length ? tParts.join(" · ") : "Crystal: -";
+  if (c.has_frame) {
+    img.style.display = "block";
+    if (c.active && !cuaStreamBound) {
+      img.src = "/api/cua/stream?seq=" + (c.session_id || "live");
+      cuaStreamBound = true;
+    } else if (!c.active) {
+      if (cuaStreamBound) cuaStreamBound = false;
+      img.src = "/api/cua/frame?t=" + (c.frame_seq || 0);
+    }
+  }
+}
+function cuaEventCoords(img, ev) {
+  const rect = img.getBoundingClientRect();
+  const nw = img.naturalWidth || rect.width || 1;
+  const nh = img.naturalHeight || rect.height || 1;
+  const scale = Math.min(rect.width / nw, rect.height / nh);
+  const dispW = nw * scale;
+  const dispH = nh * scale;
+  const offX = (rect.width - dispW) / 2;
+  const offY = (rect.height - dispH) / 2;
+  const x = Math.max(0, Math.min(nw, Math.round((ev.clientX - rect.left - offX) / scale)));
+  const y = Math.max(0, Math.min(nh, Math.round((ev.clientY - rect.top - offY) / scale)));
+  return { x, y, nw, nh };
+}
+document.getElementById("cua-stream").addEventListener("mousemove", (ev) => {
+  const pt = cuaEventCoords(ev.currentTarget, ev);
+  document.getElementById("cua-coord").textContent = "Cursor: (" + pt.x + ", " + pt.y + ") / " + pt.nw + "x" + pt.nh;
+});
+document.getElementById("cua-stream").addEventListener("click", async (ev) => {
+  const pt = cuaEventCoords(ev.currentTarget, ev);
+  const lbl = document.getElementById("cua-coord");
+  lbl.textContent = "Sending waypoint (" + pt.x + ", " + pt.y + ")...";
+  try {
+    await fetch("/api/cua/steer", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "waypoint", x: pt.x, y: pt.y, note: "aux-pane-click" }) });
+    lbl.textContent = "Steer waypoint sent: (" + pt.x + ", " + pt.y + ")";
+    refresh();
+  } catch (e) {}
+});
+document.getElementById("btn-cua-pause").addEventListener("click", async () => {
+  try {
+    await fetch("/api/cua/steer", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "pause", note: "aux-pane-pause" }) });
+    refresh();
+  } catch (e) {}
+});
+document.getElementById("btn-cua-stop").addEventListener("click", async () => {
+  try {
+    await fetch("/api/cua/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "aux-pane-stop" }) });
+    refresh();
+  } catch (e) {}
+});
+document.getElementById("btn-cua-reset").addEventListener("click", async () => {
+  try {
+    await fetch("/api/cua/reset", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ active: false, clear_frame: true }) });
+    refresh();
+  } catch (e) {}
+});
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 2000);
 setInterval(() => { if (!document.hidden) tickTtl(); }, 1000);
@@ -828,6 +978,8 @@ try {
     reg("wm_sidecar_audit_turn0", "Audit Turn-0 plugin and eager MCP tool overhead.", { type: "object", properties: { repo_dir: { type: "string" } }, additionalProperties: false }, async (input) => (await fetch("/api/actions/audit-turn0", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
     reg("wm_sidecar_recall", "Zero-LLM-token read-only WhiteMagic memory recall.", { type: "object", properties: { query: { type: "string" }, limit: { type: "integer" } }, required: ["query"], additionalProperties: false }, async (input) => (await fetch("/api/actions/recall", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
     reg("wm_sidecar_flush_spool", "Flush pending_crystals.jsonl into Gen3 LMDB safely.", { type: "object", properties: { dry_run: { type: "boolean" } }, additionalProperties: false }, async (input) => (await fetch("/api/actions/flush-spool", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
+    reg("wm_sidecar_cua_status", "Read live Computer-Use screencast metadata, FPS, and Stop state.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/cua/status", { cache: "no-store" })).json());
+    reg("wm_sidecar_cua_stop", "Trigger an immediate AbortSignal halt on the active Computer-Use CDP session.", { type: "object", properties: { reason: { type: "string" } }, additionalProperties: false }, async (input) => (await fetch("/api/cua/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
   }
 } catch (e) {}
 </script>
@@ -836,6 +988,168 @@ try {
 """
 
 _LEDGER_LOCK = threading.Lock()
+_CUA_LOCK = threading.RLock()
+_CUA_COND = threading.Condition(_CUA_LOCK)
+_CUA_SHUTDOWN = False
+_CUA_STATE: dict = {
+    "active": False,
+    "session_id": "",
+    "label": "",
+    "mode": "cdp",
+    "frame_seq": 0,
+    "latest_jpeg": b"",
+    "fps": 0.0,
+    "frame_times": [],
+    "updated_epoch": 0.0,
+    "updated_at": "",
+    "meta": {},
+    "stop_requested": False,
+    "stop_seq": 0,
+    "stop_reason": "",
+    "telemetry": {},
+    "steer_seq": 0,
+    "steer_queue": [],
+}
+
+
+def _cua_status_snapshot_unlocked() -> dict:
+    updated = float(_CUA_STATE["updated_epoch"] or 0.0)
+    age_ms = round((time.time() - updated) * 1000.0, 1) if updated > 0 else None
+    return {
+        "ok": True,
+        "active": bool(_CUA_STATE["active"]),
+        "session_id": str(_CUA_STATE["session_id"]),
+        "label": str(_CUA_STATE["label"]),
+        "mode": str(_CUA_STATE["mode"]),
+        "frame_seq": int(_CUA_STATE["frame_seq"]),
+        "has_frame": bool(_CUA_STATE["latest_jpeg"]),
+        "frame_bytes": len(_CUA_STATE["latest_jpeg"]),
+        "fps": round(float(_CUA_STATE["fps"]), 1),
+        "age_ms": age_ms,
+        "updated_at": str(_CUA_STATE["updated_at"]),
+        "meta": dict(_CUA_STATE["meta"]),
+        "stop_requested": bool(_CUA_STATE["stop_requested"]),
+        "stop_seq": int(_CUA_STATE["stop_seq"]),
+        "stop_reason": str(_CUA_STATE["stop_reason"]),
+        "telemetry": dict(_CUA_STATE["telemetry"]),
+        "steer_seq": int(_CUA_STATE["steer_seq"]),
+    }
+
+
+def _cua_status_snapshot() -> dict:
+    with _CUA_LOCK:
+        return _cua_status_snapshot_unlocked()
+
+
+def _cua_ingest_frame(jpeg_bytes: bytes, meta_obj: dict | None = None) -> dict:
+    now_s = time.time()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with _CUA_COND:
+        _CUA_STATE["active"] = True
+        _CUA_STATE["latest_jpeg"] = jpeg_bytes
+        _CUA_STATE["frame_seq"] = int(_CUA_STATE["frame_seq"]) + 1
+        times = [t for t in _CUA_STATE["frame_times"] if now_s - t <= 2.0]
+        times.append(now_s)
+        _CUA_STATE["frame_times"] = times
+        span = max(0.2, times[-1] - times[0]) if len(times) >= 2 else 1.0
+        _CUA_STATE["fps"] = len(times) / span if len(times) >= 2 else 1.0
+        _CUA_STATE["updated_epoch"] = now_s
+        _CUA_STATE["updated_at"] = now_iso
+        if isinstance(meta_obj, dict):
+            if meta_obj.get("session_id"):
+                _CUA_STATE["session_id"] = str(meta_obj["session_id"])[:64]
+            if meta_obj.get("label"):
+                _CUA_STATE["label"] = str(meta_obj["label"])[:80]
+            if meta_obj.get("mode"):
+                _CUA_STATE["mode"] = str(meta_obj["mode"])[:32]
+            if isinstance(meta_obj.get("meta"), dict):
+                _CUA_STATE["meta"] = meta_obj["meta"]
+        _CUA_COND.notify_all()
+        return {
+            "ok": True,
+            "frame_seq": int(_CUA_STATE["frame_seq"]),
+            "fps": round(float(_CUA_STATE["fps"]), 1),
+            "stop_requested": bool(_CUA_STATE["stop_requested"]),
+            "stop_seq": int(_CUA_STATE["stop_seq"]),
+        }
+
+
+def _cua_request_stop(reason: str = "operator-stop") -> dict:
+    with _CUA_COND:
+        _CUA_STATE["stop_requested"] = True
+        _CUA_STATE["stop_seq"] = int(_CUA_STATE["stop_seq"]) + 1
+        _CUA_STATE["stop_reason"] = str(reason or "operator-stop")[:80]
+        _CUA_COND.notify_all()
+        return {
+            "ok": True,
+            "stop_requested": True,
+            "stop_seq": int(_CUA_STATE["stop_seq"]),
+            "stop_reason": str(_CUA_STATE["stop_reason"]),
+        }
+
+
+def _cua_reset(obj: dict | None = None) -> dict:
+    opts = obj if isinstance(obj, dict) else {}
+    with _CUA_COND:
+        if "active" in opts:
+            _CUA_STATE["active"] = bool(opts["active"])
+        if opts.get("session_id") is not None:
+            _CUA_STATE["session_id"] = str(opts["session_id"])[:64]
+        if opts.get("label") is not None:
+            _CUA_STATE["label"] = str(opts["label"])[:80]
+        if opts.get("mode") is not None:
+            _CUA_STATE["mode"] = str(opts["mode"])[:32]
+        if isinstance(opts.get("meta"), dict):
+            _CUA_STATE["meta"] = opts["meta"]
+        if opts.get("clear_frame"):
+            _CUA_STATE["latest_jpeg"] = b""
+            _CUA_STATE["frame_seq"] = 0
+            _CUA_STATE["frame_times"] = []
+            _CUA_STATE["fps"] = 0.0
+        if not opts.get("keep_stop"):
+            _CUA_STATE["stop_requested"] = False
+            _CUA_STATE["stop_reason"] = ""
+        if opts.get("clear_steer"):
+            _CUA_STATE["steer_queue"] = []
+        if opts.get("clear_telemetry"):
+            _CUA_STATE["telemetry"] = {}
+        _CUA_COND.notify_all()
+        return _cua_status_snapshot_unlocked()
+
+
+def _cua_push_steer(obj: dict) -> dict:
+    kind = str(obj.get("kind") or "hint")[:24]
+    with _CUA_LOCK:
+        _CUA_STATE["steer_seq"] = int(_CUA_STATE["steer_seq"]) + 1
+        cmd = {
+            "seq": int(_CUA_STATE["steer_seq"]),
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "kind": kind,
+            "x": obj.get("x"),
+            "y": obj.get("y"),
+            "note": str(obj.get("note") or "")[:160],
+        }
+        q = list(_CUA_STATE["steer_queue"])
+        q.append(cmd)
+        _CUA_STATE["steer_queue"] = q[-32:]
+        return {"ok": True, "steer_seq": cmd["seq"], "command": cmd}
+
+
+def _cua_get_steer(since_seq: int = 0) -> dict:
+    with _CUA_LOCK:
+        cmds = [c for c in _CUA_STATE["steer_queue"] if int(c.get("seq") or 0) > since_seq]
+        return {"ok": True, "steer_seq": int(_CUA_STATE["steer_seq"]), "commands": cmds}
+
+
+def _cua_update_telemetry(obj: dict) -> dict:
+    with _CUA_LOCK:
+        cur = dict(_CUA_STATE["telemetry"])
+        for k, v in obj.items():
+            if len(str(k)) <= 32:
+                cur[str(k)] = v
+        cur["updated_at"] = datetime.now(timezone.utc).isoformat()
+        _CUA_STATE["telemetry"] = cur
+        return {"ok": True, "telemetry": cur}
 
 
 class SidecarHandler(BaseHTTPRequestHandler):
@@ -879,7 +1193,7 @@ class SidecarHandler(BaseHTTPRequestHandler):
         return 200, obj, ""
 
     def do_GET(self):
-        path = self.path.split("?", 1)[0]
+        path, _, query = self.path.partition("?")
         if path == "/healthz":
             self._send_json(200, {"ok": True, "version": VERSION, "pid": os.getpid()})
         elif path == "/" or path == "/index.html":
@@ -895,17 +1209,111 @@ class SidecarHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "receipts": list(reversed(rows))})
         elif path in ("/api/webmcp", "/.well-known/webmcp.json"):
             self._send_json(200, WEBMCP_MANIFEST)
+        elif path == "/api/cua/status":
+            self._send_json(200, _cua_status_snapshot())
+        elif path == "/api/cua/steer":
+            since = 0
+            for part in query.split("&"):
+                k, _, v = part.partition("=")
+                if k == "since":
+                    try:
+                        since = int(v)
+                    except Exception:
+                        since = 0
+            self._send_json(200, _cua_get_steer(since))
+        elif path == "/api/cua/frame":
+            with _CUA_LOCK:
+                jpeg = _CUA_STATE["latest_jpeg"]
+            if not jpeg:
+                self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(jpeg)))
+            self.end_headers()
+            self.wfile.write(jpeg)
+        elif path == "/api/cua/stream":
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            last_seq = -1
+            try:
+                while not _CUA_SHUTDOWN:
+                    with _CUA_COND:
+                        if _CUA_STATE["frame_seq"] == last_seq:
+                            _CUA_COND.wait(timeout=1.5)
+                        if _CUA_SHUTDOWN:
+                            break
+                        seq = int(_CUA_STATE["frame_seq"])
+                        jpeg = _CUA_STATE["latest_jpeg"]
+                        active = bool(_CUA_STATE["active"])
+                    if jpeg and seq != last_seq:
+                        last_seq = seq
+                        hdr = (
+                            f"--frame\r\nContent-Type: image/jpeg\r\n"
+                            f"Content-Length: {len(jpeg)}\r\n\r\n"
+                        ).encode("ascii")
+                        self.wfile.write(hdr)
+                        self.wfile.write(jpeg)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                    elif not active and last_seq >= 0:
+                        break
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
         else:
             self._send_json(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self):
         path, _, query = self.path.partition("?")
+        if path == "/api/cua/frame":
+            try:
+                clen = int(self.headers.get("Content-Length") or "0")
+            except Exception:
+                clen = -1
+            if clen <= 0 or clen > MAX_CUA_FRAME_BYTES:
+                self._send_json(413 if clen > MAX_CUA_FRAME_BYTES else 400, {"ok": False, "error": "Invalid frame size"})
+                return
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            raw = self.rfile.read(clen)
+            if "image/jpeg" in ctype or "application/octet-stream" in ctype:
+                hdr_meta = self.headers.get("X-CUA-Meta")
+                meta_obj = None
+                if hdr_meta:
+                    try:
+                        meta_obj = json.loads(hdr_meta)
+                    except Exception:
+                        meta_obj = None
+                self._send_json(200, _cua_ingest_frame(raw, meta_obj))
+                return
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+                jpeg = base64.b64decode(str(obj.get("jpeg_b64") or ""), validate=True)
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON or jpeg_b64"})
+                return
+            if not jpeg or len(jpeg) > MAX_CUA_FRAME_BYTES:
+                self._send_json(400, {"ok": False, "error": "Empty or oversized JPEG"})
+                return
+            self._send_json(200, _cua_ingest_frame(jpeg, obj))
+            return
+
         if path not in (
             "/api/receipt",
             "/api/actions/handoff",
             "/api/actions/audit-turn0",
             "/api/actions/recall",
             "/api/actions/flush-spool",
+            "/api/cua/stop",
+            "/api/cua/reset",
+            "/api/cua/steer",
+            "/api/cua/telemetry",
         ):
             self._send_json(404, {"ok": False, "error": "Not found"})
             return
@@ -913,6 +1321,19 @@ class SidecarHandler(BaseHTTPRequestHandler):
         code, obj, err = self._read_json_body()
         if code != 200 or obj is None:
             self._send_json(code, {"ok": False, "error": err})
+            return
+
+        if path == "/api/cua/stop":
+            self._send_json(200, _cua_request_stop(str(obj.get("reason") or "operator-stop")))
+            return
+        if path == "/api/cua/reset":
+            self._send_json(200, _cua_reset(obj))
+            return
+        if path == "/api/cua/steer":
+            self._send_json(200, _cua_push_steer(obj))
+            return
+        if path == "/api/cua/telemetry":
+            self._send_json(200, _cua_update_telemetry(obj))
             return
 
         if path == "/api/actions/handoff":
@@ -988,6 +1409,10 @@ def main():
     stop_event = threading.Event()
 
     def _handle_sig(_signum, _frame):
+        global _CUA_SHUTDOWN
+        _CUA_SHUTDOWN = True
+        with _CUA_COND:
+            _CUA_COND.notify_all()
         stop_event.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
