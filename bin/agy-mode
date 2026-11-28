@@ -24,19 +24,23 @@ from pathlib import Path
 PROFILES = {
     "longevity": {
         "model": "Gemini 4 Hydrogen (XHigh)",
-        "desc": "Maximum cache stability (94.7% hit, ~11k uncached/turn) for long R&D / tool loops",
+        "desc": "Session-pinned high-cache builder (94.7% hit, ~11k unc/turn, universal Hydrogen rollout)",
     },
     "orchestrator": {
         "model": "Orchestrator",
         "desc": "agy 1.5.14 Planner + Executor split (configure Planner/Executor/Effort via /model)",
     },
+    "carbon": {
+        "model": "Gemini 4 Carbon (High)",
+        "desc": "Consolidated Gemini Pro bucket (Argon+Carbon+Neon) for deep reasoning & synthesis",
+    },
     "deep": {
         "model": "Gemini 4 Argon (High)",
-        "desc": "Deep reasoning with 97.7% cache retention across 30-60s tool gaps",
+        "desc": "Consolidated Gemini Pro bucket with 97.7% cache retention across 30-60s tool gaps",
     },
     "turbo": {
         "model": "Gemini 4 Neon (XHigh)",
-        "desc": "Fast coding bursts when inter-turn cadence stays <15s",
+        "desc": "Fast coding bursts in consolidated Pro bucket (keep turns <30s TTL; rollover <=120k)",
     },
 }
 
@@ -82,14 +86,15 @@ def print_status(recent=30, surface="all"):
             s[3] += out
 
     print(f"=== AGY Model Cache & Credit Longevity ({len(logs)} recent sessions) ===")
-    print(f"{'Model':26s} | {'Turns':>5s} | {'Hit%':>5s} | {'Unc/Turn':>9s} | {'Total Unc':>9s} | {'Out':>7s}")
-    print("-" * 76)
+    print(f"{'Model':26s} | {'Turns':>5s} | {'Hit%':>5s} | {'Unc/Turn':>9s} | {'Total Unc':>9s} | {'Out':>7s} | {'Posture'}")
+    print("-" * 92)
     for m, (t, u, c, o) in sorted(stats.items(), key=lambda x: -x[1][1]):
         hit = 100.0 * c / max(u + c, 1)
         upt = u / max(t, 1)
-        print(f"{m:26s} | {t:5d} | {hit:4.1f}% | {upt/1000:7.1f}k | {u/1e6:7.2f}M | {o/1e6:5.2f}M")
+        posture = "WARM" if (hit >= 90.0 and upt < 25_000) else ("PIN-HYDROGEN" if upt >= 35_000 else "WATCH")
+        print(f"{m:26s} | {t:5d} | {hit:4.1f}% | {upt/1000:7.1f}k | {u/1e6:7.2f}M | {o/1e6:5.2f}M | {posture}")
 
-    print("\nAvailable `agy-mode` profiles (non-destructive, per-session):")
+    print("\nAvailable `agy-mode` profiles (non-destructive, session-pinned):")
     for k, v in PROFILES.items():
         print(f"  agy-mode {k:13s} -> {v['model']:26s} ({v['desc']})")
 
@@ -107,7 +112,7 @@ def main():
             cleaned.append(a)
 
     if not cleaned or cleaned[0] in ("-h", "--help"):
-        print("Usage: agy-mode <longevity|orchestrator|deep|turbo|status> [--surface all|app|ide|cli] [--dry-run] [agy args...]")
+        print("Usage: agy-mode <longevity|orchestrator|carbon|deep|turbo|status> [--surface all|app|ide|cli] [--dry-run] [agy args...]")
         return
 
     profile = cleaned[0]

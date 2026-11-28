@@ -80,6 +80,16 @@ def cmd_log(args):
     digest = hashlib.sha256(
         f"{now}:{args.domain}:{args.group}:{args.target}:{args.rationale}".encode("utf-8")
     ).hexdigest()[:10]
+    priority_score = args.priority
+    if priority_score is None and any(
+        v is not None for v in (args.downstream, args.p_err, args.checkability, args.cost)
+    ):
+        d = args.downstream if args.downstream is not None else 1.0
+        p = args.p_err if args.p_err is not None else 0.5
+        c = args.checkability if args.checkability is not None else 1.0
+        cost = max(args.cost if args.cost is not None else 1.0, 0.01)
+        priority_score = round((d * p * c) / cost, 3)
+
     entry = {
         "id": f"sim-{digest}",
         "event": "experiment",
@@ -95,28 +105,30 @@ def cmd_log(args):
         "model": args.model,
         "synced_wm3": False,
     }
+    if args.probe_diff:
+        entry["probe_diff"] = args.probe_diff
+    if priority_score is not None:
+        entry["priority_score"] = priority_score
     append_entry(entry)
-    print(f"Logged {entry['id']} [{entry['domain']}/{entry['problem_group']}] status={entry['status']}")
+    extra = f" priority={priority_score}" if priority_score is not None else ""
+    print(f"Logged {entry['id']} [{entry['domain']}/{entry['problem_group']}] status={entry['status']}{extra}")
 
 
-def cmd_query(args):
-    entries = [e for e in read_entries() if e.get("event") == "experiment" or args.include_failures]
-    q = (args.query or "").lower().strip()
-    if args.domain:
-        entries = [e for e in entries if e.get("domain", "").lower() == args.domain.lower()]
-    if q:
-        entries = [e for e in entries if q in json.dumps(e, ensure_ascii=False).lower()]
-
-    if not entries:
+def _print_sim_items(entries, total_matched, limit, as_json=False):
+    shown = entries[:limit]
+    if as_json:
+        print(json.dumps({"total_matched": total_matched, "shown": len(shown), "entries": shown}, indent=2, ensure_ascii=False))
+        return
+    if not shown:
         print("No matching SIM entries found.")
         return
 
     grouped = defaultdict(list)
-    for e in entries[-args.limit :]:
+    for e in shown:
         grp = e.get("problem_group") or e.get("tool") or "general"
         grouped[grp].append(e)
 
-    print(f"SIM Query Results ({len(entries)} total matched, showing up to {args.limit}):\n")
+    print(f"SIM Query Results ({total_matched} total matched, showing up to {limit}):\n")
     for grp, items in grouped.items():
         print(f"## Problem Group: {grp} ({len(items)})")
         for it in items:
@@ -125,15 +137,57 @@ def cmd_query(args):
                     f"  - [{it.get('ts','')[:19]}] FAIL `{it.get('tool')}`: {it.get('cmd_preview','')} -> {it.get('error','')[:140]}"
                 )
             else:
+                prio = f", prio={it['priority_score']}" if it.get("priority_score") is not None else ""
                 print(
-                    f"  - [{it.get('id')}] ({it.get('status')}, {it.get('model','')}, {it.get('ts','')[:10]}) target=`{it.get('target')}`"
+                    f"  - [{it.get('id')}] ({it.get('status')}, {it.get('model','')}, {it.get('ts','')[:10]}{prio}) target=`{it.get('target')}`"
                 )
                 print(f"      Rationale: {it.get('rationale')}")
                 print(f"      Predicted: {it.get('predicted_outcome')}")
                 print(f"      Observed:  {it.get('observed_outcome')}")
+                if it.get("probe_diff"):
+                    print(f"      ProbeDiff: {it.get('probe_diff')}")
                 if it.get("eval_context"):
                     print(f"      EvalCtx:   {it.get('eval_context')}")
         print()
+
+
+def cmd_query(args):
+    entries = [e for e in read_entries() if e.get("event") == "experiment" or args.include_failures]
+    q = (args.query or "").lower().strip()
+    if args.domain:
+        entries = [e for e in entries if e.get("domain", "").lower() == args.domain.lower()]
+
+    mode = getattr(args, "mode", "any") or "any"
+    if q:
+        tokens = [t for t in q.split() if t]
+        if mode == "exact" or len(tokens) <= 1:
+            matched = [e for e in entries if q in json.dumps(e, ensure_ascii=False).lower()]
+            total_matched = len(matched)
+            selected = matched[-args.limit :]
+        else:
+            scored = []
+            for idx, e in enumerate(entries):
+                blob = json.dumps(e, ensure_ascii=False).lower()
+                hits = sum(1 for tok in tokens if tok in blob)
+                if (mode == "all" and hits == len(tokens)) or (mode == "any" and hits > 0):
+                    scored.append((hits, idx, e))
+            scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            total_matched = len(scored)
+            selected = [e for _, _, e in scored[: args.limit]]
+    else:
+        total_matched = len(entries)
+        selected = entries[-args.limit :]
+
+    _print_sim_items(selected, total_matched, args.limit, as_json=bool(getattr(args, "json", False)))
+
+
+def cmd_list(args):
+    entries = [e for e in read_entries() if e.get("event") == "experiment" or args.include_failures]
+    if args.domain:
+        entries = [e for e in entries if e.get("domain", "").lower() == args.domain.lower()]
+    total = len(entries)
+    selected = list(reversed(entries[-args.limit :]))
+    _print_sim_items(selected, total, args.limit, as_json=bool(getattr(args, "json", False)))
 
 
 def cmd_failures(args):
@@ -583,14 +637,28 @@ def main():
     p_log.add_argument("--predicted", required=True)
     p_log.add_argument("--observed", required=True)
     p_log.add_argument("--eval", dest="eval_context", default="")
+    p_log.add_argument("--probe-diff", dest="probe_diff", default="", help="Contrastive behavioral probe diff (Harness2)")
+    p_log.add_argument("--priority", type=float, default=None, help="Explicit repair/upgrade priority score")
+    p_log.add_argument("--downstream", type=float, default=None, help="Downstream dependence weight")
+    p_log.add_argument("--p-err", dest="p_err", type=float, default=None, help="Probability of undetected error (0..1)")
+    p_log.add_argument("--checkability", type=float, default=None, help="Automated verification checkability (0..1)")
+    p_log.add_argument("--cost", type=float, default=None, help="Relative execution cost (>0)")
     p_log.add_argument("--status", choices=["kept", "reverted", "failed", "pending"], default="kept")
     p_log.add_argument("--model", default="gemini-4")
 
-    p_q = sub.add_parser("query", help="Query past SIM entries grouped by problem_group")
+    p_q = sub.add_parser("query", help="Query past SIM entries grouped by problem_group (tokenized ranking)")
     p_q.add_argument("query", nargs="?", default="")
     p_q.add_argument("--domain")
+    p_q.add_argument("--mode", choices=["any", "all", "exact"], default="any", help="Multi-token match mode (default: any)")
     p_q.add_argument("--include-failures", action="store_true")
     p_q.add_argument("--limit", type=int, default=20)
+    p_q.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_ls = sub.add_parser("list", help="List most recent SIM ledger entries")
+    p_ls.add_argument("--domain")
+    p_ls.add_argument("--include-failures", action="store_true")
+    p_ls.add_argument("--limit", type=int, default=15)
+    p_ls.add_argument("--json", action="store_true", help="Emit JSON output")
 
     p_f = sub.add_parser("failures", help="List recent auto-captured PostToolUse tool failures")
     p_f.add_argument("--limit", type=int, default=15)
@@ -607,6 +675,8 @@ def main():
         cmd_log(args)
     elif args.cmd == "query":
         cmd_query(args)
+    elif args.cmd == "list":
+        cmd_list(args)
     elif args.cmd == "failures":
         cmd_failures(args)
     elif args.cmd == "audit":

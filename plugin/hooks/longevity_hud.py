@@ -91,7 +91,8 @@ def parse_tail_metrics(p: Path, sz: int):
                 "ts": _parse_iso_ts(o.get("created_at") or o.get("timestamp")),
             }
         )
-    return checkpoints, responses[-2:]
+    tail_uncached = sum(r["unc"] for r in responses)
+    return checkpoints, responses[-2:], tail_uncached
 
 
 def main():
@@ -130,7 +131,7 @@ def main():
             emit({})
             return
 
-        checkpoints, last_two = parse_tail_metrics(p, sz)
+        checkpoints, last_two, tail_uncached = parse_tail_metrics(p, sz)
         state["path"] = str(p)
         state["sz"] = sz
         state["mtime_ns"] = mtime_ns
@@ -165,6 +166,7 @@ def main():
         if checkpoints > prev_epoch:
             state["warned_120k"] = False
             state["warned_200k"] = False
+            state["warned_budget"] = False
             state["flip_count"] = 0
             state["flip_unc_total"] = 0
         elif cur_ctx < reset_thresh:
@@ -250,6 +252,18 @@ def main():
                         f"Re-prefilled ~{unc / 1000:.0f}k uncached tok. Use `wm-handoff` before resuming idle sessions.{crystal_short}"
                     )
                 state["last_cold_inv"] = cur_inv
+
+        # 3. Pre-spend uncached-burn budget rail (otari-inspired; opt-in via WM_UNCACHED_BUDGET_WARN)
+        try:
+            budget_warn = int(os.environ.get("WM_UNCACHED_BUDGET_WARN") or "0")
+        except Exception:
+            budget_warn = 0
+        if budget_warn > 0 and tail_uncached >= budget_warn and not state.get("warned_budget"):
+            alerts.append(
+                f"💰 **Uncached Budget Rail (~{tail_uncached / 1000:.0f}k / {budget_warn / 1000:.0f}k uncached tok):** "
+                f"Pre-spend threshold reached. Pin Hydrogen or run `wm-handoff` → fresh chat.{crystal_short}"
+            )
+            state["warned_budget"] = True
 
         _write_json_atomic(sf, state)
 

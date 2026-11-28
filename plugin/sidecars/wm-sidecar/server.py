@@ -328,6 +328,117 @@ def _list_crystals(limit: int = 20) -> list[dict]:
     return items
 
 
+def _sim_ledger_path() -> Path:
+    return Path(
+        os.environ.get(
+            "WM_SIM_LEDGER",
+            str(Path.home() / ".local" / "share" / "whitemagic" / "sim_ledger.jsonl"),
+        )
+    )
+
+
+def _probe_tricameral_status() -> dict:
+    sock_dir = Path(os.environ.get("WM_TRICAMERAL_SOCK_DIR") or "/tmp")
+    cua_sock = Path(os.environ.get("WM_CUA_HUGINN_SOCK") or "/tmp/wm_cua_huginn/wm_huginn.sock")
+    huginn_live = (sock_dir / "wm_huginn.sock").exists()
+    muninn_live = (sock_dir / "wm_muninn.sock").exists()
+    cua_huginn_live = cua_sock.exists()
+    schema = None
+    canonical = []
+    for cand in (
+        Path(__file__).resolve().parents[3] / "models" / "manifest.json",
+        Path.home() / ".gemini" / "config" / "plugins" / "whitemagic-agy-kit" / "models" / "manifest.json",
+    ):
+        if cand.is_file():
+            try:
+                m = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+                schema = m.get("schema")
+                prof = (m.get("profiles") or {}).get("tricameral-cua") or (m.get("profiles") or {}).get("tricameral") or []
+                canonical = [str(x) for x in prof[:6]]
+            except Exception:
+                pass
+            break
+    return {
+        "huginn_sock": huginn_live,
+        "muninn_sock": muninn_live,
+        "cua_huginn_sock": cua_huginn_live,
+        "manifest_schema": schema,
+        "canonical_spores": canonical,
+    }
+
+
+def _probe_tab_bridge_status() -> dict:
+    url = os.environ.get("WM_TAB_BRIDGE_URL") or "http://127.0.0.1:9455"
+    if os.environ.get("WM_SIDECAR_SKIP_BRIDGE_PROBE") == "1":
+        return {"online": False, "url": url, "skipped": True}
+    try:
+        from urllib.request import urlopen
+        with urlopen(f"{url.rstrip('/')}/health", timeout=0.15) as resp:
+            if resp.status == 200:
+                body = json.loads(resp.read(4096).decode("utf-8", errors="replace"))
+                return {
+                    "online": True,
+                    "url": url,
+                    "ready_to_close": int(body.get("readyToCloseCount") or body.get("ready_to_close") or 0),
+                    "huginn_ready": bool(body.get("huginnReady") or body.get("huginn_ready") or False),
+                }
+    except Exception:
+        pass
+    return {"online": False, "url": url}
+
+
+def _load_sim_summary(limit: int = 5) -> dict:
+    p = _sim_ledger_path()
+    if not p.is_file():
+        return {"present": False, "experiments": 0, "failures": 0, "unsynced": 0, "recent": []}
+    exps = 0
+    fails = 0
+    unsynced = 0
+    recent = []
+    try:
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                ev = o.get("event")
+                if ev == "experiment":
+                    exps += 1
+                    if not o.get("synced_wm3"):
+                        unsynced += 1
+                    recent.append({
+                        "kind": "exp",
+                        "id": str(o.get("id") or "")[:16],
+                        "group": str(o.get("problem_group") or "general")[:36],
+                        "status": str(o.get("status") or ""),
+                        "target": _redact_home(str(o.get("target") or ""))[:64],
+                        "ts": str(o.get("ts") or "")[:10],
+                    })
+                elif ev == "tool_failure":
+                    fails += 1
+                    recent.append({
+                        "kind": "fail",
+                        "id": str(o.get("tool") or "tool")[:24],
+                        "group": str(o.get("failure_type") or "failure")[:24],
+                        "status": "fail",
+                        "target": _redact_home(str(o.get("error") or o.get("cmd_preview") or ""))[:64],
+                        "ts": str(o.get("ts") or "")[:10],
+                    })
+    except Exception:
+        return {"present": False, "experiments": 0, "failures": 0, "unsynced": 0, "recent": []}
+    return {
+        "present": True,
+        "experiments": exps,
+        "failures": fails,
+        "unsynced": unsynced,
+        "recent": list(reversed(recent[-limit:])),
+    }
+
+
 def _build_status_payload() -> dict:
     telem_rows = _read_jsonl_tail(_telemetry_path(), 30)
     stops = [r for r in telem_rows if r.get("event", "stop") == "stop" and ("last_hit_pct" in r or "last_ctx" in r)]
@@ -413,6 +524,9 @@ def _build_status_payload() -> dict:
         "crystals": crystals,
         "cpr_ledger_tail": list(reversed(receipts)),
         "cua": _cua_status_snapshot(),
+        "tricameral": _probe_tricameral_status(),
+        "tab_bridge": _probe_tab_bridge_status(),
+        "sim": _load_sim_summary(5),
     }
 
 

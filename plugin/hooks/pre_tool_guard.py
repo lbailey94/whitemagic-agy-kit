@@ -41,6 +41,17 @@ _DESTRUCTIVE_CACHE = None
 _KEKKAI_RE_CACHE = None
 _SHELL_RE_CACHE = None
 _ENV_RE_CACHE = None
+_SECRET_PREFLIGHT_CACHE = None
+
+SECRET_PREFLIGHT_SPECS = (
+    (r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----", "PEM private key"),
+    (r"(?<![A-Za-z0-9_])(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{24,})", "GitHub token"),
+    (r"(?<![A-Za-z0-9_])sk-(?:ant|proj)-[A-Za-z0-9_-]{18,}", "LLM API key"),
+    (r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z_-]{35}", "Google API key"),
+    (r"(?<![A-Za-z0-9_])AKIA[0-9A-Z]{16}", "AWS access key"),
+    (r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}", "Hugging Face token"),
+    (r"(?<![A-Za-z0-9_])xox[baprs]-[0-9A-Za-z-]{16,}", "Slack token"),
+)
 
 
 def _state_dir() -> str:
@@ -85,6 +96,30 @@ def _get_env_re():
         import re
         _ENV_RE_CACHE = re.compile(r"^\.env(?:\.([A-Za-z0-9_.-]+))?$", re.IGNORECASE)
     return _ENV_RE_CACHE
+
+
+def _get_secret_preflight_patterns():
+    global _SECRET_PREFLIGHT_CACHE
+    if _SECRET_PREFLIGHT_CACHE is None:
+        import re
+        _SECRET_PREFLIGHT_CACHE = [(re.compile(p), label) for p, label in SECRET_PREFLIGHT_SPECS]
+    return _SECRET_PREFLIGHT_CACHE
+
+
+def check_secret_preflight_cmd(cmd: str):
+    """ghuntley/preflight + dsh credential-isolation guard: flag inline hardcoded secrets in shell args."""
+    if os.environ.get("WM_SECRET_PREFLIGHT_OFF") == "1" or not cmd:
+        return None
+    for pat, label in _get_secret_preflight_patterns():
+        m = pat.search(cmd)
+        if not m:
+            continue
+        tok = m.group(0)
+        low_tok = tok.lower()
+        if "example" in low_tok or "placeholder" in low_tok or "redacted" in low_tok or "xxxx" in low_tok or "00000000" in low_tok:
+            continue
+        return label
+    return None
 
 
 def check_huginn_kekkai_socket(cmd):
@@ -1904,6 +1939,16 @@ def main():
                         "reason": f"[Data-Loss Guard] {reason}. Confirm explicitly before proceeding.",
                     })
                     return
+            sec_label = check_secret_preflight_cmd(cmd)
+            if sec_label:
+                emit({
+                    "decision": "force_ask",
+                    "reason": (
+                        f"[Secret Preflight Guard] Inline {sec_label} detected in shell command. "
+                        "Use environment variables or credential shims, or confirm explicitly before proceeding."
+                    ),
+                })
+                return
             kekkai_reason = check_huginn_kekkai_socket(cmd)
             if kekkai_reason:
                 emit({"decision": "force_ask", "reason": kekkai_reason})

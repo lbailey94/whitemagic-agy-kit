@@ -1133,6 +1133,7 @@ struct HudState {
     epoch: u64,
     warned_120k: bool,
     warned_200k: bool,
+    warned_budget: bool,
     last_flip_step: String,
     last_cold_inv: i64,
     flip_count: u64,
@@ -1151,6 +1152,7 @@ fn load_hud_state(sf: &Path) -> HudState {
             "epoch",
             "warned_120k",
             "warned_200k",
+            "warned_budget",
             "last_flip_step",
             "last_cold_inv",
             "flip_count",
@@ -1163,6 +1165,7 @@ fn load_hud_state(sf: &Path) -> HudState {
     if let Some(v) = fields.get("epoch") { st.epoch = v.parse().unwrap_or(0); }
     if let Some(v) = fields.get("warned_120k") { st.warned_120k = v == "true"; }
     if let Some(v) = fields.get("warned_200k") { st.warned_200k = v == "true"; }
+    if let Some(v) = fields.get("warned_budget") { st.warned_budget = v == "true"; }
     if let Some(v) = fields.get("last_flip_step") { st.last_flip_step = v.clone(); }
     if let Some(v) = fields.get("last_cold_inv") { st.last_cold_inv = v.parse().unwrap_or(-99); }
     if let Some(v) = fields.get("flip_count") { st.flip_count = v.parse().unwrap_or(0); }
@@ -1172,13 +1175,14 @@ fn load_hud_state(sf: &Path) -> HudState {
 
 fn save_hud_state(sf: &Path, st: &HudState) {
     let body = format!(
-        "{{\"path\":\"{}\",\"sz\":{},\"mtime_ns\":{},\"epoch\":{},\"warned_120k\":{},\"warned_200k\":{},\"last_flip_step\":\"{}\",\"last_cold_inv\":{},\"flip_count\":{},\"flip_unc_total\":{}}}",
+        "{{\"path\":\"{}\",\"sz\":{},\"mtime_ns\":{},\"epoch\":{},\"warned_120k\":{},\"warned_200k\":{},\"warned_budget\":{},\"last_flip_step\":\"{}\",\"last_cold_inv\":{},\"flip_count\":{},\"flip_unc_total\":{}}}",
         json_escape(&st.path),
         st.sz,
         st.mtime_ns,
         st.epoch,
         if st.warned_120k { "true" } else { "false" },
         if st.warned_200k { "true" } else { "false" },
+        if st.warned_budget { "true" } else { "false" },
         json_escape(&st.last_flip_step),
         st.last_cold_inv,
         st.flip_count,
@@ -1328,6 +1332,7 @@ fn run_hud() {
         return;
     }
 
+    let tail_uncached: u64 = responses.iter().map(|r| r.unc).sum();
     let last_pr = &responses[responses.len() - 1];
     let prev_pr = if responses.len() >= 2 { Some(&responses[responses.len() - 2]) } else { None };
     let unc = last_pr.unc;
@@ -1350,6 +1355,7 @@ fn run_hud() {
     if checkpoints > state.epoch {
         state.warned_120k = false;
         state.warned_200k = false;
+        state.warned_budget = false;
         state.flip_count = 0;
         state.flip_unc_total = 0;
     } else if cur_ctx < reset_thresh {
@@ -1465,6 +1471,20 @@ fn run_hud() {
             }
             state.last_cold_inv = cur_inv;
         }
+    }
+
+    let budget_warn: u64 = env::var("WM_UNCACHED_BUDGET_WARN")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    if budget_warn > 0 && tail_uncached >= budget_warn && !state.warned_budget {
+        alerts.push(format!(
+            "💰 **Uncached Budget Rail (~{:.0}k / {:.0}k uncached tok):** Pre-spend threshold reached. Pin Hydrogen or run `wm-handoff` → fresh chat.{}",
+            (tail_uncached as f64) / 1000.0,
+            (budget_warn as f64) / 1000.0,
+            crystal_short
+        ));
+        state.warned_budget = true;
     }
 
     save_hud_state(&sf, &state);
@@ -2468,6 +2488,78 @@ fn check_destructive_cmd(cmd: &str) -> Option<&'static str> {
         }
     }
     let _ = (lb, has_ascii_word_ci as fn(&[u8], &[u8]) -> Option<usize>);
+    None
+}
+
+fn is_token_placeholder(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    low.contains("example") || low.contains("placeholder") || low.contains("redacted") || low.contains("xxxx") || low.contains("00000000")
+}
+
+fn match_prefixed_token(cmd: &str, prefix: &str, min_tail: usize, allow_dash: bool, allow_under: bool, upper_only: bool) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = cmd[start..].find(prefix) {
+        let pos = start + rel;
+        let prev_ok = pos == 0 || {
+            let pb = bytes[pos - 1];
+            !(pb.is_ascii_alphanumeric() || pb == b'_')
+        };
+        if prev_ok {
+            let tail_start = pos + prefix.len();
+            let mut end = tail_start;
+            while end < bytes.len() {
+                let c = bytes[end];
+                let ok = if upper_only {
+                    c.is_ascii_uppercase() || c.is_ascii_digit()
+                } else {
+                    c.is_ascii_alphanumeric() || (allow_dash && c == b'-') || (allow_under && c == b'_')
+                };
+                if !ok {
+                    break;
+                }
+                end += 1;
+            }
+            if end - tail_start >= min_tail && !is_token_placeholder(&cmd[pos..end]) {
+                return true;
+            }
+        }
+        start = pos + prefix.len();
+    }
+    false
+}
+
+fn check_secret_preflight_cmd(cmd: &str) -> Option<&'static str> {
+    if env::var("WM_SECRET_PREFLIGHT_OFF").ok().as_deref() == Some("1") || cmd.is_empty() {
+        return None;
+    }
+    if cmd.contains("-----BEGIN ") && cmd.contains("PRIVATE KEY-----") {
+        return Some("PEM private key");
+    }
+    if match_prefixed_token(cmd, "ghp_", 20, false, false, false)
+        || match_prefixed_token(cmd, "github_pat_", 24, false, true, false)
+    {
+        return Some("GitHub token");
+    }
+    if match_prefixed_token(cmd, "sk-ant-", 18, true, true, false)
+        || match_prefixed_token(cmd, "sk-proj-", 18, true, true, false)
+    {
+        return Some("LLM API key");
+    }
+    if match_prefixed_token(cmd, "AIza", 35, true, true, false) {
+        return Some("Google API key");
+    }
+    if match_prefixed_token(cmd, "AKIA", 16, false, false, true) {
+        return Some("AWS access key");
+    }
+    if match_prefixed_token(cmd, "hf_", 20, false, false, false) {
+        return Some("Hugging Face token");
+    }
+    for pfx in ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"] {
+        if match_prefixed_token(cmd, pfx, 16, true, false, false) {
+            return Some("Slack token");
+        }
+    }
     None
 }
 
@@ -4475,6 +4567,14 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
     for c in &cmds {
         if let Some(reason) = check_destructive_cmd(c) {
             let msg = format!("[Data-Loss Guard] {}. Confirm explicitly before proceeding.", reason);
+            pretool_decision("force_ask", &msg);
+            return;
+        }
+        if let Some(sec_label) = check_secret_preflight_cmd(c) {
+            let msg = format!(
+                "[Secret Preflight Guard] Inline {} detected in shell command. Use environment variables or credential shims, or confirm explicitly before proceeding.",
+                sec_label
+            );
             pretool_decision("force_ask", &msg);
             return;
         }

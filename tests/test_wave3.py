@@ -2956,6 +2956,156 @@ def test_v470_ultra_efficiency_cockpit_neon_and_spool():
     )
 
 
+def test_v480_harness_preflight_budget_sim_and_sidecar():
+    print("\n17. v4.8.0 Harness Upgrades (SIM Tokenized/Priority, Secret Preflight, Budget Rail, Sidecar Watchdog & agy-mode):")
+    sim_bin = KIT / "bin" / "wm-sim"
+    mode_bin = KIT / "bin" / "agy-mode"
+    guard_py = KIT / "plugin" / "hooks" / "pre_tool_guard.py"
+    hud_py = KIT / "plugin" / "hooks" / "longevity_hud.py"
+    sq_bin = Path.home() / ".local" / "bin" / "wm-squeeze"
+    if not sq_bin.is_file():
+        sq_bin = KIT / "tools" / "wm-squeeze" / "target" / "release" / "wm-squeeze"
+
+    with tempfile.TemporaryDirectory(prefix="wm_v480_") as td:
+        td_path = Path(td)
+        ledger = td_path / "sim_ledger.jsonl"
+        env_sim = {**os.environ, "WM_SIM_LEDGER": str(ledger)}
+
+        # 17a) wm-sim log with Harness2 probe-diff & Handoff-02 repair priority + tokenized query + list
+        r1 = subprocess.run(
+            [
+                sys.executable, str(sim_bin), "log",
+                "--domain", "harness", "--group", "agy-kit-v48", "--target", "pre_tool_guard.py",
+                "--rationale", "Add secret preflight and tokenized SIM query",
+                "--predicted", "All secret patterns flagged", "--observed", "Verified Py/Rust parity",
+                "--probe-diff", "inline-ghp-blocked-vs-env-allowed",
+                "--downstream", "4.0", "--p-err", "0.5", "--checkability", "1.0", "--cost", "2.0",
+            ],
+            capture_output=True, text=True, env=env_sim, timeout=5,
+        )
+        r2 = subprocess.run(
+            [
+                sys.executable, str(sim_bin), "log",
+                "--domain", "tui", "--group", "wm3-tui-cockpit", "--target", "src/ops.rs",
+                "--rationale", "Surface tricameral and CUA sockets in TUI",
+                "--predicted", "Zero regression", "--observed", "76+ tests pass",
+            ],
+            capture_output=True, text=True, env=env_sim, timeout=5,
+        )
+        rq_multi = subprocess.run(
+            [sys.executable, str(sim_bin), "query", "harness agy-kit tui", "--json"],
+            capture_output=True, text=True, env=env_sim, timeout=5,
+        )
+        jq_multi = json.loads(rq_multi.stdout) if rq_multi.returncode == 0 else {}
+        r_ls = subprocess.run(
+            [sys.executable, str(sim_bin), "list", "--limit", "5", "--json"],
+            capture_output=True, text=True, env=env_sim, timeout=5,
+        )
+        j_ls = json.loads(r_ls.stdout) if r_ls.returncode == 0 else {}
+        entries_q = jq_multi.get("entries") or []
+        check(
+            "wm-sim multi-token query ranks multi-hit entries, computes priority=1.0, stores probe_diff & supports list",
+            r1.returncode == 0 and r2.returncode == 0 and "priority=1.0" in r1.stdout
+            and jq_multi.get("total_matched") == 2
+            and entries_q and entries_q[0].get("problem_group") == "agy-kit-v48"
+            and entries_q[0].get("probe_diff") == "inline-ghp-blocked-vs-env-allowed"
+            and entries_q[0].get("priority_score") == 1.0
+            and j_ls.get("total_matched") == 2,
+            f"r1={r1.stdout!r} jq={jq_multi}",
+        )
+
+        # 17b) Secret Preflight Guard Py/Rust exact parity (blocks inline secret, allows env var & placeholder)
+        fake_ghp = "ghp_" + "AbCdEfGhIjKlMnOpQrSt123456"
+        fake_placeholder = "ghp_" + "EXAMPLE000000000000000000"
+        payload_leak = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": f"curl -H 'Authorization: Bearer {fake_ghp}' https://api.example.com"}}})
+        payload_safe_env = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "curl -H 'Authorization: Bearer $GITHUB_TOKEN' https://api.example.com"}}})
+        payload_placeholder = json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": f"echo {fake_placeholder}"}}})
+
+        py_leak = json.loads(subprocess.run([sys.executable, "-S", "-B", str(guard_py)], input=payload_leak, capture_output=True, text=True, timeout=5).stdout)
+        py_safe = json.loads(subprocess.run([sys.executable, "-S", "-B", str(guard_py)], input=payload_safe_env, capture_output=True, text=True, timeout=5).stdout)
+        py_ph = json.loads(subprocess.run([sys.executable, "-S", "-B", str(guard_py)], input=payload_placeholder, capture_output=True, text=True, timeout=5).stdout)
+        rs_leak = json.loads(subprocess.run([str(sq_bin), "--pre-tool", "--fallback-py", str(guard_py)], input=payload_leak, capture_output=True, text=True, timeout=5).stdout)
+        rs_safe = json.loads(subprocess.run([str(sq_bin), "--pre-tool", "--fallback-py", str(guard_py)], input=payload_safe_env, capture_output=True, text=True, timeout=5).stdout)
+        rs_ph = json.loads(subprocess.run([str(sq_bin), "--pre-tool", "--fallback-py", str(guard_py)], input=payload_placeholder, capture_output=True, text=True, timeout=5).stdout)
+        check(
+            "Secret Preflight Guard flags inline credentials & allows $ENV/placeholders (Py/Rust parity)",
+            py_leak.get("decision") == "force_ask" and "[Secret Preflight Guard]" in py_leak.get("reason", "")
+            and rs_leak.get("decision") == "force_ask" and py_leak.get("reason") == rs_leak.get("reason")
+            and py_safe.get("decision") == "allow" and rs_safe.get("decision") == "allow"
+            and py_ph.get("decision") == "allow" and rs_ph.get("decision") == "allow",
+            f"py_leak={py_leak} rs_leak={rs_leak} py_ph={py_ph} rs_ph={rs_ph}",
+        )
+
+        # 17c) Uncached Budget Rail Py/Rust exact parity in longevity_hud
+        tx_b = td_path / "budget_tx.jsonl"
+        tx_b.write_text(
+            json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 120000, "cache_read_tokens": 10000, "model": "gemini-4-hydrogen-xhigh", "step_index": 1, "created_at": "2026-11-28T19:00:00Z"}) + "\n"
+            + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 130000, "cache_read_tokens": 15000, "model": "gemini-4-hydrogen-xhigh", "step_index": 2, "created_at": "2026-11-28T19:00:10Z"}) + "\n",
+            encoding="utf-8",
+        )
+        hud_in = json.dumps({"transcriptPath": str(tx_b), "conversationId": "budget-test-1", "invocationNum": 2})
+        env_b_py = {**os.environ, "WM_HOOK_STATE_DIR": str(td_path / "h_py"), "WM_UNCACHED_BUDGET_WARN": "200000", "WM_HANDOFF_CACHE_DIR": str(td_path / "hc")}
+        env_b_rs = {**os.environ, "WM_HOOK_STATE_DIR": str(td_path / "h_rs"), "WM_UNCACHED_BUDGET_WARN": "200000", "WM_HANDOFF_CACHE_DIR": str(td_path / "hc")}
+        hp = json.loads(subprocess.run([sys.executable, "-S", "-B", str(hud_py)], input=hud_in, capture_output=True, text=True, env=env_b_py, timeout=5).stdout)
+        hr = json.loads(subprocess.run([str(sq_bin), "--hud"], input=hud_in, capture_output=True, text=True, env=env_b_rs, timeout=5).stdout)
+        md_p = (((hp.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("metadata") or {}).get("user_markdown", "")
+        md_r = (((hr.get("injectSteps") or [{}])[0].get("systemMessage") or {}).get("metadata") or {}).get("user_markdown", "")
+        check(
+            "Uncached Budget Rail triggers identical alert in Python & Rust HUD when WM_UNCACHED_BUDGET_WARN exceeded",
+            "Uncached Budget Rail (~250k / 200k uncached tok)" in md_p and md_p == md_r,
+            f"py={md_p!r} rs={md_r!r}",
+        )
+
+        # 17d) agy-mode carbon profile resolves consolidated Pro bucket model
+        r_carb = subprocess.run([sys.executable, str(mode_bin), "carbon", "--dry-run"], capture_output=True, text=True, timeout=5)
+        check(
+            "agy-mode carbon --dry-run resolves Gemini 4 Carbon (High)",
+            r_carb.returncode == 0 and "Gemini 4 Carbon (High)" in r_carb.stdout,
+            f"out={r_carb.stdout!r}",
+        )
+
+        # 17e) wm-sidecar /api/status exposes tricameral, tab_bridge, sim & live budget status
+        import urllib.request
+        sidecar_py = KIT / "plugin" / "sidecars" / "wm-sidecar" / "server.py"
+        sc_env = {
+            **os.environ,
+            "WM_SIM_LEDGER": str(ledger),
+            "WM_SIDECAR_SKIP_BRIDGE_PROBE": "1",
+            "WM_HANDOFF_CACHE_DIR": str(td_path / "sc_cache"),
+        }
+        sc_proc = subprocess.Popen([sys.executable, str(sidecar_py), "--port", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=sc_env, text=True)
+        try:
+            disc_f = td_path / "sc_cache" / "sidecar.json"
+            port = 0
+            for _ in range(40):
+                if disc_f.is_file():
+                    try:
+                        port = int(json.loads(disc_f.read_text(encoding="utf-8")).get("port") or 0)
+                        if port > 0:
+                            break
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+            st_j = {}
+            if port > 0:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as r:
+                    st_j = json.loads(r.read().decode("utf-8"))
+            sim_j = st_j.get("sim") or {}
+            tri_j = st_j.get("tricameral") or {}
+            tb_j = st_j.get("tab_bridge") or {}
+            check(
+                "wm-sidecar /api/status surfaces tricameral manifest/sockets, tab_bridge probe & SIM summary",
+                st_j.get("ok") is True
+                and sim_j.get("present") is True and sim_j.get("experiments") == 2 and len(sim_j.get("recent") or []) == 2
+                and "huginn_sock" in tri_j and tri_j.get("manifest_schema") == "wm.tricameral.models/1.2"
+                and tb_j.get("skipped") is True and tb_j.get("online") is False,
+                f"sim={sim_j} tri={tri_j} tb={tb_j}",
+            )
+        finally:
+            sc_proc.terminate()
+            sc_proc.wait(timeout=4)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="agy_hook_state_") as state_td:
         os.environ["WM_HOOK_STATE_DIR"] = state_td
@@ -2976,7 +3126,8 @@ def main():
         test_v460_multihost_codex_cursor_and_cpr_translate()
         test_c2_grimoire_profiles_mandala_exec_and_sidecar_telemetry()
         test_v470_ultra_efficiency_cockpit_neon_and_spool()
-    print(f"\n=== Wave 3/4/v4.7.0 Test Summary: {PASS} passed, {FAIL} failed ===")
+        test_v480_harness_preflight_budget_sim_and_sidecar()
+    print(f"\n=== Wave 3/4/v4.8.0 Test Summary: {PASS} passed, {FAIL} failed ===")
     sys.exit(0 if FAIL == 0 else 1)
 
 

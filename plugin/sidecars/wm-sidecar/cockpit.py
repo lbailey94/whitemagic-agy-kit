@@ -353,6 +353,18 @@ def collect_live_cockpit(now: float | None = None) -> dict[str, Any]:
     idle_sec = max(0, int(now_ts - float(act["last_turn_epoch"] or now_ts)))
     ttl_state, ttl_ret = _ttl_classification(idle_sec)
 
+    try:
+        budget_warn = int(os.environ.get("WM_UNCACHED_BUDGET_WARN") or "1500000")
+    except Exception:
+        budget_warn = 1_500_000
+    try:
+        budget_hard = int(os.environ.get("WM_UNCACHED_BUDGET_HARD") or "3000000")
+    except Exception:
+        budget_hard = 3_000_000
+    tot_unc = int(act["tot_uncached"] or 0)
+    budget_status = "exceeded" if tot_unc >= max(budget_hard, 1) else ("warn" if tot_unc >= max(budget_warn, 1) else "ok")
+    budget_pct = round(min(100.0, 100.0 * tot_unc / max(budget_hard, 1)), 1)
+
     active_payload = {
         "conv_id": act["conv_id"],
         "conv_short": act["conv_id"][:12],
@@ -370,9 +382,13 @@ def collect_live_cockpit(now: float | None = None) -> dict[str, Any]:
         "last_hit_pct": act["last_hit_pct"],
         "avg_hit_pct": act["avg_hit_pct"],
         "last_uncached_delta": act["last_uncached_delta"],
-        "tot_uncached": act["tot_uncached"],
+        "tot_uncached": tot_unc,
         "tot_cached": act["tot_cached"],
         "tot_output": act["tot_output"],
+        "uncached_budget_warn": budget_warn,
+        "uncached_budget_hard": budget_hard,
+        "uncached_budget_pct": budget_pct,
+        "budget_status": budget_status,
         "flips": act["flips"],
         "compactions": act["compactions"],
         "last_turn_epoch": act["last_turn_epoch"],
