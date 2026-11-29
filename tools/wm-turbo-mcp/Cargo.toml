@@ -1,0 +1,15 @@
+[package]
+name = "wm-turbo-mcp"
+version = "4.0.0"
+edition = "2024"
+description = "Native Rust 5-tool fast MCP server (batch_search, apply_edits, read_slices, run_checks, code_graph) for whitemagic-agy-kit (~2MB RSS)"
+
+[dependencies]
+regex = "1"
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

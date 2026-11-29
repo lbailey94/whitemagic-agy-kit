@@ -3218,6 +3218,41 @@ def test_v490_phase12_native_rust_ocria_sim_and_sidecar():
             f"rc={r_ocr.returncode}",
         )
 
+        # 18d) Native Rust wm-turbo-mcp 5-tool MCP parity (initialize, tools/list, apply_edits, batch_search, read_slices, run_checks, code_graph, Content-Length)
+        tmcp_rs = KIT / "tools" / "wm-turbo-mcp" / "target" / "release" / "wm-turbo-mcp"
+        if not tmcp_rs.is_file():
+            tmcp_rs = LOCAL_BIN / "wm-turbo-mcp"
+        if tmcp_rs.is_file():
+            env_tm = os.environ.copy()
+            env_tm["WM_FAST_NO_STATS"] = "1"
+            (tdp / "demo.py").write_text("\n".join(f"x{i} = {i}" for i in range(20)) + "\ntarget_val = 1\n", encoding="utf-8")
+            reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "antigravity-cli", "version": "1.6.0"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "code_graph", "arguments": {"mode": "overview", "root": str(KIT / "tools" / "wm-squeeze")}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "apply_edits", "arguments": {"cwd": td, "edits": [{"path": "demo.py", "hunks": [{"target": "target_val = 1", "replacement": "target_val = 2", "startLine": 1, "endLine": 5}]}]}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "run_checks", "arguments": {"cwd": td, "outputMode": "compact", "commands": [{"name": "ls", "command": "ls"}]}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "read_slices", "arguments": {"cwd": td, "slices": [{"path": "demo.py", "ranges": [[19, 21]]}]}}},
+            ]
+            p_tm = subprocess.run([str(tmcp_rs)], input="\n".join(json.dumps(r) for r in reqs) + "\n", capture_output=True, text=True, env=env_tm, timeout=15)
+            resps = {r["id"]: r for r in (json.loads(ln) for ln in p_tm.stdout.splitlines() if ln.strip())}
+            tnames = [t["name"] for t in resps.get(2, {}).get("result", {}).get("tools", [])]
+            check(
+                "Rust wm-turbo-mcp passes 5-tool MCP parity (initialize, tools/list, code_graph, apply_edits auto-relocate, run_checks squeezed, read_slices)",
+                p_tm.returncode == 0
+                and p_tm.stderr == ""
+                and resps.get(1, {}).get("result", {}).get("serverInfo", {}).get("name") == "whitemagic-agy-fast"
+                and tnames == ["batch_search", "apply_edits", "read_slices", "run_checks", "code_graph"]
+                and not resps.get(3, {}).get("result", {}).get("isError")
+                and "main.rs" in resps.get(3, {}).get("result", {}).get("content", [{}])[0].get("text", "")
+                and not resps.get(4, {}).get("result", {}).get("isError")
+                and "auto-relocated" in resps.get(4, {}).get("result", {}).get("content", [{}])[0].get("text", "")
+                and not resps.get(5, {}).get("result", {}).get("isError")
+                and "squeezed" in resps.get(5, {}).get("result", {}).get("content", [{}])[0].get("text", "")
+                and "target_val = 2" in resps.get(6, {}).get("result", {}).get("content", [{}])[0].get("text", ""),
+                f"rc={p_tm.returncode} tnames={tnames}",
+            )
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="agy_hook_state_") as state_td:

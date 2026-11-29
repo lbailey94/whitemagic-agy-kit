@@ -1,0 +1,1082 @@
+use regex::Regex;
+use serde_json::Value;
+use std::collections::{BTreeSet, HashSet};
+use std::env;
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+pub const DEFAULT_INLINE_MAX_BYTES: usize = 8_800;
+pub const MCP_CALL_BUDGET_SEC: usize = 170;
+
+pub fn home_dir() -> PathBuf {
+    env::var("HOME")
+        .or_else(|_| env::var("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+}
+
+pub fn expand_home(input: &str) -> String {
+    if input == "~" {
+        return home_dir().to_string_lossy().into_owned();
+    }
+    if let Some(rest) = input.strip_prefix("~/").or_else(|| input.strip_prefix("~\\")) {
+        return home_dir().join(rest).to_string_lossy().into_owned();
+    }
+    input.to_string()
+}
+
+pub fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+pub fn resolve_path(input: &str, base_dir: Option<&Path>) -> PathBuf {
+    let expanded = expand_home(input.trim());
+    let p = Path::new(&expanded);
+    if p.is_absolute() {
+        normalize_lexically(p)
+    } else {
+        let root = match base_dir {
+            Some(b) => {
+                let be = expand_home(&b.to_string_lossy());
+                let bp = PathBuf::from(be);
+                if bp.is_absolute() {
+                    bp
+                } else {
+                    env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(bp)
+                }
+            }
+            None => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        };
+        normalize_lexically(&root.join(p))
+    }
+}
+
+pub fn to_posix_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+pub fn relative_posix(base: &Path, target: &Path) -> String {
+    if let Ok(rel) = target.strip_prefix(base) {
+        let s = to_posix_path(rel);
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    // Compute relative path with .. if needed
+    let norm_b = normalize_lexically(base);
+    let norm_t = normalize_lexically(target);
+    let b_comps: Vec<_> = norm_b.components().collect();
+    let t_comps: Vec<_> = norm_t.components().collect();
+    let mut common = 0;
+    while common < b_comps.len() && common < t_comps.len() && b_comps[common] == t_comps[common] {
+        common += 1;
+    }
+    let mut rel = PathBuf::new();
+    for _ in common..b_comps.len() {
+        rel.push("..");
+    }
+    for c in &t_comps[common..] {
+        rel.push(c.as_os_str());
+    }
+    let s = to_posix_path(&rel);
+    if s.is_empty() {
+        target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| to_posix_path(target))
+    } else {
+        s
+    }
+}
+
+pub fn is_likely_binary(buf: &[u8]) -> bool {
+    let lim = buf.len().min(8192);
+    buf[..lim].contains(&0)
+}
+
+pub struct TextFileData {
+    pub content: String,
+    pub eol: &'static str,
+    pub mode: u32,
+    pub raw_bytes: Vec<u8>,
+}
+
+pub fn read_text_file(path: &Path, max_bytes: usize) -> Result<TextFileData, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("{e}: {}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("Not a regular file: {}", path.display()));
+    }
+    let size = meta.len() as usize;
+    if size > max_bytes {
+        return Err(format!(
+            "File exceeds maximum size ({size} bytes > {max_bytes} bytes): {}",
+            path.display()
+        ));
+    }
+    let raw_bytes = fs::read(path).map_err(|e| format!("{e}: {}", path.display()))?;
+    if is_likely_binary(&raw_bytes) {
+        return Err(format!("Binary file cannot be read as text: {}", path.display()));
+    }
+    let content = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let mut crlf_count = 0usize;
+    let mut lf_only_count = 0usize;
+    let bytes = content.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'\n' {
+            if i > 0 && bytes[i - 1] == b'\r' {
+                crlf_count += 1;
+            } else {
+                lf_only_count += 1;
+            }
+        }
+    }
+    let eol = if crlf_count > lf_only_count { "\r\n" } else { "\n" };
+    let mode = meta.permissions().mode() & 0o7777;
+    Ok(TextFileData {
+        content,
+        eol,
+        mode,
+        raw_bytes,
+    })
+}
+
+pub fn default_ignore_dirs() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        [
+            ".git",
+            ".hg",
+            ".svn",
+            "node_modules",
+            "dist",
+            "build",
+            "out",
+            "target",
+            ".next",
+            ".nuxt",
+            ".svelte-kit",
+            ".cache",
+            ".turbo",
+            "coverage",
+            "__pycache__",
+            ".venv",
+            "venv",
+            ".tox",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".ruff_cache",
+            ".gradle",
+            ".idea",
+            "vendor",
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
+fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn split_brace_alternatives(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&inner[start..]);
+    parts
+}
+
+pub fn glob_to_regex_source(pattern: &str) -> String {
+    let trimmed = pattern.trim().replace('\\', "/");
+    let normalized = trimmed.strip_prefix("./").unwrap_or(&trimmed);
+    let chars: Vec<(usize, char)> = normalized.char_indices().collect();
+    let mut out = String::from("^");
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let (byte_i, ch) = chars[idx];
+        match ch {
+            '*' => {
+                if idx + 1 < chars.len() && chars[idx + 1].1 == '*' {
+                    if idx + 2 < chars.len() && chars[idx + 2].1 == '/' {
+                        out.push_str("(?:.*/)?");
+                        idx += 3;
+                    } else {
+                        out.push_str(".*");
+                        idx += 2;
+                    }
+                } else {
+                    out.push_str("[^/]*");
+                    idx += 1;
+                }
+            }
+            '?' => {
+                out.push_str("[^/]");
+                idx += 1;
+            }
+            '[' => {
+                if let Some(rel_close) = normalized[byte_i + 1..].find(']') {
+                    let close_byte = byte_i + 1 + rel_close;
+                    let raw_inner = &normalized[byte_i + 1..close_byte];
+                    let escaped = raw_inner.replace('\\', "\\\\");
+                    if let Some(rest) = escaped.strip_prefix('!') {
+                        out.push_str("[^");
+                        out.push_str(rest);
+                        out.push(']');
+                    } else {
+                        out.push('[');
+                        out.push_str(&escaped);
+                        out.push(']');
+                    }
+                    // Advance idx past close_byte
+                    while idx < chars.len() && chars[idx].0 <= close_byte {
+                        idx += 1;
+                    }
+                } else {
+                    out.push_str("\\[");
+                    idx += 1;
+                }
+            }
+            '{' => {
+                if let Some(close_byte) = find_matching_brace(normalized, byte_i) {
+                    let inner = &normalized[byte_i + 1..close_byte];
+                    let alts = split_brace_alternatives(inner);
+                    let sub: Vec<String> = alts
+                        .into_iter()
+                        .map(|p| {
+                            let s = glob_to_regex_source(p);
+                            s[1..s.len() - 1].to_string()
+                        })
+                        .collect();
+                    out.push_str("(?:");
+                    out.push_str(&sub.join("|"));
+                    out.push(')');
+                    while idx < chars.len() && chars[idx].0 <= close_byte {
+                        idx += 1;
+                    }
+                } else {
+                    out.push_str("\\{");
+                    idx += 1;
+                }
+            }
+            '.' | '+' | '^' | '$' | '(' | ')' | '|' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+                idx += 1;
+            }
+            _ => {
+                out.push(ch);
+                idx += 1;
+            }
+        }
+    }
+    out.push('$');
+    out
+}
+
+pub fn glob_to_regex(pattern: &str) -> Result<Regex, String> {
+    let src = glob_to_regex_source(pattern);
+    Regex::new(&src).map_err(|e| format!("Invalid glob pattern '{pattern}': {e}"))
+}
+
+pub struct WalkEntry {
+    pub rel_posix: String,
+    pub abs_path: PathBuf,
+    pub mtime: SystemTime,
+}
+
+pub struct WalkResult {
+    pub files: Vec<WalkEntry>,
+    pub truncated: bool,
+}
+
+pub fn walk_files(
+    root: &Path,
+    max_files: usize,
+    max_depth: usize,
+    include_hidden: bool,
+    filter: Option<&dyn Fn(&str) -> bool>,
+) -> WalkResult {
+    let ignore = default_ignore_dirs();
+    let mut files = Vec::new();
+    let mut truncated = false;
+
+    fn recurse(
+        dir: &Path,
+        rel_prefix: &str,
+        depth: usize,
+        max_files: usize,
+        max_depth: usize,
+        include_hidden: bool,
+        ignore: &HashSet<&str>,
+        filter: Option<&dyn Fn(&str) -> bool>,
+        files: &mut Vec<WalkEntry>,
+        truncated: &mut bool,
+    ) {
+        if depth > max_depth || *truncated {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for ent in entries {
+            if *truncated {
+                return;
+            }
+            let name_os = ent.file_name();
+            let name = name_os.to_string_lossy();
+            if !include_hidden && name.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            let rel = if rel_prefix.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            if ft.is_dir() {
+                let base_name = ent.file_name();
+                let bn = base_name.to_string_lossy();
+                if ignore.contains(bn.as_ref()) {
+                    continue;
+                }
+                recurse(
+                    &ent.path(),
+                    &rel,
+                    depth + 1,
+                    max_files,
+                    max_depth,
+                    include_hidden,
+                    ignore,
+                    filter,
+                    files,
+                    truncated,
+                );
+            } else if ft.is_file() {
+                if let Some(f) = filter {
+                    if !f(&rel) {
+                        continue;
+                    }
+                }
+                if files.len() >= max_files {
+                    *truncated = true;
+                    return;
+                }
+                let mtime = ent
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                files.push(WalkEntry {
+                    rel_posix: rel,
+                    abs_path: ent.path(),
+                    mtime,
+                });
+            }
+        }
+    }
+
+    recurse(
+        root,
+        "",
+        0,
+        max_files,
+        max_depth,
+        include_hidden,
+        ignore,
+        filter,
+        &mut files,
+        &mut truncated,
+    );
+    WalkResult { files, truncated }
+}
+
+// ---------- Output filtering & water-filling ----------
+
+pub fn strip_ansi(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])").unwrap()
+    });
+    re.replace_all(text, "").into_owned()
+}
+
+pub fn normalize_terminal_output(raw: &str) -> String {
+    let clean = strip_ansi(raw).replace("\r\n", "\n");
+    let lines: Vec<String> = clean
+        .split('\n')
+        .map(|line| {
+            if !line.contains('\r') {
+                line.to_string()
+            } else {
+                line.split('\r')
+                    .filter(|p| !p.is_empty())
+                    .last()
+                    .unwrap_or("")
+                    .to_string()
+            }
+        })
+        .collect();
+    lines.join("\n").trim_end().to_string()
+}
+
+pub fn slice_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+pub fn slice_safe_chars(text: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => &text[..idx],
+        None => text,
+    }
+}
+
+pub fn char_count(text: &str) -> usize {
+    text.chars().count()
+}
+
+pub fn truncate_with_byte_notice(text: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let total_bytes = text.len();
+    if total_bytes <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes < 56 {
+        if max_bytes <= 3 {
+            return slice_utf8_bytes(text, max_bytes).to_string();
+        }
+        return format!("{}...", slice_utf8_bytes(text, max_bytes - 3));
+    }
+    let max_notice_bytes = format!("\n... [truncated: showed {total_bytes} of {total_bytes} bytes]").len();
+    let cutoff_bytes = max_bytes.saturating_sub(max_notice_bytes);
+    let mut slice = slice_utf8_bytes(text, cutoff_bytes);
+    if let Some(last_nl) = slice.rfind('\n') {
+        if last_nl > 0 && last_nl * 10 > cutoff_bytes * 6 {
+            slice = &slice[..last_nl];
+        }
+    }
+    let shown_bytes = slice.len();
+    let res = format!("{slice}\n... [truncated: showed {shown_bytes} of {total_bytes} bytes]");
+    if res.len() <= max_bytes {
+        res
+    } else {
+        slice_utf8_bytes(&res, max_bytes).to_string()
+    }
+}
+
+pub fn truncate_with_notice(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let total_chars = char_count(text);
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    if max_chars < 48 {
+        if max_chars <= 3 {
+            return slice_safe_chars(text, max_chars).to_string();
+        }
+        return format!("{}...", slice_safe_chars(text, max_chars - 3));
+    }
+    let max_notice_len = format!("\n... [truncated: showed {total_chars} of {total_chars} chars]").len();
+    let cutoff = max_chars.saturating_sub(max_notice_len);
+    let mut slice = slice_safe_chars(text, cutoff);
+    if let Some(last_nl) = slice.rfind('\n') {
+        if char_count(&slice[..last_nl]) * 10 > cutoff * 6 {
+            slice = &slice[..last_nl];
+        }
+    }
+    let shown = char_count(slice);
+    let res = format!("{slice}\n... [truncated: showed {shown} of {total_chars} chars]");
+    if char_count(&res) <= max_chars {
+        res
+    } else {
+        slice_safe_chars(&res, max_chars).to_string()
+    }
+}
+
+pub fn fit_sections_to_budget(sections: &[String], max_chars: usize, separator: &str) -> String {
+    if sections.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+    let joined = sections.join(separator);
+    if char_count(&joined) <= max_chars {
+        return joined;
+    }
+    let sep_total = char_count(separator) * sections.len().saturating_sub(1);
+    if sep_total >= max_chars {
+        return truncate_with_notice(&joined, max_chars);
+    }
+    let mut remaining = max_chars - sep_total;
+    let mut budgets = vec![0usize; sections.len()];
+    let mut order: Vec<(usize, usize)> = sections
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, char_count(s)))
+        .collect();
+    order.sort_by_key(|&(_, len)| len);
+
+    for i in 0..order.len() {
+        let rem_cnt = order.len() - i;
+        let share = remaining / rem_cnt;
+        let (idx, len) = order[i];
+        if len <= share {
+            budgets[idx] = len;
+            remaining -= len;
+        } else {
+            for j in i..order.len() {
+                let rem = order.len() - j;
+                let alloc = remaining / rem;
+                budgets[order[j].0] = alloc;
+                remaining -= alloc;
+            }
+            break;
+        }
+    }
+    let fitted: Vec<String> = sections
+        .iter()
+        .enumerate()
+        .map(|(i, s)| truncate_with_notice(s, budgets[i]))
+        .collect();
+    let out = fitted.join(separator);
+    if char_count(&out) <= max_chars {
+        out
+    } else {
+        truncate_with_notice(&out, max_chars)
+    }
+}
+
+pub fn fit_sections_to_byte_budget(
+    sections: &[String],
+    max_chars: usize,
+    max_bytes: usize,
+    separator: &str,
+) -> String {
+    let char_fitted = fit_sections_to_budget(sections, max_chars, separator);
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if char_fitted.len() <= max_bytes {
+        return char_fitted;
+    }
+    let sep_bytes = separator.len() * sections.len().saturating_sub(1);
+    if sep_bytes >= max_bytes {
+        return truncate_with_byte_notice(&char_fitted, max_bytes);
+    }
+    let mut remaining = max_bytes - sep_bytes;
+    let mut budgets = vec![0usize; sections.len()];
+    let mut order: Vec<(usize, usize)> = sections
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i, s.len()))
+        .collect();
+    order.sort_by_key(|&(_, len)| len);
+    for i in 0..order.len() {
+        let rem_cnt = order.len() - i;
+        let share = remaining / rem_cnt;
+        let (idx, len) = order[i];
+        if len <= share {
+            budgets[idx] = len;
+            remaining -= len;
+        } else {
+            for j in i..order.len() {
+                let rem = order.len() - j;
+                let alloc = remaining / rem;
+                budgets[order[j].0] = alloc;
+                remaining -= alloc;
+            }
+            break;
+        }
+    }
+    let fitted: Vec<String> = sections
+        .iter()
+        .enumerate()
+        .map(|(i, s)| truncate_with_byte_notice(s, budgets[i]))
+        .collect();
+    let mut out = fitted.join(separator);
+    if char_count(&out) > max_chars {
+        out = truncate_with_notice(&out, max_chars);
+    }
+    if out.len() <= max_bytes {
+        out
+    } else {
+        truncate_with_byte_notice(&out, max_bytes)
+    }
+}
+
+fn is_failure_noise_line(line: &str) -> bool {
+    static ALWAYS_NOISE: OnceLock<Vec<Regex>> = OnceLock::new();
+    static JSON_INFO: OnceLock<Vec<Regex>> = OnceLock::new();
+    static JSON_ERR: OnceLock<Regex> = OnceLock::new();
+    let always = ALWAYS_NOISE.get_or_init(|| {
+        vec![
+            Regex::new(r"(?i)^\[ERROR\]\s*(?:To see the full stack trace|Re-run Maven using the -X|For more information about the errors|\[Help \d+\]|->\s*\[Help \d+\])").unwrap(),
+            Regex::new(r"^\(node:\d+\)\s*ExperimentalWarning:").unwrap(),
+            Regex::new(r"^\(Use `node --trace-warnings").unwrap(),
+        ]
+    });
+    if always.iter().any(|r| r.is_match(line)) {
+        return true;
+    }
+    let ji = JSON_INFO.get_or_init(|| {
+        vec![
+            Regex::new(r#"^\s*\{"level":(?:10|20|30)\b"#).unwrap(),
+            Regex::new(r#"(?i)^\s*\{[^}]*"level"\s*:\s*"(?:trace|debug|info)""#).unwrap(),
+        ]
+    });
+    let je = JSON_ERR.get_or_init(|| {
+        Regex::new(r#"(?i)"statusCode"\s*:\s*5\d\d|\b(?:error|exception|failed|fatal)\b"#).unwrap()
+    });
+    if ji.iter().any(|r| r.is_match(line)) {
+        return !je.is_match(line);
+    }
+    false
+}
+
+pub fn format_compact_command_output(
+    stdout: &str,
+    stderr: &str,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    error: Option<&str>,
+    max_chars: usize,
+) -> String {
+    static ERROR_RE: OnceLock<Regex> = OnceLock::new();
+    static ROOT_CAUSE_RE: OnceLock<Regex> = OnceLock::new();
+    static SUMMARY_RE: OnceLock<Regex> = OnceLock::new();
+
+    let out = normalize_terminal_output(stdout);
+    let err = normalize_terminal_output(stderr);
+    let combined = match (out.is_empty(), err.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => out,
+        (true, false) => err,
+        (false, false) => format!("{out}\n{err}"),
+    };
+
+    if let Some(e) = error {
+        return truncate_with_notice(&format!("spawn error: {e}"), max_chars);
+    }
+    if timed_out {
+        let lines: Vec<&str> = combined.split('\n').collect();
+        let tail = if combined.is_empty() {
+            String::new()
+        } else {
+            let start = lines.len().saturating_sub(20);
+            lines[start..].join("\n")
+        };
+        let msg = if tail.is_empty() {
+            "TIMED OUT (no output)".to_string()
+        } else {
+            format!("TIMED OUT\n{tail}")
+        };
+        return truncate_with_notice(&msg, max_chars);
+    }
+    if exit_code == Some(0) {
+        if combined.is_empty() {
+            return "OK".to_string();
+        }
+        let summary_re = SUMMARY_RE.get_or_init(|| {
+            Regex::new(r"(?i)\b(passed|tests?|specs?|suites?|ok|warnings?|errors?|built in|compiled|done in|finished)\b").unwrap()
+        });
+        let lines: Vec<&str> = combined
+            .split('\n')
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let sum_lines: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| summary_re.is_match(l))
+            .collect();
+        let picked: Vec<&str> = if !sum_lines.is_empty() {
+            sum_lines[sum_lines.len().saturating_sub(2)..].to_vec()
+        } else if lines.len() <= 2 {
+            lines
+        } else {
+            vec![lines[lines.len() - 1]]
+        };
+        return truncate_with_notice(&picked.join(" | "), max_chars.min(320));
+    }
+
+    let raw_lines: Vec<&str> = combined.split('\n').collect();
+    let filtered: Vec<&str> = raw_lines
+        .iter()
+        .copied()
+        .filter(|l| !is_failure_noise_line(l))
+        .collect();
+    let lines = if filtered.is_empty() { raw_lines } else { filtered };
+    let cleaned = lines.join("\n");
+    if char_count(&cleaned) <= max_chars {
+        return if cleaned.is_empty() {
+            format!(
+                "Exited with code {}",
+                exit_code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
+            )
+        } else {
+            cleaned
+        };
+    }
+
+    let root_re = ROOT_CAUSE_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^\s*(?:description|action):|caused by:|application failed to start|⎯+\s*failed tests|compilation error)").unwrap()
+    });
+    let err_re = ERROR_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:\berr!|\b(?:error|fail|failed|failing|exception|traceback|panic|fatal|assertion|syntaxerror|typeerror|referenceerror|zoderror|validationerror|ts\d{4}|e\d{4}|cannot find|not found|unexpected|undefined)\b|caused by:|application failed to start|compilation error|<<<\s*(?:failure|error)|找不到符号|符号:|位置:)").unwrap()
+    });
+
+    let mut keep = BTreeSet::new();
+    for (i, line) in lines.iter().enumerate() {
+        if root_re.is_match(line) {
+            let from = i.saturating_sub(1);
+            let to = (i + 8).min(lines.len().saturating_sub(1));
+            for j in from..=to {
+                keep.insert(j);
+            }
+        } else if err_re.is_match(line) {
+            let from = i.saturating_sub(1);
+            let to = (i + 3).min(lines.len().saturating_sub(1));
+            for j in from..=to {
+                keep.insert(j);
+            }
+        }
+    }
+    let tail_start = lines.len().saturating_sub(12);
+    for i in tail_start..lines.len() {
+        keep.insert(i);
+    }
+
+    let mut out_lines = Vec::new();
+    let mut prev: Option<usize> = None;
+    for idx in keep {
+        if let Some(p) = prev {
+            if idx > p + 1 {
+                out_lines.push(format!("... ({} lines omitted) ...", idx - p - 1));
+            }
+        }
+        out_lines.push(lines[idx].to_string());
+        prev = Some(idx);
+    }
+    truncate_with_notice(&out_lines.join("\n"), max_chars)
+}
+
+// ---------- Argument validation ----------
+
+pub fn describe_value_type(v: Option<&Value>) -> String {
+    match v {
+        None => "undefined".into(),
+        Some(Value::Null) => "null".into(),
+        Some(Value::Bool(b)) => format!("boolean ({b})"),
+        Some(Value::Number(n)) => format!("number ({n})"),
+        Some(Value::String(s)) => format!("string (len={})", s.chars().count()),
+        Some(Value::Array(a)) => format!("array (len={})", a.len()),
+        Some(Value::Object(_)) => "object".into(),
+    }
+}
+
+pub enum ParsedArray {
+    Ok(Vec<Value>),
+    CorruptedLiteral(Value),
+    Missing,
+    InvalidJson(String),
+    WrongType,
+}
+
+pub fn parse_maybe_json_array(v: Option<&Value>) -> ParsedArray {
+    match v {
+        None => ParsedArray::Missing,
+        Some(Value::Array(a)) => ParsedArray::Ok(a.clone()),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return ParsedArray::WrongType;
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(Value::Array(a)) => ParsedArray::Ok(a),
+                Ok(v @ Value::Null) | Ok(v @ Value::Bool(_)) => ParsedArray::CorruptedLiteral(v),
+                Ok(other) => ParsedArray::InvalidJson(format!(
+                    "decoded to {} instead of a JSON array",
+                    describe_value_type(Some(&other))
+                )),
+                Err(e) => ParsedArray::InvalidJson(e.to_string()),
+            }
+        }
+        Some(_) => ParsedArray::WrongType,
+    }
+}
+
+pub struct CorruptedItem {
+    pub label: String,
+    pub value_desc: String,
+    pub expected: String,
+}
+
+pub fn format_corrupted_array_error(
+    header: &str,
+    tool_name: &str,
+    items: &[CorruptedItem],
+    fallback_advice: &str,
+) -> String {
+    let mut details: Vec<String> = items
+        .iter()
+        .take(8)
+        .map(|it| format!("- {}: received {} instead of {}", it.label, it.value_desc, it.expected))
+        .collect();
+    if items.len() > 8 {
+        details.push(format!("- ... (+{} more corrupted entries)", items.len() - 8));
+    }
+    let mut lines = vec![format!(
+        "{header}: nested argument serialization corruption detected in call_mcp_tool."
+    )];
+    lines.extend(details);
+    lines.push(String::new());
+    lines.push(format!(
+        "Hint: untyped call_mcp_tool Arguments can occasionally collapse nested objects/arrays into booleans, null, or an empty array. Do NOT retry the same {tool_name} payload — {fallback_advice}"
+    ));
+    lines.join("\n")
+}
+
+pub fn clamp_int(v: Option<&Value>, min: i64, max: i64, fallback: i64) -> i64 {
+    let n = match v {
+        Some(Value::Number(num)) => num.as_i64().or_else(|| num.as_f64().map(|f| f as i64)),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                t.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f as i64)
+            }
+        }
+        _ => None,
+    };
+    match n {
+        Some(x) => x.clamp(min, max),
+        None => fallback,
+    }
+}
+
+// ---------- Process execution with timeout & output cap ----------
+
+pub struct ExecResult {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub error: Option<String>,
+}
+
+fn read_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = (cap - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+pub fn exec_binary(
+    bin: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    extra_env: Option<&[(String, String)]>,
+) -> ExecResult {
+    let t0 = Instant::now();
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(envs) = extra_env {
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return ExecResult {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: None,
+                timed_out: false,
+                duration_ms: t0.elapsed().as_millis() as u64,
+                error: Some(e.to_string()),
+            };
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let cap = max_output_bytes.max(1024);
+
+    let t_out = thread::spawn(move || stdout_pipe.map(|r| read_capped(r, cap)).unwrap_or_default());
+    let t_err = thread::spawn(move || stderr_pipe.map(|r| read_capped(r, cap)).unwrap_or_default());
+
+    let eff_timeout = Duration::from_millis(timeout_ms.max(100));
+    let mut timed_out = false;
+    let mut exit_code = None;
+    let mut poll_us: u64 = 100;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                exit_code = st.code();
+                break;
+            }
+            Ok(None) => {
+                if t0.elapsed() >= eff_timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_micros(poll_us));
+                poll_us = (poll_us * 2).min(10_000);
+            }
+            Err(_) => break,
+        }
+    }
+
+    let out_bytes = t_out.join().unwrap_or_default();
+    let err_bytes = t_err.join().unwrap_or_default();
+
+    ExecResult {
+        stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+        exit_code,
+        timed_out,
+        duration_ms: t0.elapsed().as_millis() as u64,
+        error: None,
+    }
+}
+
+pub fn run_shell_command(command: &str, cwd: &Path, timeout_ms: u64) -> ExecResult {
+    let shell = env::var("SHELL")
+        .ok()
+        .filter(|s| Path::new(s).is_file())
+        .unwrap_or_else(|| "/bin/sh".to_string());
+    // Prefer /bin/sh or bash -c for clean non-interactive execution
+    let bin = if Path::new("/bin/bash").is_file() {
+        "/bin/bash"
+    } else {
+        &shell
+    };
+    exec_binary(
+        bin,
+        &["-c".to_string(), command.to_string()],
+        cwd,
+        timeout_ms,
+        512 * 1024,
+        None,
+    )
+}
+
+pub fn find_executable(name: &str, env_override: Option<&str>) -> Option<PathBuf> {
+    if let Some(ev) = env_override {
+        if let Ok(explicit) = env::var(ev) {
+            let trimmed = explicit.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                if let Ok(m) = fs::metadata(&p) {
+                    if m.permissions().mode() & 0o111 != 0 {
+                        return Some(p);
+                    }
+                }
+            }
+            return None;
+        }
+    }
+    let mut cands = vec![home_dir().join(".local/bin").join(name)];
+    if let Ok(path_env) = env::var("PATH") {
+        for dir in path_env.split(':') {
+            if !dir.is_empty() {
+                cands.push(PathBuf::from(dir).join(name));
+            }
+        }
+    }
+    for cand in cands {
+        if cand.is_file() {
+            if let Ok(m) = fs::metadata(&cand) {
+                if m.permissions().mode() & 0o111 != 0 {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}

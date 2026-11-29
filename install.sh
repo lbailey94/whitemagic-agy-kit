@@ -128,7 +128,7 @@ fi
 if [ "$(uname -s)" = "Darwin" ] && [ ! -e "${LOCAL_BIN}/cursor" ] && [ -x "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" ]; then
     ln -sf "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" "${LOCAL_BIN}/cursor"
 fi
-echo "=== 1. Building Rust binaries: wm-squeeze, wm-codegraph, wm-sim, wm-sidecar, wm-ocria & muninn-engine ==="
+echo "=== 1. Building Rust binaries: wm-squeeze, wm-codegraph, wm-sim, wm-sidecar, wm-ocria, wm-turbo-mcp & muninn-engine ==="
 BUILT_RUST_SIM=0
 if [ "${WM_SKIP_CARGO:-0}" -eq 1 ]; then
     echo "Skipping Cargo build (WM_SKIP_CARGO=1)"
@@ -138,6 +138,7 @@ elif command -v cargo >/dev/null 2>&1; then
     SIM_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-sim/target}"
     SC_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-sidecar/target}"
     OCR_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-ocria/target}"
+    TMCP_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-turbo-mcp/target}"
     TRI_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-tricameral-engine/target}"
     cargo build --release --manifest-path "${KIT_DIR}/tools/wm-squeeze/Cargo.toml"
     install_bin "${SQ_TARGET}/release/wm-squeeze" "${LOCAL_BIN}/wm-squeeze"
@@ -159,7 +160,12 @@ elif command -v cargo >/dev/null 2>&1; then
             install_bin "${OCR_TARGET}/release/wm-ocria" "${LOCAL_BIN}/wm-ocria"
         fi
     fi
-    echo "Installed ${LOCAL_BIN}/wm-squeeze, wm-codegraph, wm-sim, wm-sidecar & wm-ocria"
+    if [ -f "${KIT_DIR}/tools/wm-turbo-mcp/Cargo.toml" ]; then
+        if cargo build --release --manifest-path "${KIT_DIR}/tools/wm-turbo-mcp/Cargo.toml"; then
+            install_bin "${TMCP_TARGET}/release/wm-turbo-mcp" "${LOCAL_BIN}/wm-turbo-mcp"
+        fi
+    fi
+    echo "Installed ${LOCAL_BIN}/wm-squeeze, wm-codegraph, wm-sim, wm-sidecar, wm-ocria & wm-turbo-mcp"
     if [ "$SKIP_TRICAMERAL_ENGINE" -eq 0 ] && [ -f "${KIT_DIR}/tools/wm-tricameral-engine/Cargo.toml" ]; then
         if cargo build --release --manifest-path "${KIT_DIR}/tools/wm-tricameral-engine/Cargo.toml"; then
             install_bin "${TRI_TARGET}/release/muninn-engine" "${LOCAL_BIN}/muninn-engine"
@@ -319,17 +325,25 @@ def resolve_node() -> Path | None:
 
 node_bin = resolve_node()
 mcp_js = target_plugin / "dist" / "mcp-server.mjs"
-if node_bin and mcp_js.is_file():
+turbo_rs = local_bin / "wm-turbo-mcp"
+fast_tools_cfg = {
+    "batch_search": {"eager": True},
+    "apply_edits": {"eager": True},
+    "read_slices": {"eager": True},
+    "run_checks": {"eager": True},
+    "code_graph": {"eager": True},
+}
+if turbo_rs.is_file() and os.access(turbo_rs, os.X_OK):
+    servers["fast"] = {
+        "command": str(turbo_rs),
+        "args": [],
+        "tools": fast_tools_cfg,
+    }
+elif node_bin and mcp_js.is_file():
     servers["fast"] = {
         "command": str(node_bin),
         "args": [str(mcp_js)],
-        "tools": {
-            "batch_search": {"eager": True},
-            "apply_edits": {"eager": True},
-            "read_slices": {"eager": True},
-            "run_checks": {"eager": True},
-            "code_graph": {"eager": True},
-        },
+        "tools": fast_tools_cfg,
     }
 else:
     print(f"[WARN] Fused 'fast' MCP unavailable (node={node_bin}, mcp_js={mcp_js.is_file()}); falling back to 'codegraph'-only MCP.", file=sys.stderr)
@@ -753,7 +767,17 @@ cur_toml = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
 if cfg_path.is_file():
     shutil.copy2(cfg_path, cfg_path.with_name(f"config.toml.bak-{ts}"))
 
-if fast_mjs and Path(fast_mjs).is_file():
+turbo_rs = home / ".local" / "bin" / "wm-turbo-mcp"
+if turbo_rs.is_file() and os.access(turbo_rs, os.X_OK):
+    block = (
+        "# WhiteMagic Turbo Fast 5-tool MCP (v4.9.0 native Rust)\n"
+        "[mcp_servers.wm_fast]\n"
+        f'command = "{turbo_rs}"\n'
+        "args = []\n"
+        "startup_timeout_sec = 15\n"
+        "tool_timeout_sec = 60\n"
+    )
+elif fast_mjs and Path(fast_mjs).is_file():
     block = (
         "# WhiteMagic Turbo Fast 5-tool MCP (v4.6.0)\n"
         "[mcp_servers.wm_fast]\n"
@@ -762,6 +786,10 @@ if fast_mjs and Path(fast_mjs).is_file():
         "startup_timeout_sec = 15\n"
         "tool_timeout_sec = 60\n"
     )
+else:
+    block = ""
+
+if block:
     if "[mcp_servers.wm_fast]" in cur_toml:
         cur_toml = re.sub(
             r"(?ms)^(?:# WhiteMagic Turbo Fast[^\n]*\n)?\[mcp_servers\.wm_fast\]\n.*?(?=\n\[|\Z)",
@@ -926,7 +954,9 @@ def _find_local(name: str) -> str | None:
         return str(cand)
     return shutil.which(name)
 
-if fast_mjs and Path(fast_mjs).is_file():
+if _find_local("wm-turbo-mcp"):
+    servers["wm_fast"] = {"command": _find_local("wm-turbo-mcp"), "args": [], "env": dict(base_env)}
+elif fast_mjs and Path(fast_mjs).is_file():
     servers["wm_fast"] = {"command": node_cmd, "args": [fast_mjs], "env": dict(base_env)}
 elif _find_local("wm-codegraph"):
     servers["wm_fast"] = {"command": _find_local("wm-codegraph"), "args": ["--mcp"], "env": dict(base_env)}

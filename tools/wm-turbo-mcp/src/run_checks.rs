@@ -1,0 +1,424 @@
+use crate::squeeze::try_run_with_wm_squeeze;
+use crate::util::{
+    CorruptedItem, DEFAULT_INLINE_MAX_BYTES, ExecResult, MCP_CALL_BUDGET_SEC, ParsedArray,
+    clamp_int, describe_value_type, fit_sections_to_byte_budget, format_compact_command_output,
+    format_corrupted_array_error, normalize_terminal_output, parse_maybe_json_array, resolve_path,
+    run_shell_command, truncate_with_byte_notice, truncate_with_notice,
+};
+use serde_json::{Map, Value};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct NormalizedCmd {
+    name: String,
+    command: String,
+    cwd: PathBuf,
+    timeout_ms: u64,
+}
+
+struct CheckOutcome {
+    spec: NormalizedCmd,
+    result: Option<ExecResult>,
+    passed: bool,
+    squeezed: bool,
+}
+
+pub fn run_checks(args: &Map<String, Value>) -> (String, bool) {
+    let parsed = parse_maybe_json_array(args.get("commands"));
+    let raw_cmds = match parsed {
+        ParsedArray::Ok(v) => v,
+        ParsedArray::CorruptedLiteral(lit) => {
+            return (
+                format_corrupted_array_error(
+                    "Validation failed",
+                    "run_checks",
+                    &[CorruptedItem {
+                        label: "commands".into(),
+                        value_desc: describe_value_type(Some(&lit)),
+                        expected: "an array of command specs".into(),
+                    }],
+                    "immediately fall back to a single compound run_command call.",
+                ),
+                true,
+            );
+        }
+        ParsedArray::WrongType
+            if matches!(args.get("commands"), Some(Value::Bool(_)) | Some(Value::Null)) =>
+        {
+            return (
+                format_corrupted_array_error(
+                    "Validation failed",
+                    "run_checks",
+                    &[CorruptedItem {
+                        label: "commands".into(),
+                        value_desc: describe_value_type(args.get("commands")),
+                        expected: "an array of command specs".into(),
+                    }],
+                    "immediately fall back to a single compound run_command call.",
+                ),
+                true,
+            );
+        }
+        _ => {
+            return (
+                "Error: 'commands' must be a non-empty array of check commands.".into(),
+                true,
+            );
+        }
+    };
+
+    if raw_cmds.is_empty() {
+        return (
+            "Error: 'commands' must be a non-empty array of check commands.".into(),
+            true,
+        );
+    }
+    if raw_cmds.len() > 12 {
+        return (
+            "Error: 'commands' supports at most 12 commands per call.".into(),
+            true,
+        );
+    }
+
+    let mut corrupted = Vec::new();
+    for (i, raw) in raw_cmds.iter().enumerate() {
+        if !raw.is_string() && !raw.is_object() {
+            corrupted.push(CorruptedItem {
+                label: format!("commands[{i}]"),
+                value_desc: describe_value_type(Some(raw)),
+                expected: "a command string or object ({ name?, command, cwd?, timeoutSec? })"
+                    .into(),
+            });
+        }
+    }
+    if !corrupted.is_empty() {
+        return (
+            format_corrupted_array_error(
+                "Validation failed",
+                "run_checks",
+                &corrupted,
+                "immediately fall back to a single compound run_command call.",
+            ),
+            true,
+        );
+    }
+
+    let base_cwd = match args.get("cwd").and_then(|v| v.as_str()) {
+        Some(c) if !c.trim().is_empty() => resolve_path(c, None),
+        _ => env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
+    match fs::metadata(&base_cwd) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return (format!("Error: cwd is not a directory: {}", base_cwd.display()), true),
+        Err(_) => return (format!("Error: cwd does not exist: {}", base_cwd.display()), true),
+    }
+
+    let concurrency = clamp_int(args.get("concurrency"), 1, 8, 4) as usize;
+    let default_timeout_sec =
+        clamp_int(args.get("timeoutSec"), 1, MCP_CALL_BUDGET_SEC as i64, 60) as u64;
+    let output_mode = if args.get("outputMode").and_then(|v| v.as_str()) == Some("full") {
+        "full"
+    } else {
+        "compact"
+    };
+    let no_squeeze = args.get("noSqueeze").and_then(|v| v.as_bool()).unwrap_or(false);
+    let max_chars = clamp_int(
+        args.get("maxChars"),
+        500,
+        DEFAULT_INLINE_MAX_BYTES as i64,
+        8_000,
+    ) as usize;
+    let max_bytes = DEFAULT_INLINE_MAX_BYTES;
+
+    let mut normalized = Vec::with_capacity(raw_cmds.len());
+    for (i, raw) in raw_cmds.iter().enumerate() {
+        let (name_opt, cmd_str, cwd_val, to_val) = match raw {
+            Value::String(s) => (None, s.as_str(), None, None),
+            Value::Object(o) => (
+                o.get("name").and_then(|v| v.as_str()),
+                o.get("command").and_then(|v| v.as_str()).unwrap_or(""),
+                o.get("cwd"),
+                o.get("timeoutSec"),
+            ),
+            _ => unreachable!(),
+        };
+        if cmd_str.trim().is_empty() {
+            return (
+                format!("Error: commands[{i}] must contain a non-empty 'command' string."),
+                true,
+            );
+        }
+        let cmd_cwd = match cwd_val {
+            None | Some(Value::Null) => base_cwd.clone(),
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    base_cwd.clone()
+                } else {
+                    let resolved = resolve_path(t, Some(&base_cwd));
+                    match fs::metadata(&resolved) {
+                        Ok(m) if m.is_dir() => resolved,
+                        Ok(_) => {
+                            return (
+                                format!(
+                                    "Error: commands[{i}].cwd is not a directory: {}",
+                                    resolved.display()
+                                ),
+                                true,
+                            );
+                        }
+                        Err(_) => {
+                            return (
+                                format!(
+                                    "Error: commands[{i}].cwd does not exist: {}",
+                                    resolved.display()
+                                ),
+                                true,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => return (format!("Error: commands[{i}].cwd must be a string path."), true),
+        };
+        let cmd_timeout_sec = clamp_int(
+            to_val,
+            1,
+            MCP_CALL_BUDGET_SEC as i64,
+            default_timeout_sec as i64,
+        ) as u64;
+        let name = name_opt
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("check-{}", i + 1));
+        normalized.push(NormalizedCmd {
+            name,
+            command: cmd_str.trim().to_string(),
+            cwd: cmd_cwd,
+            timeout_ms: cmd_timeout_sec * 1000,
+        });
+    }
+
+    let safe_budget_ms = (MCP_CALL_BUDGET_SEC as u64) * 1000;
+    let wall_start = Instant::now();
+    let deadline = wall_start + Duration::from_millis(safe_budget_ms);
+
+    let total = normalized.len();
+    let results_slot: Mutex<Vec<Option<CheckOutcome>>> =
+        Mutex::new((0..total).map(|_| None).collect());
+    let next_idx = AtomicUsize::new(0);
+    let specs_ref = &normalized;
+    let worker_count = concurrency.min(total);
+
+    thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                let spec = &specs_ref[idx];
+                let now = Instant::now();
+                let outcome = if now >= deadline
+                    || deadline.saturating_duration_since(now).as_millis() < 100
+                {
+                    CheckOutcome {
+                        spec: NormalizedCmd {
+                            name: spec.name.clone(),
+                            command: spec.command.clone(),
+                            cwd: spec.cwd.clone(),
+                            timeout_ms: spec.timeout_ms,
+                        },
+                        result: None,
+                        passed: false,
+                        squeezed: false,
+                    }
+                } else {
+                    let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+                    let eff_to = spec.timeout_ms.min(rem_ms);
+                    let mut squeezed = false;
+                    let res = if output_mode == "compact" && !no_squeeze {
+                        if let Some(sq) =
+                            try_run_with_wm_squeeze(&spec.command, &spec.cwd, eff_to, max_chars.min(4000))
+                        {
+                            squeezed = true;
+                            sq
+                        } else {
+                            run_shell_command(&spec.command, &spec.cwd, eff_to)
+                        }
+                    } else {
+                        run_shell_command(&spec.command, &spec.cwd, eff_to)
+                    };
+                    let passed = res.error.is_none() && !res.timed_out && res.exit_code == Some(0);
+                    CheckOutcome {
+                        spec: NormalizedCmd {
+                            name: spec.name.clone(),
+                            command: spec.command.clone(),
+                            cwd: spec.cwd.clone(),
+                            timeout_ms: spec.timeout_ms,
+                        },
+                        result: Some(res),
+                        passed,
+                        squeezed,
+                    }
+                };
+                if let Ok(mut guard) = results_slot.lock() {
+                    guard[idx] = Some(outcome);
+                }
+            });
+        }
+    });
+
+    let wall_ms = wall_start.elapsed().as_millis() as u64;
+    let outcomes: Vec<CheckOutcome> = results_slot
+        .into_inner()
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let passed_cnt = outcomes.iter().filter(|o| o.passed).count();
+    let not_run_cnt = outcomes.iter().filter(|o| o.result.is_none()).count();
+    let failed_cnt = outcomes.len() - passed_cnt - not_run_cnt;
+
+    let mut counts = vec![format!("{passed_cnt}/{} passed", outcomes.len())];
+    if failed_cnt > 0 {
+        counts.push(format!("{failed_cnt} failed"));
+    }
+    if not_run_cnt > 0 {
+        counts.push(format!(
+            "{not_run_cnt} not run (call time budget of {}s used up; run them in another call)",
+            safe_budget_ms / 1000
+        ));
+    }
+    let summary_header = format!("Checks: {} (wall: {wall_ms}ms)", counts.join(", "));
+
+    let usable_chars = max_chars.saturating_sub(summary_header.len() + 4).max(200);
+    let failed_budget = if failed_cnt > 0 {
+        usable_chars
+            .saturating_sub(passed_cnt * 120 + not_run_cnt * 100)
+            .checked_div(failed_cnt)
+            .unwrap_or(160)
+            .max(160)
+    } else {
+        320
+    };
+    let full_per_cmd_budget = (usable_chars / outcomes.len().max(1)).max(160);
+
+    let blocks: Vec<String> = outcomes
+        .iter()
+        .map(|o| {
+            let Some(ref result) = o.result else {
+                return format!("## [NOT RUN] {}\n$ {}", o.spec.name, o.spec.command);
+            };
+            let badge = if result.error.is_some() {
+                "ERROR".to_string()
+            } else if result.timed_out {
+                "TIMEOUT".to_string()
+            } else if o.passed {
+                "PASS".to_string()
+            } else {
+                format!(
+                    "FAIL (exit {})",
+                    result
+                        .exit_code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "err".into())
+                )
+            };
+
+            if output_mode == "full" {
+                let out_n = normalize_terminal_output(&result.stdout);
+                let err_n = normalize_terminal_output(&result.stderr);
+                let combined = match (out_n.is_empty(), err_n.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => out_n,
+                    (true, false) => err_n,
+                    (false, false) => format!("{out_n}\n{err_n}"),
+                };
+                let body = if let Some(ref e) = result.error {
+                    format!("spawn error: {e}")
+                } else {
+                    truncate_with_notice(
+                        if combined.is_empty() { "(no output)" } else { &combined },
+                        full_per_cmd_budget,
+                    )
+                };
+                return format!(
+                    "## [{badge}] {} ({}ms)\n$ {}\n{body}",
+                    o.spec.name, result.duration_ms, o.spec.command
+                );
+            }
+
+            if o.squeezed {
+                let st = result.stdout.trim();
+                let se = result.stderr.trim();
+                let raw_comb = match (st.is_empty(), se.is_empty()) {
+                    (true, true) => String::new(),
+                    (false, true) => st.to_string(),
+                    (true, false) => se.to_string(),
+                    (false, false) => format!("{st}\n{se}"),
+                };
+                let sq_tag = if raw_comb.contains("cache-hit") {
+                    "squeezed+cached"
+                } else {
+                    "squeezed"
+                };
+                if o.passed {
+                    let one_line = if raw_comb.is_empty() {
+                        "ok".to_string()
+                    } else {
+                        let collapsed: Vec<&str> = raw_comb.lines().map(|l| l.trim()).collect();
+                        truncate_with_notice(&collapsed.join(" | "), 280)
+                    };
+                    return format!(
+                        "- [PASS {}ms, {sq_tag}] {} (`{}`): {one_line}",
+                        result.duration_ms, o.spec.name, o.spec.command
+                    );
+                }
+                let fail_body = truncate_with_notice(
+                    if raw_comb.is_empty() { "(no output)" } else { &raw_comb },
+                    failed_budget,
+                );
+                return format!(
+                    "## [{badge} {}ms, {sq_tag}] {}\n$ {}\n{fail_body}",
+                    result.duration_ms, o.spec.name, o.spec.command
+                );
+            }
+
+            let body = format_compact_command_output(
+                &result.stdout,
+                &result.stderr,
+                result.exit_code,
+                result.timed_out,
+                result.error.as_deref(),
+                if o.passed { 300 } else { failed_budget },
+            );
+            if o.passed {
+                format!(
+                    "- [PASS {}ms] {} (`{}`): {body}",
+                    result.duration_ms, o.spec.name, o.spec.command
+                )
+            } else {
+                format!(
+                    "## [{badge} {}ms] {}\n$ {}\n{body}",
+                    result.duration_ms, o.spec.name, o.spec.command
+                )
+            }
+        })
+        .collect();
+
+    let body_budget = max_chars.saturating_sub(summary_header.len() + 2);
+    let body_byte_budget = max_bytes.saturating_sub(summary_header.len() + 2);
+    let fitted = fit_sections_to_byte_budget(&blocks, body_budget, body_byte_budget, "\n\n");
+    let joined = format!("{summary_header}\n\n{fitted}");
+    let text = truncate_with_notice(&joined, max_chars);
+    let text = truncate_with_byte_notice(&text, max_bytes);
+    (text, false)
+}
