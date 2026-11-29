@@ -128,7 +128,7 @@ fi
 if [ "$(uname -s)" = "Darwin" ] && [ ! -e "${LOCAL_BIN}/cursor" ] && [ -x "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" ]; then
     ln -sf "/Applications/Cursor.app/Contents/Resources/app/bin/cursor" "${LOCAL_BIN}/cursor"
 fi
-echo "=== 1. Building Rust binaries: wm-squeeze, wm-codegraph, wm-sim, wm-sidecar, wm-ocria, wm-turbo-mcp & muninn-engine ==="
+echo "=== 1. Building Rust binaries: wm-squeeze, wm-codegraph, wm-sim, wm-sidecar, wm-ocria, wm-turbo-mcp, wm-fleet & muninn-engine ==="
 BUILT_RUST_SIM=0
 if [ "${WM_SKIP_CARGO:-0}" -eq 1 ]; then
     echo "Skipping Cargo build (WM_SKIP_CARGO=1)"
@@ -139,6 +139,7 @@ elif command -v cargo >/dev/null 2>&1; then
     SC_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-sidecar/target}"
     OCR_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-ocria/target}"
     TMCP_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-turbo-mcp/target}"
+    FLT_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-fleet/target}"
     TRI_TARGET="${CARGO_TARGET_DIR:-${KIT_DIR}/tools/wm-tricameral-engine/target}"
     cargo build --release --manifest-path "${KIT_DIR}/tools/wm-squeeze/Cargo.toml"
     install_bin "${SQ_TARGET}/release/wm-squeeze" "${LOCAL_BIN}/wm-squeeze"
@@ -165,7 +166,12 @@ elif command -v cargo >/dev/null 2>&1; then
             install_bin "${TMCP_TARGET}/release/wm-turbo-mcp" "${LOCAL_BIN}/wm-turbo-mcp"
         fi
     fi
-    echo "Installed ${LOCAL_BIN}/wm-squeeze, wm-codegraph, wm-sim, wm-sidecar, wm-ocria & wm-turbo-mcp"
+    if [ -f "${KIT_DIR}/tools/wm-fleet/Cargo.toml" ]; then
+        if cargo build --release --manifest-path "${KIT_DIR}/tools/wm-fleet/Cargo.toml"; then
+            install_bin "${FLT_TARGET}/release/wm-fleet" "${LOCAL_BIN}/wm-fleet"
+        fi
+    fi
+    echo "Installed ${LOCAL_BIN}/wm-squeeze, wm-codegraph, wm-sim, wm-sidecar, wm-ocria, wm-turbo-mcp & wm-fleet"
     if [ "$SKIP_TRICAMERAL_ENGINE" -eq 0 ] && [ -f "${KIT_DIR}/tools/wm-tricameral-engine/Cargo.toml" ]; then
         if cargo build --release --manifest-path "${KIT_DIR}/tools/wm-tricameral-engine/Cargo.toml"; then
             install_bin "${TRI_TARGET}/release/muninn-engine" "${LOCAL_BIN}/muninn-engine"

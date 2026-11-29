@@ -3253,6 +3253,35 @@ def test_v490_phase12_native_rust_ocria_sim_and_sidecar():
                 f"rc={p_tm.returncode} tnames={tnames}",
             )
 
+        # 18e) Native Rust wm-fleet multi-tier router & pre-spend budget engine
+        flt_rs = KIT / "tools" / "wm-fleet" / "target" / "release" / "wm-fleet"
+        if not flt_rs.is_file():
+            flt_rs = LOCAL_BIN / "wm-fleet"
+        if flt_rs.is_file():
+            env_fl = os.environ.copy()
+            env_fl["WM_HANDOFF_CACHE_DIR"] = td
+            env_fl["WM_FLEET_LEDGER"] = str(Path(td) / "fleet_ledger.jsonl")
+            r_sec = subprocess.run([str(flt_rs), "plan", "--lane", "s:tier1-local:echo ghp_1234567890abcdef1234567890", "--json"], env=env_fl, capture_output=True, text=True, timeout=5)
+            r_bud = subprocess.run([str(flt_rs), "plan", "--lane", "h:tier2-hydrogen:plan", "--max-usd", "0.01", "--json"], env=env_fl, capture_output=True, text=True, timeout=5)
+            r_t3 = subprocess.run([str(flt_rs), "plan", "--lane", "n:tier3-neon:arch", "--json"], env=env_fl, capture_output=True, text=True, timeout=5)
+            r_run = subprocess.run([str(flt_rs), "run", "--concurrency", "2", "--json", "--lane", "a:tier1-local:echo ok1", "--lane", "b:tier1-local:echo ok2"], env=env_fl, capture_output=True, text=True, timeout=15)
+            run_j = json.loads(r_run.stdout) if r_run.returncode == 0 else {}
+            r_st = subprocess.run([str(flt_rs), "status", "--json"], env=env_fl, capture_output=True, text=True, timeout=5)
+            st_j = json.loads(r_st.stdout) if r_st.returncode == 0 else {}
+            check(
+                "Rust wm-fleet enforces Secret Preflight (rc=2), Pre-Spend Budget & Tier-3 guard (rc=3) & runs concurrent $0 lanes w/ SHA256 receipt",
+                r_sec.returncode == 2
+                and r_bud.returncode == 3
+                and r_t3.returncode == 3
+                and r_run.returncode == 0
+                and run_j.get("ok") is True
+                and (run_j.get("receipt") or {}).get("lanes_passed") == 2
+                and len((run_j.get("receipt") or {}).get("receipt_sha256", "")) == 64
+                and (st_j.get("totals") or {}).get("runs") == 1
+                and (st_j.get("totals") or {}).get("local_offload_pct") == 100.0,
+                f"sec={r_sec.returncode} bud={r_bud.returncode} t3={r_t3.returncode} run={r_run.returncode}",
+            )
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="agy_hook_state_") as state_td:

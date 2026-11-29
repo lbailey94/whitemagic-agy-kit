@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
-const VERSION: &str = "4.8.0";
+const VERSION: &str = "4.9.0";
 const MAX_RECEIPT_BYTES: usize = 16_384;
 const MAX_CUA_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
@@ -74,6 +74,93 @@ fn grimoire_profile_path() -> PathBuf {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".local/share/whitemagic/grimoire_profile.json"))
+}
+
+fn fleet_ledger_path() -> PathBuf {
+    env::var("WM_FLEET_LEDGER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".local/share/whitemagic/fleet_ledger.jsonl"))
+}
+
+fn load_fleet_summary() -> Value {
+    let lp = fleet_ledger_path();
+    let sp = handoff_cache_dir().join("fleet_state.json");
+    let max_usd: f64 = env::var("WM_FLEET_MAX_USD")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5.0);
+    let max_tok: u64 = env::var("WM_FLEET_MAX_UNCACHED_TOK")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(250_000);
+    let now_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cutoff = now_s.saturating_sub(86_400);
+
+    let mut runs = 0u64;
+    let mut lanes = 0u64;
+    let mut zero_lanes = 0u64;
+    let mut usd_24h = 0.0f64;
+    let mut tok_24h = 0u64;
+    let mut last_run_id: Value = Value::Null;
+    let mut last_status: Value = Value::Null;
+
+    let ledger_exists = lp.is_file();
+    if ledger_exists {
+        for r in read_jsonl_tail(&lp, 200) {
+            runs += 1;
+            let ts = r.get("ts_epoch").and_then(|x| x.as_u64()).unwrap_or(0);
+            let usd = r.get("actual_usd").or_else(|| r.get("est_usd")).and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let tok = r.get("actual_uncached_tok").or_else(|| r.get("est_uncached_tok")).and_then(|x| x.as_u64()).unwrap_or(0);
+            lanes += r.get("lanes_total").and_then(|x| x.as_u64()).unwrap_or(0);
+            zero_lanes += r.get("zero_cost_lanes").and_then(|x| x.as_u64()).unwrap_or(0);
+            if ts >= cutoff {
+                usd_24h += usd;
+                tok_24h += tok;
+            }
+            if let Some(id) = r.get("run_id").and_then(|x| x.as_str()) {
+                last_run_id = json!(id);
+            }
+            if let Some(st) = r.get("status").and_then(|x| x.as_str()) {
+                last_status = json!(st);
+            }
+        }
+    }
+    let live_state: Value = fs::read_to_string(&sp)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let present = ledger_exists || !live_state.is_null();
+    let offload_pct = if lanes > 0 {
+        ((zero_lanes as f64 / lanes as f64) * 1000.0).round() / 10.0
+    } else {
+        100.0
+    };
+    let budget_status = if usd_24h >= max_usd || tok_24h >= max_tok {
+        "blocked"
+    } else if usd_24h >= max_usd * 0.8 || tok_24h >= (max_tok * 8) / 10 {
+        "warn"
+    } else {
+        "ok"
+    };
+    json!({
+        "present": present,
+        "budget_status": budget_status,
+        "usd_24h": (usd_24h * 10_000.0).round() / 10_000.0,
+        "usd_cap": max_usd,
+        "uncached_tok_24h": tok_24h,
+        "uncached_tok_cap": max_tok,
+        "runs": runs,
+        "lanes": lanes,
+        "zero_cost_lanes": zero_lanes,
+        "local_offload_pct": offload_pct,
+        "last_run_id": last_run_id,
+        "last_status": last_status,
+    })
 }
 
 fn sim_ledger_path() -> PathBuf {
@@ -981,6 +1068,7 @@ fn build_status_payload(shared: &AppShared) -> Value {
         "tricameral": probe_tricameral_status(),
         "tab_bridge": probe_tab_bridge_status(),
         "sim": load_sim_summary(5),
+        "fleet": load_fleet_summary(),
     })
 }
 

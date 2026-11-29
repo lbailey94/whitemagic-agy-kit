@@ -5,6 +5,7 @@ tools/wm-ocria/target/
 tools/wm-sim/target/
 tools/wm-sidecar/target/
 tools/wm-turbo-mcp/target/
+tools/wm-fleet/target/
 tools/agy-turbo-mcp/node_modules/
 tools/agy-turbo-mcp/.tmp/
 *.tm7b
