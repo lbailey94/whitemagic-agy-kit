@@ -3225,7 +3225,7 @@ def test_v490_phase12_native_rust_ocria_sim_and_sidecar():
         if tmcp_rs.is_file():
             env_tm = os.environ.copy()
             env_tm["WM_FAST_NO_STATS"] = "1"
-            (tdp / "demo.py").write_text("\n".join(f"x{i} = {i}" for i in range(20)) + "\ntarget_val = 1\n", encoding="utf-8")
+            (Path(td) / "demo.py").write_text("\n".join(f"x{i} = {i}" for i in range(20)) + "\ntarget_val = 1\n", encoding="utf-8")
             reqs = [
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "antigravity-cli", "version": "1.6.0"}}},
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
