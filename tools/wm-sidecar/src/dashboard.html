@@ -83,6 +83,10 @@
   .pill.state-running { color: var(--warn); border-color: var(--warn); }
   .pill.state-spawned { color: var(--accent); border-color: var(--accent); }
   .pill.state-stop { color: var(--purple); border-color: var(--purple); }
+  .pill.state-scouting { color: var(--accent); border-color: var(--accent); }
+  .pill.state-attempt { color: var(--warn); border-color: var(--warn); }
+  .pill.state-duel-win { color: var(--ok); border-color: var(--ok); background: rgba(63, 185, 80, 0.14); }
+  .pill.state-duel-lose { color: var(--muted); border-color: var(--bd); }
   .hud-toast { margin-top: 5px; font-size: 10.5px; color: var(--accent); background: #0d1117; border: 1px solid var(--bd); border-radius: 6px; padding: 4px 7px; display: none; white-space: pre-wrap; word-break: break-word; }
   .hud-toast.show { display: block; }
   @keyframes pulse-cliff { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.62; transform: scale(1.04); } }
@@ -469,12 +473,19 @@ function renderGasBeacons(beacons) {
     const stTd = document.createElement("td");
     const st = String(b.state || "UNKNOWN").toUpperCase();
     const badge = document.createElement("span");
-    const stCls = st === "PASS" ? " state-pass"
-      : (st === "DONE" ? " state-done"
-      : (st === "FAIL" ? " state-fail"
-      : (st === "RUNNING" ? " state-running"
-      : (st === "SPAWNED" ? " state-spawned"
-      : (st === "STOP" ? " state-stop" : "")))));
+    const stateClsMap = {
+      PASS: " state-pass",
+      DONE: " state-done",
+      FAIL: " state-fail",
+      RUNNING: " state-running",
+      SPAWNED: " state-spawned",
+      STOP: " state-stop",
+      SCOUTING: " state-scouting",
+      ATTEMPT: " state-attempt",
+      DUEL_WIN: " state-duel-win",
+      DUEL_LOSE: " state-duel-lose",
+    };
+    const stCls = stateClsMap[st] || "";
     badge.className = "pill" + stCls;
     badge.textContent = st;
     stTd.appendChild(badge);

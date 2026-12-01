@@ -1,4 +1,4 @@
-//! wm-fleet — Native Rust Multi-Tier Fleet Router, GAS-v2 Merit Engine & Pre-Spend Budget Rail (v4.9.0)
+//! wm-fleet — Native Rust Multi-Tier Fleet Router, GAS-v2 Merit Engine & Pre-Spend Budget Rail (v4.13.0)
 //!
 //! Combines `ghuntley/underclass`-style single-binary concurrent lane coordination,
 //! `mozilla-ai/otari`-style fail-closed pre-spend budget rails, and **GAS-v2**
@@ -10,6 +10,10 @@
 //!   - tier2-grok       (paid) : wm-grok-fleet (ask/patch) / wm-grok-swarm fallback / cursor-agent
 //!   - tier2-hydrogen   (paid) : agy Gemini 4 Hydrogen
 //!   - tier3-neon       (paid) : agy Gemini 4 Neon (explicit --allow-tier3 required, <80k only)
+
+mod duel;
+mod immortal;
+mod scouts;
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -26,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "4.9.0";
+const VERSION: &str = "4.13.0";
 const DEFAULT_MAX_USD: f64 = 5.0;
 const DEFAULT_MAX_UNCACHED_TOK: u64 = 250_000;
 const DEFAULT_MAX_CTX_TOK: u64 = 80_000;
@@ -59,8 +63,34 @@ fn fleet_state_path() -> PathBuf {
     handoff_cache_dir().join("fleet_state.json")
 }
 
+fn sanitize_conv_id(conv_id: &str) -> String {
+    conv_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(20)
+        .collect()
+}
+
+fn vitals_path_in(cache_dir: &Path, conv: Option<&str>) -> PathBuf {
+    if let Some(cid) = conv {
+        let san = sanitize_conv_id(cid);
+        if !san.is_empty() {
+            let p = cache_dir.join(format!("vitals_{san}.json"));
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    cache_dir.join("vitals.json")
+}
+
+fn vitals_path_for(conv: Option<&str>) -> PathBuf {
+    vitals_path_in(&handoff_cache_dir(), conv)
+}
+
+#[allow(dead_code)]
 fn vitals_path() -> PathBuf {
-    handoff_cache_dir().join("vitals.json")
+    vitals_path_for(None)
 }
 
 fn fleet_ledger_path() -> PathBuf {
@@ -87,7 +117,7 @@ fn agy_telemetry_path() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".local/share/whitemagic/agy_telemetry.jsonl"))
 }
 
-fn fleet_beacons_path() -> PathBuf {
+pub(crate) fn fleet_beacons_path() -> PathBuf {
     env::var("WM_FLEET_BEACONS")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -102,7 +132,11 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn utc_iso_now() -> String {
+pub(crate) fn epoch_secs() -> u64 {
+    unix_now_secs()
+}
+
+pub(crate) fn utc_iso_now() -> String {
     let secs = unix_now_secs() as i64;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
@@ -123,7 +157,7 @@ fn utc_iso_now() -> String {
     format!("{yr:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
     let dig = h.finalize();
@@ -134,7 +168,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn canonical_json(v: &Value) -> String {
+pub(crate) fn canonical_json(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
         Value::Bool(b) => if *b { "true" } else { "false" }.into(),
@@ -173,7 +207,7 @@ fn probe_tricameral_socks() -> (bool, bool, bool) {
     (ok(&h) || h.exists(), ok(&m) || m.exists(), ok(&cua_sock) || cua_sock.exists())
 }
 
-fn find_exec(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_exec(name: &str) -> Option<PathBuf> {
     let mut cands = vec![home_dir().join(".local/bin").join(name)];
     if let Ok(path_env) = env::var("PATH") {
         for d in path_env.split(':') {
@@ -234,7 +268,7 @@ fn detect_inline_secret(text: &str) -> Option<&'static str> {
 // ---------- Tier Classification & Cost Model ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum Tier {
+pub(crate) enum Tier {
     Tier0Tricameral,
     Tier1Local,
     Tier2Grok,
@@ -251,7 +285,7 @@ impl Tier {
         Tier::Tier3Neon,
     ];
 
-    fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Tier::Tier0Tricameral => "tier0-tricameral",
             Tier::Tier1Local => "tier1-local",
@@ -261,7 +295,7 @@ impl Tier {
         }
     }
 
-    fn default_model(&self) -> &'static str {
+    pub(crate) fn default_model(&self) -> &'static str {
         match self {
             Tier::Tier0Tricameral => "huginn-s0",
             Tier::Tier1Local => "local-shell",
@@ -315,7 +349,7 @@ impl Tier {
         }
     }
 
-    fn parse(raw: &str, spec: &str, tricameral_live: bool) -> Result<Self, String> {
+    pub(crate) fn parse(raw: &str, spec: &str, tricameral_live: bool) -> Result<Self, String> {
         let low = raw.trim().to_ascii_lowercase();
         match low.as_str() {
             "tier0" | "tier0-tricameral" | "tricameral" | "s0" | "huginn" | "muninn" => {
@@ -1550,6 +1584,10 @@ fn append_beacon(beacon: &Value) {
     append_beacon_to(&fleet_beacons_path(), beacon);
 }
 
+pub(crate) fn append_beacon_line(rec: &Value) {
+    append_beacon(rec);
+}
+
 fn read_beacons_tail(
     path: &Path,
     tail: usize,
@@ -1676,7 +1714,7 @@ fn read_ledger_stats() -> LedgerStats {
 
 // ---------- Process Runner with Adaptive Micro-Backoff ----------
 
-fn run_cmd_timeout(bin: &str, args: &[String], cwd: &Path, timeout_sec: u64) -> (i32, bool, u64, String) {
+pub(crate) fn run_cmd_timeout(bin: &str, args: &[String], cwd: &Path, timeout_sec: u64) -> (i32, bool, u64, String) {
     let t0 = Instant::now();
     let mut cmd = Command::new(bin);
     cmd.args(args)
@@ -1925,6 +1963,33 @@ fn execute_lane_once(lane: &LaneSpec, tier: &Tier, dry_run: bool) -> (i32, bool,
     }
 }
 
+pub(crate) fn run_worker_for_tier(
+    tier: &Tier,
+    prompt: &str,
+    cwd: &Path,
+    timeout_sec: u64,
+    confined: bool,
+) -> (i32, bool, u64, String) {
+    let lane = LaneSpec {
+        name: "worker".into(),
+        tier: *tier,
+        spec: prompt.to_string(),
+        preset: "patch".into(),
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        timeout_sec: timeout_sec.max(1),
+        confined,
+        fallback: None,
+        est_usd: 0.0,
+        est_uncached_tok: 0,
+        archetype: "code".into(),
+        scope_paths: Vec::new(),
+        verify_cmd: None,
+        merit_score: 0.0,
+        model: tier.default_model().to_string(),
+    };
+    execute_lane_once(&lane, tier, false)
+}
+
 fn write_state_atomic(state: &Value) {
     let sp = fleet_state_path();
     if let Some(p) = sp.parent() {
@@ -1948,7 +2013,7 @@ fn append_receipt(receipt: &Value) {
     }
 }
 
-fn build_status_json(max_usd: f64, max_uncached_tok: u64) -> Value {
+fn build_status_json(max_usd: f64, max_uncached_tok: u64, vitals: &VitalsSnapshot) -> Value {
     let (tri_h, tri_m, tri_cua) = probe_tricameral_socks();
     let ledger = read_ledger_stats();
     let offload_pct = if ledger.total_lanes > 0 {
@@ -1997,6 +2062,15 @@ fn build_status_json(max_usd: f64, max_uncached_tok: u64) -> Value {
             "last_run_ts": ledger.last_run_ts,
             "last_run_status": ledger.last_run_status
         },
+        "vitals": {
+            "present": vitals.present,
+            "regime": vitals.regime,
+            "ctx_tok": vitals.ctx_tok,
+            "current_model": vitals.current_model,
+            "model_flips": vitals.model_flips,
+            "source": vitals.source,
+            "critical": vitals.is_critical(),
+        },
         "live_state": live_state
     })
 }
@@ -2005,15 +2079,19 @@ fn print_help() {
     println!("wm-fleet v{VERSION} (native Rust, GAS-v2) — Multi-Tier Fleet Router, Merit Engine & Budget Rail");
     println!();
     println!("Usage:");
-    println!("  wm-fleet status  [--json] [--max-usd N] [--max-uncached-tok N]");
-    println!("  wm-fleet budget  [--json] [--max-usd N] [--max-uncached-tok N]");
-    println!("  wm-fleet edict   <FILE> | --edict <FILE> [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--json]");
-    println!("  wm-fleet merit   [--archetype ARCH] [--ctx-tok N] [--current-model MODEL] [--allow-neon-above-80k] [--json]");
-    println!("  wm-fleet route   [--task TEXT] [--archetype ARCH] [--preferred-tier TIER] [--edict FILE] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--json]");
-    println!("  wm-fleet beacons [--tail N] [--run-id ID] [--lane NAME] [--json]");
-    println!("  wm-fleet plan    [--edict FILE] [--manifest FILE] [--lane NAME:TIER:SPEC ...] [--max-usd N] [--max-uncached-tok N] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--json]");
-    println!("  wm-fleet run     [--edict FILE] [--manifest FILE] [--lane NAME:TIER:SPEC ...] [--concurrency N] [--timeout N] [--retries N] [--max-usd N] [--max-uncached-tok N] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--confined] [--dry-run] [--json]");
+    println!("  wm-fleet status   [--conv ID] [--json] [--max-usd N] [--max-uncached-tok N]");
+    println!("  wm-fleet budget   [--conv ID] [--json] [--max-usd N] [--max-uncached-tok N]");
+    println!("  wm-fleet edict    <FILE> | --edict <FILE> [--conv ID] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--json]");
+    println!("  wm-fleet merit    [--conv ID] [--archetype ARCH] [--ctx-tok N] [--current-model MODEL] [--allow-neon-above-80k] [--json]");
+    println!("  wm-fleet route    [--conv ID] [--task TEXT] [--archetype ARCH] [--preferred-tier TIER] [--edict FILE] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--json]");
+    println!("  wm-fleet beacons  [--tail N] [--run-id ID] [--lane NAME] [--json]");
+    println!("  wm-fleet plan     [--conv ID] [--edict FILE] [--manifest FILE] [--lane NAME:TIER:SPEC ...] [--max-usd N] [--max-uncached-tok N] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--json]");
+    println!("  wm-fleet run      [--conv ID] [--edict FILE] [--manifest FILE] [--lane NAME:TIER:SPEC ...] [--concurrency N] [--timeout N] [--retries N] [--max-usd N] [--max-uncached-tok N] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--confined] [--dry-run] [--json]");
+    println!("  wm-fleet scouts   [--repo DIR] [--focus PATTERN] [--out FILE] [--max-files N] [--json]");
+    println!("  wm-fleet immortal --task TEXT --verify-cmd CMD [--repo DIR] [--max-attempts N] [--escalate CSV] [--timeout SEC] [--confined] [--in-place] [--runner-cmd CMD] [--out-patch FILE] [--dry-run] [--json]");
+    println!("  wm-fleet duel     --task TEXT --verify-cmd CMD [--repo DIR] [--clones CSV] [--timeout SEC] [--confined] [--runner-cmd CMD] [--out-patch FILE] [--dry-run] [--json]");
     println!();
+    println!("Global flags: --conv <ID> (or WM_CONVERSATION_ID / AGY_CONVERSATION_ID for vitals_<conv>.json isolation)");
     println!("Tiers: auto | tier0-tricameral ($0) | tier1-local ($0) | tier2-grok | tier2-hydrogen | tier3-neon (--allow-tier3, <80k)");
     println!("Exit codes: 0=ok, 1=lane/edict/arg error, 2=secret-preflight-blocked, 3=budget/lakshmi-policy-blocked");
 }
@@ -2099,8 +2177,46 @@ fn edict_to_lanes(
     Ok((lanes, rail_violations, route_details))
 }
 
+fn extract_global_conv_flag(raw_args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+    let mut conv_id: Option<String> = None;
+    let mut filtered = Vec::with_capacity(raw_args.len());
+    let mut idx = 0usize;
+    while idx < raw_args.len() {
+        let a = &raw_args[idx];
+        if a == "--conv" {
+            if idx + 1 >= raw_args.len() {
+                return Err("--conv requires a conversation ID".into());
+            }
+            conv_id = Some(raw_args[idx + 1].clone());
+            idx += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--conv=") {
+            conv_id = Some(val.to_string());
+            idx += 1;
+            continue;
+        }
+        filtered.push(a.clone());
+        idx += 1;
+    }
+    if conv_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        conv_id = env::var("WM_CONVERSATION_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env::var("AGY_CONVERSATION_ID").ok().filter(|s| !s.trim().is_empty()));
+    }
+    Ok((conv_id, filtered))
+}
+
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let (conv_id, args) = match extract_global_conv_flag(&raw_args) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(1);
+        }
+    };
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_help();
         return;
@@ -2111,6 +2227,13 @@ fn main() {
     }
 
     let sub = args[0].as_str();
+    match sub {
+        "scouts" => std::process::exit(scouts::run_scouts(&args[1..])),
+        "immortal" => std::process::exit(immortal::run_immortal(&args[1..])),
+        "duel" => std::process::exit(duel::run_duel(&args[1..])),
+        _ => {}
+    }
+
     let mut manifest: Option<PathBuf> = None;
     let mut edict_path: Option<PathBuf> = None;
     let mut inline_lanes: Vec<String> = Vec::new();
@@ -2229,7 +2352,7 @@ fn main() {
         i += 1;
     }
 
-    let mut vitals = read_vitals_from_path(&vitals_path());
+    let mut vitals = read_vitals_from_path(&vitals_path_for(conv_id.as_deref()));
     if let Some(c) = ctx_tok_override {
         vitals.ctx_tok = c;
         if c >= CRITICAL_CTX_TOK {
@@ -2248,7 +2371,7 @@ fn main() {
 
     match sub {
         "status" | "budget" => {
-            let st = build_status_json(max_usd, max_uncached_tok);
+            let st = build_status_json(max_usd, max_uncached_tok, &vitals);
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&st).unwrap());
             } else {
@@ -3559,5 +3682,64 @@ lanes:
         // 4. Fails closed when neither binary is available
         let err = select_tier2_grok_command(&lane, cwd, None, None).unwrap_err();
         assert!(err.contains("wm-grok-fleet") && err.contains("wm-grok-swarm"));
+    }
+
+    #[test]
+    fn test_per_conv_vitals_isolation() {
+        let td = temp_test_dir("conv_vitals");
+        let global_p = td.join("vitals.json");
+        let conv_id = "conv_abc1234567890_extra_chars_here";
+        let san = sanitize_conv_id(conv_id);
+        assert_eq!(san.len(), 20);
+        assert_eq!(san, "conv_abc1234567890_e");
+        let conv_p = td.join(format!("vitals_{san}.json"));
+
+        // Global vitals.json is CRITICAL (220k ctx_tok, neon refused)
+        fs::write(
+            &global_p,
+            r#"{"regime":"critical","ctx_tok":220000,"current_model":"gemini-4-neon-high","model_flips":2}"#,
+        )
+        .unwrap();
+        // Per-conversation vitals_<san>.json is clean/nominal (12k ctx_tok)
+        fs::write(
+            &conv_p,
+            r#"{"regime":"nominal","ctx_tok":12000,"current_model":"gemini-4-hydrogen-high","model_flips":0}"#,
+        )
+        .unwrap();
+
+        // With conv_id present, vitals_path_in MUST select vitals_<san>.json over critical global vitals.json
+        let resolved = vitals_path_in(&td, Some(conv_id));
+        assert_eq!(resolved, conv_p);
+        let conv_vitals = read_vitals_from_path(&resolved);
+        assert!(conv_vitals.present);
+        assert!(!conv_vitals.is_critical());
+        assert_eq!(conv_vitals.regime, "nominal");
+        assert_eq!(conv_vitals.ctx_tok, 12_000);
+
+        // Routing with clean per-conv vitals allows tier3-neon when requested
+        let merit_rows = compute_merit_table_from_paths("architecture", &td.join("n1"), &td.join("n2"), &td.join("n3"));
+        let dec = route_with_merit(
+            "architect new engine",
+            "architecture",
+            "tier3-neon",
+            &merit_rows,
+            &conv_vitals,
+            false,
+            true,
+            false,
+            80_000,
+        )
+        .unwrap();
+        assert!(!dec.neon_refused);
+        assert!(!dec.blocked);
+        assert_eq!(dec.selected_tier, Tier::Tier3Neon);
+
+        // Without conv_id or for another conv missing its own file, falls back to critical global vitals.json
+        assert_eq!(vitals_path_in(&td, None), global_p);
+        assert_eq!(vitals_path_in(&td, Some("other_missing_conv")), global_p);
+        let global_vitals = read_vitals_from_path(&vitals_path_in(&td, Some("other_missing_conv")));
+        assert!(global_vitals.is_critical());
+
+        let _ = fs::remove_dir_all(&td);
     }
 }

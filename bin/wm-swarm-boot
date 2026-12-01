@@ -366,6 +366,22 @@ def write_fallback_swarm_map(repo: Path, dest: Path) -> None:
 
 def emit_swarm_map(repo: Path, dest: Path) -> str:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        dest.unlink()
+    fleet_tool = find_tool("wm-fleet")
+    if fleet_tool:
+        try:
+            proc = subprocess.run(
+                [fleet_tool, "scouts", "--repo", str(repo), "--out", str(dest)],
+                capture_output=True,
+                text=True,
+                timeout=HANDOFF_TIMEOUT_SEC,
+                cwd=str(repo if repo.is_dir() else Path.cwd()),
+            )
+            if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
+                return "wm-fleet-scouts"
+        except (OSError, subprocess.SubprocessError):
+            pass
     tool = find_tool("wm-handoff")
     if tool:
         try:
