@@ -206,6 +206,148 @@ def summarize_tail(transcript_path):
     }
 
 
+def _normalize_gas_tier(model_str: str) -> str:
+    s = str(model_str or "").strip()
+    low = s.lower()
+    if not low or low == "inherit":
+        return "inherit"
+    if "tier3" in low or "neon" in low:
+        return "tier3-neon"
+    if "tier2-hydrogen" in low or "hydrogen" in low:
+        return "tier2-hydrogen"
+    if "tier2-grok" in low or "grok" in low or "cursor" in low:
+        return "tier2-grok"
+    if "tier1" in low or "local" in low or "qwen" in low or "ollama" in low:
+        return "tier1-local"
+    if "tier0" in low or "tricameral" in low or "huginn" in low:
+        return "tier0-tricameral"
+    return s
+
+
+def _resolve_brain_root(transcript_path: str) -> Path | None:
+    env_root = os.environ.get("WM_BRAIN_ROOT", "").strip()
+    if env_root:
+        p = Path(env_root)
+        if p.is_dir():
+            return p
+    if transcript_path:
+        try:
+            tp = Path(transcript_path).resolve()
+            for parent in tp.parents:
+                if parent.name == ".system_generated":
+                    cand = parent.parent.parent
+                    if cand.is_dir():
+                        return cand
+                if parent.name == "brain" and parent.is_dir():
+                    return parent
+        except Exception:
+            pass
+    default_root = Path.home() / ".gemini" / "antigravity" / "brain"
+    return default_root if default_root.is_dir() else None
+
+
+def _lookup_swarm_worker(conv_id: str, transcript_path: str) -> tuple[str, str, str] | None:
+    """Bounded scan of newest ~8 brain dirs for conv_id as role=='worker'. Returns (lane, run_id, model)."""
+    if not conv_id:
+        return None
+    brain_root = _resolve_brain_root(transcript_path)
+    if not brain_root or not brain_root.is_dir():
+        return None
+    entries: list[tuple[float, Path]] = []
+    try:
+        with os.scandir(brain_root) as it:
+            for entry in it:
+                if entry.is_dir(follow_symlinks=False):
+                    try:
+                        entries.append((entry.stat(follow_symlinks=False).st_mtime, Path(entry.path)))
+                    except OSError:
+                        continue
+    except OSError:
+        return None
+    entries.sort(key=lambda item: item[0], reverse=True)
+    for _, bdir in entries[:8]:
+        mpath = bdir / ".system_generated" / "swarm" / "members.json"
+        if not mpath.is_file():
+            continue
+        try:
+            data = json.loads(mpath.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        members = data.get("members") if isinstance(data, dict) else None
+        if not isinstance(members, dict):
+            continue
+        coord_conv_id = ""
+        for mname, mval in members.items():
+            if not isinstance(mval, dict):
+                continue
+            if mval.get("role") == "coordinator" or mname == "coordinator":
+                cid = str(mval.get("conversation_id") or "").strip()
+                if cid:
+                    coord_conv_id = cid
+                    break
+        for mname, mval in members.items():
+            if not isinstance(mval, dict):
+                continue
+            if mval.get("role") == "worker" and str(mval.get("conversation_id") or "").strip() == conv_id:
+                member_model = str(
+                    mval.get("model") or mval.get("applied_model") or mval.get("desired_model") or ""
+                ).strip()
+                return str(mname), (coord_conv_id or conv_id), member_model
+    return None
+
+
+def _emit_swarm_stop_beacon(payload: dict, stats: dict, now: float) -> None:
+    """Best-effort gas-beacon/1.0 STOP record for swarm workers. Never raises."""
+    try:
+        conv_id = str(payload.get("conversationId") or "").strip()
+        tp = str(payload.get("transcriptPath") or "")
+        env_lane = os.environ.get("WM_SWARM_LANE", "").strip()
+        force_emit = os.environ.get("WM_EMIT_STOP_BEACON", "").strip() == "1"
+
+        matched = _lookup_swarm_worker(conv_id, tp) if conv_id else None
+        if not env_lane and not matched and not force_emit:
+            return
+
+        if matched:
+            m_lane, m_run_id, m_model = matched
+        else:
+            m_lane, m_run_id, m_model = "", "", ""
+
+        lane = env_lane or m_lane or (conv_id[:16] if conv_id else "worker")
+        run_id = os.environ.get("WM_SWARM_RUN_ID", "").strip() or m_run_id or conv_id or "swarm"
+        model_val = str(stats.get("model") or m_model or "inherit").strip() or "inherit"
+        state_override = os.environ.get("WM_SWARM_BEACON_STATE", "").strip().upper()
+        state_val = state_override or "STOP"
+
+        rec = {
+            "schema": "gas-beacon/1.0",
+            "ts": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
+            "ts_epoch": int(now),
+            "run_id": run_id,
+            "lane": lane,
+            "tier": _normalize_gas_tier(model_val),
+            "model": model_val,
+            "state": state_val,
+            "status": state_val,
+            "ctx_tok": int(stats.get("last_ctx") or 0),
+            "uncached_tok": int(stats.get("session_uncached") or 0),
+            "source": "swarm_stop",
+        }
+        hit_pct = stats.get("last_hit_pct")
+        if hit_pct is not None:
+            rec["cache_hit_pct"] = round(float(hit_pct), 1)
+
+        beacon_path = Path(
+            os.environ.get("WM_FLEET_BEACONS_PATH")
+            or str(Path.home() / ".local" / "share" / "whitemagic" / "fleet_beacons.jsonl")
+        )
+        beacon_path.parent.mkdir(parents=True, exist_ok=True)
+        with beacon_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
+
+
 def _resolve_handoff_bin() -> str | None:
     env_bin = os.environ.get("WM_HANDOFF_BIN", "").strip()
     if env_bin and Path(env_bin).is_file():
@@ -396,6 +538,10 @@ def main():
                 pass
             try:
                 _write_vitals(payload, stats, surface, regime, recommended_action, now, last_ts_epoch)
+            except Exception:
+                pass
+            try:
+                _emit_swarm_stop_beacon(payload, stats, now)
             except Exception:
                 pass
     except Exception:

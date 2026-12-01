@@ -1932,7 +1932,13 @@ def test_v450_rust_pretool_crystal_and_swarm_guards():
         )
         check(">=160k ctx read_file clamps to EndLine=100", rs_res["read_165k"].get("overwrite") == {"StartLine": 1, "EndLine": 100}, str(rs_res["read_165k"]))
         check("swarm(add) fork>=80k / Neon omitted-model / >6KB brief force_ask", all(rs_res[k].get("decision") == "force_ask" for k in ("swarm_fork", "swarm_nomodel", "swarm_bloat")))
-        check("post_message >4KB & invoke_subagent(research, inherit on Neon) force_ask", rs_res["post_bloat"].get("decision") == "force_ask" and rs_res["subagent_res"].get("decision") == "force_ask")
+        check(
+            "post_message >4KB force_ask & invoke_subagent(research, inherit on Neon) auto-rewrites Model=flash",
+            rs_res["post_bloat"].get("decision") == "force_ask"
+            and rs_res["subagent_res"].get("decision") == "allow"
+            and rs_res["subagent_res"].get("overwrite") == {"Model": "flash"},
+            str(rs_res["subagent_res"]),
+        )
 
         p_auto = subprocess.run(
             [str(WM_SQUEEZE), "--pre-tool", "--py", str(PRE_HOOK)],

@@ -34,6 +34,77 @@ SURFACE_BRAINS = {
     "cli": Path.home() / ".gemini" / "antigravity-cli" / "brain",
 }
 
+_WRAPPER_TAG_RE = re.compile(r"</?(?:USER_REQUEST|ADDITIONAL_METADATA)(?:\s+[^>]*)?>", re.IGNORECASE)
+
+
+def _safe_cwd() -> str:
+    """Return current working directory, falling back to home if CWD was deleted or inaccessible."""
+    try:
+        return os.getcwd()
+    except (FileNotFoundError, OSError):
+        return os.path.expanduser("~")
+
+
+def _sanitize_crystal_for_wm3(crystal: str) -> str:
+    """Remove diagnostic noise section and raw wrapper tags before wm3 remember ingestion."""
+    out_lines: list[str] = []
+    in_diag = False
+    for line in crystal.splitlines():
+        if re.match(r"^##\s+Verbatim Latest Diagnostic Lines\b", line):
+            in_diag = True
+            continue
+        if in_diag:
+            stripped = line.strip()
+            if (
+                re.match(r"^##\s+", line)
+                or stripped.startswith("`crystal_sha256=")
+                or stripped.startswith("crystal_sha256=")
+            ):
+                in_diag = False
+                if out_lines and out_lines[-1] != "":
+                    out_lines.append("")
+            else:
+                continue
+        had_text = bool(line.strip())
+        cleaned = _WRAPPER_TAG_RE.sub("", line)
+        cleaned = re.sub(r"^(- )\s+", r"\1", cleaned).rstrip()
+        if had_text and not cleaned.strip():
+            continue
+        out_lines.append(cleaned)
+
+    result = re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
+    if crystal.endswith("\n") and result:
+        result += "\n"
+    return result
+
+
+def _remember_in_wm3(
+    wm_bin: Path,
+    wm_store: Path,
+    content: str,
+    source: str = "tool:wm-handoff",
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    """Persist crystal to wm3 with sanitized content and --kind reported fallback on noise_class."""
+    sanitized = _sanitize_crystal_for_wm3(content) or content
+    base_cmd = [str(wm_bin), "--store", str(wm_store), "remember", "--source", source]
+    proc = subprocess.run(
+        [*base_cmd, "--kind", "system", sanitized],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err_text = f"{proc.stderr or ''}\n{proc.stdout or ''}".lower()
+        if "noise_class" in err_text:
+            proc = subprocess.run(
+                [*base_cmd, "--kind", "reported", sanitized],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+    return proc
+
 
 def _pending_crystals_path() -> Path:
     explicit = os.environ.get("WM_PENDING_CRYSTALS", "").strip()
@@ -212,12 +283,7 @@ def flush_pending_crystals(dry_run: bool = False, store_override: str | None = N
                 continue
             src = str(obj.get("source") or "wm-handoff").strip()
             try:
-                proc = subprocess.run(
-                    [str(wm_bin), "--store", str(wm_store), "remember", "--source", f"tool:{src}", "--kind", "system", content],
-                    capture_output=True,
-                    text=True,
-                    timeout=45,
-                )
+                proc = _remember_in_wm3(wm_bin, wm_store, content, source=f"tool:{src}", timeout=45)
                 if proc.returncode == 0:
                     flushed += 1
                     flushed_shas.add(sha)
@@ -503,7 +569,7 @@ def main():
     ap.add_argument("--conv", help="Conversation ID prefix (defaults to newest transcript)")
     ap.add_argument("--transcript", help="Explicit transcript.jsonl path (skips brain scan)")
     ap.add_argument("--surface", choices=["all", "app", "ide", "cli"], default="all", help="AGY surface to scan (default: all)")
-    ap.add_argument("--cwd", default=os.getcwd(), help="Git working directory to snapshot")
+    ap.add_argument("--cwd", default=_safe_cwd(), help="Git working directory to snapshot")
     ap.add_argument("--out", help="Optional output markdown file path")
     ap.add_argument("--emit-receipt", help="Optional output path for canonical wm-receipt/1.2 JSON")
     ap.add_argument("--publish-sangha", action="store_true", help="Verify receipt and publish a <=150-tok CPR pointer via wm-cpr-bridge")
@@ -617,14 +683,15 @@ def main():
             append_crystal_spool(st, gs, surf, digest, crystal, args.out, receipt_path, source=f"{args.spool_source}:fallback")
             spooled_already = True
         else:
-            proc = subprocess.run(
-                [str(wm_bin), "--store", str(wm_store), "remember", "--source", "tool:wm-handoff", "--kind", "system", crystal],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if proc.returncode != 0:
-                sys.stderr.write(f"wm-handoff: --save-wm3 failed ({proc.stderr or proc.stdout}); spooling to pending_crystals.jsonl\n")
+            err_msg: str | None = None
+            try:
+                proc = _remember_in_wm3(wm_bin, wm_store, crystal, source="tool:wm-handoff", timeout=30)
+                if proc.returncode != 0:
+                    err_msg = proc.stderr or proc.stdout or f"rc={proc.returncode}"
+            except Exception as exc:
+                err_msg = str(exc)
+            if err_msg is not None:
+                sys.stderr.write(f"wm-handoff: --save-wm3 failed ({err_msg}); spooling to pending_crystals.jsonl\n")
                 append_crystal_spool(st, gs, surf, digest, crystal, args.out, receipt_path, source=f"{args.spool_source}:fallback")
                 spooled_already = True
             else:

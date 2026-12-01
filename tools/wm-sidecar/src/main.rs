@@ -353,6 +353,24 @@ fn parse_gas_beacons(rows: Vec<Value>) -> Vec<Value> {
             .and_then(|x| x.as_f64())
             .map(|v| json!((v * 1000.0).round() / 1000.0))
             .unwrap_or(Value::Null);
+        let ctx_tok = r
+            .get("ctx_tok")
+            .or_else(|| r.get("last_ctx"))
+            .and_then(|x| x.as_u64())
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null);
+        let cache_hit_pct = r
+            .get("cache_hit_pct")
+            .or_else(|| r.get("hit_pct"))
+            .or_else(|| r.get("last_hit_pct"))
+            .and_then(|x| x.as_f64())
+            .map(|v| json!((v * 10.0).round() / 10.0))
+            .unwrap_or(Value::Null);
+        let source = r
+            .get("source")
+            .and_then(|x| x.as_str())
+            .map(|s| json!(s))
+            .unwrap_or(Value::Null);
         let ts = r
             .get("ts")
             .and_then(|x| x.as_str())
@@ -372,6 +390,9 @@ fn parse_gas_beacons(rows: Vec<Value>) -> Vec<Value> {
             "uncached_tok": uncached_tok,
             "wall_sec": wall_sec,
             "merit_score": merit_score,
+            "ctx_tok": ctx_tok,
+            "cache_hit_pct": cache_hit_pct,
+            "source": source,
         }));
     }
     out.reverse();
@@ -2210,6 +2231,33 @@ mod tests {
         assert_eq!(parsed[2]["lane"], "lane-a");
         assert_eq!(parsed[2]["state"], "RUNNING");
         assert_eq!(parsed[2]["merit_score"], 0.912);
+    }
+
+    #[test]
+    fn test_parse_gas_beacons_spawned_stop_done_metrics() {
+        let rows = vec![
+            json!({"schema": "gas-beacon/1.0", "ts": "2026-12-01T15:00:00Z", "lane": "soldier-1", "tier": "tier2-hydrogen", "model": "gemini-4-hydrogen-high", "state": "spawned", "source": "swarm"}),
+            json!({"schema": "gas-beacon/1.0", "ts": "2026-12-01T15:01:00Z", "lane": "soldier-1", "tier": "tier2-hydrogen", "model": "gemini-4-hydrogen-high", "state": "STOP", "uncached_tok": 4200, "last_ctx": 42000, "hit_pct": 93.24, "source": "swarm_stop"}),
+            json!({"schema": "gas-beacon/1.0", "ts": "2026-12-01T15:02:00Z", "lane": "soldier-1", "tier": "tier2-hydrogen", "model": "gemini-4-hydrogen-high", "state": "done", "ctx_tok": 51000, "cache_hit_pct": 94.86, "source": "swarm"}),
+        ];
+        let parsed = parse_gas_beacons(rows);
+        assert_eq!(parsed.len(), 3);
+        // Newest first: DONE, STOP, SPAWNED
+        assert_eq!(parsed[0]["state"], "DONE");
+        assert_eq!(parsed[0]["ctx_tok"], 51000);
+        assert_eq!(parsed[0]["cache_hit_pct"], 94.9);
+        assert_eq!(parsed[0]["source"], "swarm");
+
+        assert_eq!(parsed[1]["state"], "STOP");
+        assert_eq!(parsed[1]["uncached_tok"], 4200);
+        assert_eq!(parsed[1]["ctx_tok"], 42000);
+        assert_eq!(parsed[1]["cache_hit_pct"], 93.2);
+        assert_eq!(parsed[1]["source"], "swarm_stop");
+
+        assert_eq!(parsed[2]["state"], "SPAWNED");
+        assert!(parsed[2]["ctx_tok"].is_null());
+        assert!(parsed[2]["cache_hit_pct"].is_null());
+        assert_eq!(parsed[2]["source"], "swarm");
     }
 
     #[test]

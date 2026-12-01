@@ -78,8 +78,11 @@
   .pill.regime-stressed { color: var(--bad); border-color: var(--bad); }
   .pill.regime-critical { color: #fff; background: #da3633; border-color: #f85149; animation: pulse-cliff 1.1s infinite ease-in-out; }
   .pill.state-pass { color: var(--ok); border-color: var(--ok); }
+  .pill.state-done { color: var(--ok); border-color: var(--ok); }
   .pill.state-fail { color: var(--bad); border-color: var(--bad); }
   .pill.state-running { color: var(--warn); border-color: var(--warn); }
+  .pill.state-spawned { color: var(--accent); border-color: var(--accent); }
+  .pill.state-stop { color: var(--purple); border-color: var(--purple); }
   .hud-toast { margin-top: 5px; font-size: 10.5px; color: var(--accent); background: #0d1117; border: 1px solid var(--bd); border-radius: 6px; padding: 4px 7px; display: none; white-space: pre-wrap; word-break: break-word; }
   .hud-toast.show { display: block; }
   @keyframes pulse-cliff { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.62; transform: scale(1.04); } }
@@ -466,14 +469,34 @@ function renderGasBeacons(beacons) {
     const stTd = document.createElement("td");
     const st = String(b.state || "UNKNOWN").toUpperCase();
     const badge = document.createElement("span");
-    badge.className = "pill" + (st === "PASS" ? " state-pass" : (st === "FAIL" ? " state-fail" : (st === "RUNNING" ? " state-running" : "")));
+    const stCls = st === "PASS" ? " state-pass"
+      : (st === "DONE" ? " state-done"
+      : (st === "FAIL" ? " state-fail"
+      : (st === "RUNNING" ? " state-running"
+      : (st === "SPAWNED" ? " state-spawned"
+      : (st === "STOP" ? " state-stop" : "")))));
+    badge.className = "pill" + stCls;
     badge.textContent = st;
     stTd.appendChild(badge);
     tr.appendChild(stTd);
 
     const uncTd = document.createElement("td");
     uncTd.className = "num";
-    uncTd.textContent = fmtTok(b.uncached_tok || 0);
+    uncTd.appendChild(document.createTextNode(fmtTok(b.uncached_tok || 0)));
+    const hasCtx = b.ctx_tok !== null && b.ctx_tok !== undefined;
+    const hasHit = b.cache_hit_pct !== null && b.cache_hit_pct !== undefined;
+    if (hasCtx || hasHit) {
+      const sub = document.createElement("div");
+      sub.className = "kpi-sub";
+      if (hasCtx && hasHit) {
+        sub.textContent = fmtTok(b.ctx_tok) + " (" + Math.round(Number(b.cache_hit_pct)) + "%)";
+      } else if (hasCtx) {
+        sub.textContent = fmtTok(b.ctx_tok) + " ctx";
+      } else {
+        sub.textContent = Math.round(Number(b.cache_hit_pct)) + "% hit";
+      }
+      uncTd.appendChild(sub);
+    }
     tr.appendChild(uncTd);
 
     const wallTd = document.createElement("td");

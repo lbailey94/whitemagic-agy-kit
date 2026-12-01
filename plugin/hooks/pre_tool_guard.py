@@ -1903,27 +1903,148 @@ def check_edict_lease_guard(tool_name, args):
     return None
 
 
-def _append_swarm_gas_beacon(payload, args, model_arg):
-    """Best-effort gas-beacon/1.0 SPAWNED line. Never raises."""
+def _normalize_gas_tier(model_str: str) -> str:
+    """Normalize a model or tier string into a canonical GAS-v2 tier label."""
+    s = str(model_str or "").strip()
+    low = s.lower()
+    if not low or low == "inherit":
+        return "inherit"
+    if "tier3" in low or "neon" in low:
+        return "tier3-neon"
+    if "tier2-hydrogen" in low or "hydrogen" in low:
+        return "tier2-hydrogen"
+    if "tier2-grok" in low or "grok" in low or "cursor" in low:
+        return "tier2-grok"
+    if "tier1" in low or "local" in low or "qwen" in low or "ollama" in low:
+        return "tier1-local"
+    if "tier0" in low or "tricameral" in low or "huginn" in low:
+        return "tier0-tricameral"
+    return s
+
+
+def _find_swarm_context(transcript_path: str):
+    """Best-effort locate (brain_root, conv_dir, members_dict) from a transcriptPath."""
+    if not transcript_path:
+        return "", "", {}
+    try:
+        cur = os.path.dirname(os.path.abspath(transcript_path))
+        for _ in range(5):
+            if not cur or cur == os.path.dirname(cur):
+                break
+            cand = os.path.join(cur, ".system_generated", "swarm", "members.json")
+            if os.path.isfile(cand):
+                try:
+                    with open(cand, "r", encoding="utf-8") as fh:
+                        data = json.loads(fh.read())
+                    members = data.get("members") if isinstance(data, dict) else {}
+                    return os.path.dirname(cur), cur, (members if isinstance(members, dict) else {})
+                except Exception:
+                    return os.path.dirname(cur), cur, {}
+            cur = os.path.dirname(cur)
+    except Exception:
+        pass
+    return "", "", {}
+
+
+def _latest_worker_metrics(transcript_path: str):
+    """Best-effort tail read of worker transcript for (model, ctx_tok, cache_hit_pct)."""
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return "", None, None
+    try:
+        sz = os.path.getsize(transcript_path)
+        with open(transcript_path, "rb") as fh:
+            if sz > 32768:
+                fh.seek(sz - 32768)
+            tail = fh.read().decode("utf-8", errors="replace")
+        for line in reversed(tail.splitlines()):
+            if '"PLANNER_RESPONSE"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except Exception:
+                continue
+            if row.get("type") != "PLANNER_RESPONSE":
+                continue
+            inp = int(row.get("input_tokens") or 0)
+            cac = int(row.get("cache_read_tokens") or 0)
+            ctx = inp + cac
+            model = str(row.get("model") or "").strip()
+            if ctx > 0:
+                hit_pct = round(100.0 * cac / ctx, 1)
+                return model, ctx, hit_pct
+            if model:
+                return model, None, None
+    except Exception:
+        pass
+    return "", None, None
+
+
+def _append_swarm_gas_beacon(payload, args, model_arg, state="SPAWNED", extra=None):
+    """Best-effort gas-beacon/1.0 event line. Never raises."""
     try:
         import time
+        from datetime import datetime, timezone
+
         beacon_path = os.environ.get("WM_FLEET_BEACONS_PATH") or os.path.expanduser(
             "~/.local/share/whitemagic/fleet_beacons.jsonl"
         )
+        now = time.time()
+        model_val = str(model_arg or "").strip() or "inherit"
+        state_val = str(state or "SPAWNED").strip().upper() or "SPAWNED"
         rec = {
             "schema": "gas-beacon/1.0",
-            "ts_epoch": int(time.time()),
+            "ts": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
+            "ts_epoch": int(now),
             "run_id": str(payload.get("conversationId") or "swarm"),
             "lane": str(args.get("name") or "worker"),
-            "tier": model_arg or "inherit",
-            "status": "SPAWNED",
+            "tier": _normalize_gas_tier(model_val),
+            "model": model_val,
+            "state": state_val,
+            "status": state_val,
             "source": "swarm",
         }
+        if isinstance(extra, dict):
+            for k, v in extra.items():
+                if v is not None:
+                    rec[k] = v
         parent = os.path.dirname(beacon_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
         with open(beacon_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
+
+
+def _emit_kill_beacon(payload, args, transcript_path: str):
+    """Best-effort DONE beacon on swarm(action='kill') with members.json & transcript enrichment."""
+    try:
+        worker_name = str(args.get("name") or "").strip()
+        brain_root, _, members = _find_swarm_context(transcript_path)
+        member = members.get(worker_name) if (worker_name and isinstance(members, dict)) else None
+        model_val = ""
+        worker_conv_id = ""
+        if isinstance(member, dict):
+            model_val = str(
+                member.get("model") or member.get("applied_model") or member.get("desired_model") or ""
+            ).strip()
+            worker_conv_id = str(member.get("conversation_id") or "").strip()
+        extra = {"reason": "killed"}
+        if worker_conv_id and brain_root:
+            for rel in (
+                os.path.join(brain_root, worker_conv_id, ".system_generated", "logs", "transcript.jsonl"),
+                os.path.join(brain_root, worker_conv_id, "transcript.jsonl"),
+            ):
+                if os.path.isfile(rel):
+                    t_model, ctx_tok, hit_pct = _latest_worker_metrics(rel)
+                    if not model_val and t_model:
+                        model_val = t_model
+                    if ctx_tok is not None:
+                        extra["ctx_tok"] = ctx_tok
+                    if hit_pct is not None:
+                        extra["cache_hit_pct"] = hit_pct
+                    break
+        _append_swarm_gas_beacon(payload, args, model_val, state="DONE", extra=extra)
     except Exception:
         pass
 
@@ -1983,7 +2104,9 @@ def handle_swarm_and_subagent(tool_name, args, payload):
                         "Write details to a file and pass a <=150-token pointer brief, or confirm to post inline."
                     ),
                 }
-            _append_swarm_gas_beacon(payload, args, model_arg)
+            _append_swarm_gas_beacon(payload, args, model_arg, state="SPAWNED")
+        elif action == "kill":
+            _emit_kill_beacon(payload, args, transcript)
         return {"decision": "allow"}
 
     if tool_name == "post_message":
