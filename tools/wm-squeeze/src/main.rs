@@ -1293,6 +1293,12 @@ fn format_mini_bar(
     )
 }
 
+fn build_handoff_ready_hint(conv_id: &str, san: &str, regime: &str, cur_ctx: u64, cwd: &str) -> String {
+    format!(
+        "regime={regime} ctx={cur_ctx}\nconv={conv_id}\nwm-handoff --conv {san} --cwd {cwd} --save-wm3 && wm-reset\n"
+    )
+}
+
 struct PlannerTail {
     unc: u64,
     cac: u64,
@@ -1315,13 +1321,14 @@ fn run_hud() {
         println!("{{}}");
         return;
     }
-    let payload = extract_top_level_fields(&stdin_buf, &["transcriptPath", "conversationId", "invocationNum"]);
+    let payload = extract_top_level_fields(&stdin_buf, &["transcriptPath", "conversationId", "invocationNum", "cwd"]);
     let tp = payload.get("transcriptPath").map(|s| s.as_str()).unwrap_or("");
     if tp.is_empty() {
         println!("{{}}");
         return;
     }
     let conv_id = payload.get("conversationId").map(|s| s.as_str()).unwrap_or("default");
+    let cwd = payload.get("cwd").map(|s| s.as_str()).unwrap_or("");
     let cur_inv: i64 = payload.get("invocationNum").and_then(|s| s.parse().ok()).unwrap_or(0);
 
     let tp_path = Path::new(tp);
@@ -1620,6 +1627,10 @@ fn run_hud() {
     );
     write_atomic_str(&handoff_dir.join(format!("vitals_{}.json", san)), &vitals_json);
     write_atomic_str(&handoff_dir.join("vitals.json"), &vitals_json);
+    if is_neon && matches!(regime, "stressed" | "critical") && cur_ctx >= 150_000 {
+        let hint = build_handoff_ready_hint(conv_id, &san, regime, cur_ctx, cwd);
+        write_atomic_str(&handoff_dir.join(format!("handoff_ready_{}.txt", san)), &hint);
+    }
 
     // 5. Cache-safe AI interoception pulse (only on regime transition, once per regime per epoch, never on nominal)
     let prev_regime = if state.last_regime.is_empty() {
@@ -3403,6 +3414,7 @@ fn handle_manage_task_rs(args: &HashMap<String, String>, conv_id: &str, step_idx
     }
 }
 
+#[allow(dead_code)]
 fn handle_swarm_and_subagent_rs(tool_name: &str, args: &HashMap<String, String>, transcript: &str) {
     if env::var("WM_SWARM_GUARD_OFF").ok().as_deref() == Some("1") {
         pretool_allow();
@@ -4660,6 +4672,10 @@ fn run_pre_tool_non_agy(fallback_py: Option<&str>, host: HostKind, event: &str, 
     }
 }
 
+fn should_delegate_write_to_py(content_len: usize, swarm_lease: &str) -> bool {
+    content_len > 25_600 || !swarm_lease.trim().is_empty()
+}
+
 fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, guard_override: Option<&str>) {
     if env::var("WM_AGY_BENCH_VANILLA").ok().as_deref() == Some("1") {
         emit_pretool_allow(host);
@@ -4688,7 +4704,7 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
                 "Path", "path", "StartLine", "EndLine", "ByteOffset",
                 "edits", "Action", "TaskId", "token_budget", "limit",
                 "max_content_bytes", "markdown_only", "format",
-                "action", "fork", "model", "brief", "message", "content", "body", "TypeName", "Model",
+                "action", "fork", "model", "brief", "message", "Content", "content", "body", "TypeName", "Model",
             ],
         )
     } else if !args_raw.is_empty() {
@@ -4723,6 +4739,26 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
                     }
                 }
             }
+        }
+    }
+
+    if tool_name == "write_file" {
+        let content_len = args
+            .get("Content")
+            .or_else(|| args.get("content"))
+            .map(|s| s.len())
+            .unwrap_or(0);
+        let lease = env::var("WM_SWARM_ALLOWED_PATHS").unwrap_or_default();
+        if should_delegate_write_to_py(content_len, &lease) {
+            run_py_fallback(fallback_py, &stdin_buf);
+            return;
+        }
+    }
+    if tool_name == "edit_file" || tool_name.ends_with("_apply_edits") {
+        let lease = env::var("WM_SWARM_ALLOWED_PATHS").unwrap_or_default();
+        if should_delegate_write_to_py(0, &lease) {
+            run_py_fallback(fallback_py, &stdin_buf);
+            return;
         }
     }
 
@@ -4828,8 +4864,11 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
         handle_manage_task_rs(&args, conv_id, step_idx);
         return;
     }
-    if matches!(tool_name, "swarm" | "post_message" | "invoke_subagent") {
-        handle_swarm_and_subagent_rs(tool_name, &args, transcript);
+    if matches!(
+        tool_name,
+        "swarm" | "post_message" | "invoke_subagent" | "mcp_grok_grok_dispatch"
+    ) {
+        run_py_fallback(fallback_py, &stdin_buf);
         return;
     }
     if matches!(
@@ -5085,5 +5124,30 @@ mod tests {
         let bar_cli = format_mini_bar(125_000, 120_000, 93.0, 300, 2, "stressed", true);
         assert!(bar_cli.contains("[▓▓▓▓▓▓▓▓▓▓]"));
         assert!(!bar_cli.contains("sidecar://"));
+    }
+
+    #[test]
+    fn test_build_handoff_ready_hint() {
+        let hint = build_handoff_ready_hint("conv/id 1", "convid1", "stressed", 160_000, "/work/repo");
+        let lines: Vec<&str> = hint.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "regime=stressed ctx=160000");
+        assert_eq!(lines[1], "conv=conv/id 1");
+        assert_eq!(
+            lines[2],
+            "wm-handoff --conv convid1 --cwd /work/repo --save-wm3 && wm-reset"
+        );
+        assert!(hint.contains("stressed"));
+        assert!(hint.contains("160000"));
+    }
+
+    #[test]
+    fn test_should_delegate_write_to_py() {
+        assert!(!should_delegate_write_to_py(0, ""));
+        assert!(!should_delegate_write_to_py(25_600, ""));
+        assert!(!should_delegate_write_to_py(25_600, "   "));
+        assert!(should_delegate_write_to_py(25_601, ""));
+        assert!(should_delegate_write_to_py(0, "/tmp/lease"));
+        assert!(should_delegate_write_to_py(10, "  /a  "));
     }
 }

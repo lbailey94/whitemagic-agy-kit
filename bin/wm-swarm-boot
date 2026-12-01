@@ -1,0 +1,716 @@
+#!/usr/bin/env python3
+"""Boot a GAS hierarchy from a JSON or simple YAML edict.
+
+Stdlib only. Fail-closed (exit 2) when lane scope_paths share a path or nest
+under the same prefix. Writes an officer brief (<=600 tokens) and a shared
+swarm map. Optionally writes an Antigravity swarm_pane plan.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+MAX_BRIEF_CHARS = 600 * 4
+MAX_GUARDRAIL_CHARS = 160
+SIM_TIMEOUT_SEC = 20
+HANDOFF_TIMEOUT_SEC = 25
+
+SKIP_TREE_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    ".pytest_cache",
+    "__pycache__",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+}
+
+
+def find_tool(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, len(text) // 4)
+
+
+def _strip_comment(line: str) -> str:
+    in_s = False
+    in_d = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_d:
+            in_s = not in_s
+        elif ch == '"' and not in_s and (idx == 0 or line[idx - 1] != "\\"):
+            in_d = not in_d
+        elif ch == "#" and not in_s and not in_d and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx]
+    return line
+
+
+def _unquote(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            loaded = json.loads(s)
+        except json.JSONDecodeError:
+            return s[1:-1]
+        return loaded if isinstance(loaded, str) else s[1:-1]
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def _parse_scalar(raw: str) -> Any:
+    s = raw.strip()
+    if not s or s in ("null", "~"):
+        return None
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1]
+        items: list[str] = []
+        buf: list[str] = []
+        in_s = False
+        in_d = False
+        for ch in inner:
+            if ch == "'" and not in_d:
+                in_s = not in_s
+                buf.append(ch)
+            elif ch == '"' and not in_s:
+                in_d = not in_d
+                buf.append(ch)
+            elif ch == "," and not in_s and not in_d:
+                tok = "".join(buf).strip()
+                if tok:
+                    items.append(_unquote(tok))
+                buf = []
+            else:
+                buf.append(ch)
+        tok = "".join(buf).strip()
+        if tok:
+            items.append(_unquote(tok))
+        return items
+    if (s.startswith('"') and s.endswith('"')) or (s.startswith("'") and s.endswith("'")):
+        return _unquote(s)
+    low = s.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        return s
+
+
+def _split_kv(text: str) -> tuple[str, str] | None:
+    for idx, ch in enumerate(text):
+        if ch == ":" and (idx + 1 == len(text) or text[idx + 1].isspace()):
+            key = text[:idx].strip()
+            return (key, text[idx + 1 :].strip()) if key else None
+        if not (ch.isalnum() or ch in ("_", "-")):
+            return None
+    return None
+
+
+def parse_edict_text(raw: str) -> dict[str, Any]:
+    """Parse a JSON object or the small YAML subset used by GAS edicts."""
+    stripped = raw.lstrip("\ufeff").lstrip()
+    if not stripped:
+        raise ValueError("edict is empty")
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON edict: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("JSON edict root must be an object")
+        return data
+
+    root: dict[str, Any] = {}
+    lanes: list[dict[str, Any]] = []
+    in_lanes = False
+    active_list_key: tuple[int, str] | None = None
+
+    for line_no, orig in enumerate(raw.splitlines(), start=1):
+        indent = len(orig) - len(orig.lstrip(" "))
+        clean = _strip_comment(orig).rstrip()
+        trimmed = clean.strip()
+        if not trimmed or trimmed in ("---", "..."):
+            continue
+
+        if active_list_key is not None:
+            list_indent, key = active_list_key
+            if indent >= list_indent and trimmed.startswith("- "):
+                if lanes:
+                    lanes[-1].setdefault(key, []).append(_unquote(trimmed[2:].strip()))
+                continue
+            if indent <= list_indent:
+                active_list_key = None
+
+        if indent == 0:
+            in_lanes = False
+            kv = _split_kv(trimmed)
+            if kv is None:
+                raise ValueError(f"YAML syntax error at line {line_no}: {trimmed}")
+            key, val = kv
+            if key == "lanes":
+                in_lanes = val != "[]"
+                if val == "[]":
+                    root["lanes"] = []
+            else:
+                root[key] = _parse_scalar(val)
+            continue
+
+        if not in_lanes:
+            raise ValueError(f"unexpected indented line {line_no}: {trimmed}")
+
+        if trimmed.startswith("- ") or trimmed == "-":
+            lane: dict[str, Any] = {}
+            rest = trimmed[2:].strip() if trimmed.startswith("- ") else ""
+            if rest:
+                kv = _split_kv(rest)
+                if kv is None:
+                    raise ValueError(f"invalid lane entry at line {line_no}: {trimmed}")
+                key, val = kv
+                if val == "":
+                    lane[key] = []
+                    lanes.append(lane)
+                    active_list_key = (indent + 2, key)
+                    continue
+                lane[key] = _parse_scalar(val)
+            lanes.append(lane)
+            continue
+
+        kv = _split_kv(trimmed)
+        if kv is None or not lanes:
+            raise ValueError(f"invalid lane field at line {line_no}: {trimmed}")
+        key, val = kv
+        if val == "":
+            lanes[-1][key] = []
+            active_list_key = (indent, key)
+        else:
+            lanes[-1][key] = _parse_scalar(val)
+
+    root["lanes"] = lanes
+    return root
+
+
+def load_edict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise ValueError(f"edict not found: {path}")
+    edict = parse_edict_text(path.read_text(encoding="utf-8"))
+    lanes = edict.get("lanes")
+    if not isinstance(lanes, list) or not lanes:
+        raise ValueError(f"edict {path} has no lanes")
+    for idx, lane in enumerate(lanes):
+        if not isinstance(lane, dict):
+            raise ValueError(f"lane {idx} is not a mapping")
+        if not str(lane.get("name") or "").strip():
+            lane["name"] = f"lane-{idx + 1}"
+    return edict
+
+
+def as_scope_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        return [text] if text else []
+    if isinstance(raw, list):
+        out: list[str] = []
+        for item in raw:
+            text = str(item).strip()
+            if text:
+                out.append(text)
+        return out
+    return []
+
+
+def normalize_scope_path(raw: str) -> str:
+    text = raw.strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    while "//" in text:
+        text = text.replace("//", "/")
+    while True:
+        if text.endswith("/**"):
+            text = text[:-3]
+        elif text.endswith("/*"):
+            text = text[:-2]
+        elif len(text) > 1 and text.endswith("/"):
+            text = text[:-1]
+        else:
+            break
+    return "." if text in ("", "/", ".") else text
+
+
+def scopes_overlap(left: str, right: str) -> bool:
+    a = normalize_scope_path(left)
+    b = normalize_scope_path(right)
+    if a in (".", "*") or b in (".", "*") or a == b:
+        return True
+    return b.startswith(f"{a}/") or a.startswith(f"{b}/")
+
+
+def validate_disjoint_scopes(lanes: list[dict[str, Any]]) -> list[str]:
+    conflicts: list[str] = []
+    for i, lane_a in enumerate(lanes):
+        scopes_a = as_scope_list(lane_a.get("scope_paths"))
+        name_a = str(lane_a.get("name") or i)
+        for j in range(i + 1, len(lanes)):
+            lane_b = lanes[j]
+            scopes_b = as_scope_list(lane_b.get("scope_paths"))
+            name_b = str(lane_b.get("name") or j)
+            for path_a in scopes_a:
+                for path_b in scopes_b:
+                    if scopes_overlap(path_a, path_b):
+                        conflicts.append(
+                            f"Overlap between lane '{name_a}' ('{path_a}') "
+                            f"and lane '{name_b}' ('{path_b}')"
+                        )
+    return conflicts
+
+
+def lane_role(lane: dict[str, Any]) -> str:
+    role = str(lane.get("role") or "").strip().lower()
+    if role:
+        return role
+    name = str(lane.get("name") or "").strip().lower()
+    for candidate in ("general", "officer", "soldier", "verifier"):
+        if candidate in name:
+            return candidate
+    return "soldier"
+
+
+def resolve_model(lane: dict[str, Any], officer_model: str, soldier_model: str) -> str:
+    explicit = str(lane.get("model") or "").strip()
+    if explicit:
+        return explicit
+    role = lane_role(lane)
+    if role == "general":
+        return "gemini-4-neon-high"
+    if role == "officer":
+        return officer_model
+    if role == "verifier":
+        return "gemini-4-hydrogen-low"
+    return soldier_model
+
+
+def short_task(lane: dict[str, Any]) -> str:
+    task = str(lane.get("task") or lane.get("goal") or "").strip()
+    if not task:
+        scopes = as_scope_list(lane.get("scope_paths"))
+        task = f"{lane_role(lane)} lease {', '.join(scopes)}" if scopes else lane_role(lane)
+    task = " ".join(task.split())
+    if len(task) > 140:
+        return task[:137] + "..."
+    return task
+
+
+def write_fallback_swarm_map(repo: Path, dest: Path) -> None:
+    lines = [
+        "# swarm_map",
+        f"root: {repo}",
+        "source: fallback directory tree",
+        "",
+    ]
+    if not repo.is_dir():
+        lines.append("(repo directory missing)")
+        dest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return
+    for dirpath, dirnames, filenames in os.walk(repo):
+        dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_TREE_DIRS and not d.startswith(".")]
+        rel = Path(dirpath).relative_to(repo)
+        depth = 0 if str(rel) == "." else len(rel.parts)
+        if depth > 2:
+            dirnames.clear()
+            continue
+        indent = "  " * depth
+        label = "." if depth == 0 else str(rel)
+        lines.append(f"{indent}{label}/")
+        for name in sorted(filenames):
+            if name.startswith("."):
+                continue
+            lines.append(f"{indent}  {name}")
+            if len(lines) >= 90:
+                break
+        if len(lines) >= 90:
+            lines.append("...")
+            break
+    text = "\n".join(lines).rstrip() + "\n"
+    if len(text) > MAX_BRIEF_CHARS:
+        text = text[: MAX_BRIEF_CHARS - 40].rsplit("\n", 1)[0] + "\n... [fallback cap]\n"
+    dest.write_text(text, encoding="utf-8")
+
+
+def emit_swarm_map(repo: Path, dest: Path) -> str:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tool = find_tool("wm-handoff")
+    if tool:
+        try:
+            proc = subprocess.run(
+                [tool, "--swarm-map", str(repo), "--out", str(dest)],
+                capture_output=True,
+                text=True,
+                timeout=HANDOFF_TIMEOUT_SEC,
+                cwd=str(repo if repo.is_dir() else Path.cwd()),
+            )
+            if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0:
+                return "wm-handoff"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    write_fallback_swarm_map(repo, dest)
+    return "fallback"
+
+
+def extract_guardrails(text: str, limit: int = 3) -> list[str]:
+    guardrails: list[str] = []
+    group = ""
+    failed = False
+    observed = ""
+    rationale = ""
+
+    def flush() -> None:
+        nonlocal failed, observed, rationale
+        if not failed:
+            return
+        src = observed or rationale or group
+        src = " ".join(src.split())
+        if group and src and not src.startswith(group):
+            src = f"{group}: {src}"
+        if src:
+            if len(src) > MAX_GUARDRAIL_CHARS:
+                src = src[: MAX_GUARDRAIL_CHARS - 3] + "..."
+            if src not in guardrails:
+                guardrails.append(src)
+        failed = False
+        observed = ""
+        rationale = ""
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## Problem Group:"):
+            flush()
+            group = stripped.split(":", 1)[1].strip()
+            if group.endswith(")") and "(" in group:
+                group = group.rsplit("(", 1)[0].strip()
+            continue
+        if stripped.startswith("- [") and "(failed" in stripped.lower():
+            flush()
+            failed = True
+            continue
+        lower = stripped.lower()
+        if failed and lower.startswith("observed:"):
+            observed = stripped.split(":", 1)[1].strip()
+        elif failed and lower.startswith("rationale:"):
+            rationale = stripped.split(":", 1)[1].strip()
+    flush()
+    return guardrails[:limit]
+
+
+def query_sim_guardrails(topic: str) -> list[str]:
+    tool = find_tool("wm-sim")
+    if not tool:
+        return []
+    try:
+        proc = subprocess.run(
+            [tool, "query", topic, "--include-failures"],
+            capture_output=True,
+            text=True,
+            timeout=SIM_TIMEOUT_SEC,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return extract_guardrails(proc.stdout or "")
+
+
+def verifier_model(lanes: list[dict[str, Any]]) -> str:
+    for lane in lanes:
+        if lane_role(lane) == "verifier":
+            return str(lane.get("model") or "gemini-4-hydrogen-low")
+    return ""
+
+
+def build_officer_brief(
+    *,
+    edict_id: str,
+    goal: str,
+    conv: str,
+    officer_model: str,
+    soldier_model: str,
+    lanes: list[dict[str, Any]],
+    map_path: Path,
+    guardrails: list[str],
+) -> str:
+    v_model = verifier_model(lanes)
+    hierarchy = (
+        f"General (<45k Neon) -> Officer ({officer_model}, <80k) -> "
+        f'Soldiers ({soldier_model}, workspace="share")'
+    )
+    if v_model:
+        hierarchy += f" + Verifier ({v_model}, read-only)"
+    goal_line = " ".join(goal.split())
+    if len(goal_line) > 220:
+        goal_line = goal_line[:217] + "..."
+    leases: list[str] = []
+    for lane in lanes:
+        role = lane_role(lane)
+        model = resolve_model(lane, officer_model, soldier_model)
+        scopes = as_scope_list(lane.get("scope_paths"))
+        workspace = str(lane.get("workspace") or "").strip()
+        if role == "soldier" and not workspace:
+            workspace = "share"
+        verify = " ".join(str(lane.get("verify_cmd") or "").split())
+        if len(verify) > 110:
+            verify = verify[:107] + "..."
+        if lane.get("read_only") is True and not scopes:
+            lease = "(read-only)"
+        elif scopes:
+            lease = ",".join(scopes)
+        else:
+            lease = "(none)"
+        flags = []
+        if workspace:
+            flags.append(f'workspace="{workspace}"')
+        if lane.get("read_only") is True:
+            flags.append("read-only")
+        flag_txt = (" " + " ".join(flags)) if flags else ""
+        leases.append(
+            f"- {lane.get('name')} role={role} model={model}{flag_txt} "
+            f"WM_SWARM_ALLOWED_PATHS={lease} verify=`{verify}`"
+        )
+    sim_lines = [f"- {item}" for item in guardrails[:3]]
+    header = [
+        f"# Officer brief {edict_id}",
+        hierarchy,
+        f"Goal: {goal_line}",
+        f"Codemap: {map_path}",
+        f"Conv: {conv or '-'}",
+        "",
+        "## Lane leases",
+        *leases,
+        "",
+        "## SIM guardrails",
+    ]
+    cpr = [
+        "",
+        "## CPR",
+        "Mandatory: return only a <=150-token CPR pointer receipt "
+        "(files, symbols, verify exit, diff_sha). Do not paste inline logs.",
+    ]
+    body = ""
+    while True:
+        shown = sim_lines or ["- (none matched)"]
+        body = "\n".join([*header, *shown, *cpr]).rstrip() + "\n"
+        if len(body) <= MAX_BRIEF_CHARS or not sim_lines:
+            break
+        sim_lines.pop()
+    if len(body) > MAX_BRIEF_CHARS:
+        header[2] = "Goal: (see edict)"
+        shown = ["- (trimmed)"]
+        body = "\n".join([*header, *shown, *cpr]).rstrip() + "\n"
+    if len(body) > MAX_BRIEF_CHARS:
+        body = body[: MAX_BRIEF_CHARS - 32].rsplit("\n", 1)[0] + "\n<=150-token CPR required.\n"
+    return body
+
+
+def build_swarm_plan(edict: dict[str, Any], lanes: list[dict[str, Any]]) -> dict[str, Any]:
+    edict_id = str(edict.get("edict_id") or "edict")
+    goal = " ".join(str(edict.get("goal") or edict_id).split())
+    title = edict_id if len(edict_id) <= 80 else edict_id[:77] + "..."
+    tasks = {str(lane.get("name")): short_task(lane) for lane in lanes}
+    names = list(tasks)
+    return {
+        "goal": {"title": title, "line": goal},
+        "tasks": tasks,
+        "threads": [
+            {
+                "id": "t-main",
+                "title": title,
+                "goal": goal,
+                "tasks": names,
+            }
+        ],
+    }
+
+
+def emit_error(message: str, conflicts: list[str], as_json: bool) -> int:
+    if as_json:
+        sys.stdout.write(
+            json.dumps({"ok": False, "error": message, "conflicts": conflicts}, ensure_ascii=False) + "\n"
+        )
+    else:
+        sys.stderr.write(f"error: {message}\n")
+        for item in conflicts:
+            sys.stderr.write(f"  - {item}\n")
+    return 2
+
+
+def build_summary(
+    *,
+    edict: dict[str, Any],
+    lanes: list[dict[str, Any]],
+    repo: Path,
+    out_dir: Path,
+    conv: str,
+    officer_model: str,
+    soldier_model: str,
+    sim_topic: str,
+    brief_path: Path,
+    brief_tokens: int,
+    map_path: Path,
+    map_source: str,
+    plan_path: str,
+    guardrails: list[str],
+) -> dict[str, Any]:
+    lane_rows = []
+    for lane in lanes:
+        lane_rows.append(
+            {
+                "name": str(lane.get("name") or ""),
+                "role": lane_role(lane),
+                "model": resolve_model(lane, officer_model, soldier_model),
+                "workspace": str(lane.get("workspace") or ""),
+                "read_only": bool(lane.get("read_only") is True),
+                "scope_paths": as_scope_list(lane.get("scope_paths")),
+                "verify_cmd": str(lane.get("verify_cmd") or ""),
+            }
+        )
+    return {
+        "ok": True,
+        "edict_id": str(edict.get("edict_id") or ""),
+        "goal": str(edict.get("goal") or ""),
+        "repo": str(repo),
+        "out_dir": str(out_dir),
+        "conv": conv or None,
+        "officer_model": officer_model,
+        "soldier_model": soldier_model,
+        "sim_topic": sim_topic,
+        "lanes": lane_rows,
+        "officer_brief": str(brief_path),
+        "brief_tokens": brief_tokens,
+        "swarm_map": str(map_path),
+        "swarm_map_source": map_source,
+        "swarm_plan": plan_path or None,
+        "sim_guardrails": guardrails,
+    }
+
+
+def print_text_summary(summary: dict[str, Any]) -> None:
+    plan = summary.get("swarm_plan") or "-"
+    sys.stdout.write(
+        f"ok edict={summary['edict_id']} lanes={len(summary['lanes'])} "
+        f"brief={summary['officer_brief']} (~{summary['brief_tokens']} tok) "
+        f"map={summary['swarm_map']} ({summary['swarm_map_source']}) "
+        f"plan={plan} sim={len(summary['sim_guardrails'])}\n"
+    )
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Boot a disjoint GAS hierarchy from an edict.")
+    parser.add_argument("--edict", required=True, help="Path to a JSON or YAML GAS edict")
+    parser.add_argument("--repo", default=".", help="Repository root for the swarm map (default: .)")
+    parser.add_argument("--out-dir", required=True, help="Directory for officer_brief.md and swarm_map.md")
+    parser.add_argument("--conv", default="", help="Optional conversation id recorded on the brief")
+    parser.add_argument("--officer-model", default="gemini-4-hydrogen-xhigh")
+    parser.add_argument("--soldier-model", default="gemini-4-hydrogen-high")
+    parser.add_argument("--sim-topic", default="orchestration")
+    parser.add_argument("--write-swarm-plan", default="", help="Optional swarm_pane JSON output path")
+    parser.add_argument("--json", action="store_true", help="Print a JSON summary")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    as_json = bool(args.json)
+    try:
+        edict = load_edict(Path(args.edict).expanduser())
+    except ValueError as exc:
+        return emit_error(str(exc), [], as_json)
+    lanes = edict["lanes"]
+    conflicts = validate_disjoint_scopes(lanes)
+    if conflicts:
+        message = "overlapping scope_paths: " + "; ".join(conflicts)
+        return emit_error(message, conflicts, as_json)
+
+    repo = Path(args.repo).expanduser().resolve()
+    out_dir = Path(args.out_dir).expanduser().resolve()
+    if not repo.is_dir():
+        return emit_error(f"repo is not a directory: {repo}", [], as_json)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    map_path = out_dir / "swarm_map.md"
+    map_source = emit_swarm_map(repo, map_path)
+    guardrails = query_sim_guardrails(str(args.sim_topic))
+    brief = build_officer_brief(
+        edict_id=str(edict.get("edict_id") or "edict"),
+        goal=str(edict.get("goal") or ""),
+        conv=str(args.conv or ""),
+        officer_model=str(args.officer_model),
+        soldier_model=str(args.soldier_model),
+        lanes=lanes,
+        map_path=map_path,
+        guardrails=guardrails,
+    )
+    brief_path = out_dir / "officer_brief.md"
+    brief_path.write_text(brief, encoding="utf-8")
+    brief_tokens = estimate_tokens(brief_path.read_text(encoding="utf-8"))
+
+    plan_path = ""
+    if str(args.write_swarm_plan or "").strip():
+        plan_file = Path(args.write_swarm_plan).expanduser()
+        if not plan_file.is_absolute():
+            plan_file = (Path.cwd() / plan_file).resolve()
+        plan_file.parent.mkdir(parents=True, exist_ok=True)
+        plan_file.write_text(
+            json.dumps(build_swarm_plan(edict, lanes), indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        plan_path = str(plan_file)
+
+    summary = build_summary(
+        edict=edict,
+        lanes=lanes,
+        repo=repo,
+        out_dir=out_dir,
+        conv=str(args.conv or ""),
+        officer_model=str(args.officer_model),
+        soldier_model=str(args.soldier_model),
+        sim_topic=str(args.sim_topic),
+        brief_path=brief_path,
+        brief_tokens=brief_tokens,
+        map_path=map_path,
+        map_source=map_source,
+        plan_path=plan_path,
+        guardrails=guardrails,
+    )
+    if as_json:
+        sys.stdout.write(json.dumps(summary, ensure_ascii=False) + "\n")
+    else:
+        print_text_summary(summary)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

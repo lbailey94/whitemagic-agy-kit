@@ -7,7 +7,7 @@
 //! across the 4-Tier Sovereign Compute Pyramid:
 //!   - tier0-tricameral ($0.00): Safe-Rust local Huginn/Muninn/Valkyrie sockets
 //!   - tier1-local      ($0.00): local shell / bwrap-confined / codegraph / squeeze
-//!   - tier2-grok       (paid) : cursor-agent / wm-grok-swarm presets (dataset/synthesis/blueprint)
+//!   - tier2-grok       (paid) : wm-grok-fleet (ask/patch) / wm-grok-swarm fallback / cursor-agent
 //!   - tier2-hydrogen   (paid) : agy Gemini 4 Hydrogen
 //!   - tier3-neon       (paid) : agy Gemini 4 Neon (explicit --allow-tier3 required, <80k only)
 
@@ -1759,6 +1759,85 @@ fn run_cmd_timeout(bin: &str, args: &[String], cwd: &Path, timeout_sec: u64) -> 
     (exit_code, timed_out, t0.elapsed().as_millis() as u64, preview)
 }
 
+fn normalize_grok_fleet_preset(raw: &str) -> &str {
+    match raw.trim() {
+        "" => "synthesis",
+        "worktree" => "patch",
+        other => other,
+    }
+}
+
+fn select_tier2_grok_command(
+    lane: &LaneSpec,
+    cwd: &Path,
+    fleet_bin: Option<PathBuf>,
+    swarm_bin: Option<PathBuf>,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let preset = normalize_grok_fleet_preset(&lane.preset);
+    if let Some(bin) = fleet_bin {
+        let mut args = vec![
+            "ask".to_string(),
+            "--preset".to_string(),
+            preset.to_string(),
+            "--cwd".to_string(),
+            cwd.to_string_lossy().into_owned(),
+            "--quiet".to_string(),
+        ];
+        if lane.confined {
+            args.push("--confined".to_string());
+        }
+        if let Some(ref verify_cmd) = lane.verify_cmd {
+            let v = verify_cmd.trim();
+            if !v.is_empty() {
+                args.push("--verify-cmd".to_string());
+                args.push(v.to_string());
+            }
+        }
+        args.push("--".to_string());
+        args.push(lane.spec.clone());
+        return Ok((bin, args));
+    }
+    if let Some(bin) = swarm_bin {
+        if preset == "patch" {
+            let mut args = vec![
+                "worktree".to_string(),
+                "--prompt".to_string(),
+                lane.spec.clone(),
+                "--cwd".to_string(),
+                cwd.to_string_lossy().into_owned(),
+            ];
+            if lane.confined {
+                args.push("--confined".to_string());
+            }
+            if let Some(ref verify_cmd) = lane.verify_cmd {
+                let v = verify_cmd.trim();
+                if !v.is_empty() {
+                    args.push("--verify-cmd".to_string());
+                    args.push(v.to_string());
+                }
+            }
+            return Ok((bin, args));
+        }
+        let args = vec![
+            "--mode".to_string(),
+            "ask".to_string(),
+            "--preset".to_string(),
+            preset.to_string(),
+            "--empty-cwd".to_string(),
+            "--prompt".to_string(),
+            lane.spec.clone(),
+        ];
+        return Ok((bin, args));
+    }
+    Err("neither wm-grok-fleet nor wm-grok-swarm found in PATH or ~/.local/bin".into())
+}
+
+fn tier2_grok_is_live() -> bool {
+    find_exec("wm-grok-fleet").is_some()
+        || find_exec("wm-grok-swarm").is_some()
+        || find_exec("cursor-agent").is_some()
+}
+
 fn execute_lane_once(lane: &LaneSpec, tier: &Tier, dry_run: bool) -> (i32, bool, u64, String) {
     if dry_run {
         return (
@@ -1817,16 +1896,17 @@ fn execute_lane_once(lane: &LaneSpec, tier: &Tier, dry_run: bool) -> (i32, bool,
             run_cmd_timeout(shell, &["-c".into(), raw_cmd.to_string()], &cwd, lane.timeout_sec)
         }
         Tier::Tier2Grok => {
-            if let Some(bin) = find_exec("wm-grok-swarm") {
-                let args = vec![
-                    "--mode".into(), "ask".into(),
-                    "--preset".into(), lane.preset.clone(),
-                    "--empty-cwd".into(),
-                    "--prompt".into(), lane.spec.clone(),
-                ];
-                run_cmd_timeout(&bin.to_string_lossy(), &args, &cwd, lane.timeout_sec)
+            let fleet_bin = find_exec("wm-grok-fleet");
+            let swarm_bin = if fleet_bin.is_none() {
+                find_exec("wm-grok-swarm")
             } else {
-                (127, false, 0, "wm-grok-swarm not found in PATH or ~/.local/bin".into())
+                None
+            };
+            match select_tier2_grok_command(lane, &cwd, fleet_bin, swarm_bin) {
+                Ok((bin, args)) => {
+                    run_cmd_timeout(&bin.to_string_lossy(), &args, &cwd, lane.timeout_sec)
+                }
+                Err(msg) => (127, false, 0, msg),
             }
         }
         Tier::Tier2Hydrogen | Tier::Tier3Neon => {
@@ -1895,7 +1975,7 @@ fn build_status_json(max_usd: f64, max_uncached_tok: u64) -> Value {
         "tiers": {
             "tier0_tricameral": { "cost_usd": 0.0, "live": tri_h || tri_m, "huginn": tri_h, "muninn": tri_m, "cua": tri_cua },
             "tier1_local": { "cost_usd": 0.0, "live": true, "bwrap": find_exec("bwrap").is_some() },
-            "tier2_grok": { "live": find_exec("wm-grok-swarm").is_some() || find_exec("cursor-agent").is_some() },
+            "tier2_grok": { "live": tier2_grok_is_live() },
             "tier2_hydrogen": { "live": find_exec("agy").is_some() },
             "tier3_neon": { "live": find_exec("agy").is_some(), "requires_opt_in": true }
         },
@@ -3376,5 +3456,108 @@ lanes:
             "expected critical refusal violation, got: {violations:?}"
         );
         let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_tier2_grok_runner_command_selection() {
+        let mut lane = LaneSpec {
+            name: "grok-ask".into(),
+            tier: Tier::Tier2Grok,
+            spec: "Summarize module architecture".into(),
+            preset: "synthesis".into(),
+            cwd: Some("/tmp/repo".into()),
+            timeout_sec: 120,
+            confined: false,
+            fallback: None,
+            est_usd: 0.02,
+            est_uncached_tok: 6000,
+            archetype: "synthesis".into(),
+            scope_paths: Vec::new(),
+            verify_cmd: None,
+            merit_score: 0.79,
+            model: "grok-4.7".into(),
+        };
+        let cwd = Path::new("/tmp/repo");
+        let fleet_bin = PathBuf::from("/usr/local/bin/wm-grok-fleet");
+        let swarm_bin = PathBuf::from("/usr/local/bin/wm-grok-swarm");
+
+        // 1. Prefers wm-grok-fleet ask mode when both binaries exist
+        let (bin, args) = select_tier2_grok_command(
+            &lane,
+            cwd,
+            Some(fleet_bin.clone()),
+            Some(swarm_bin.clone()),
+        )
+        .expect("should select wm-grok-fleet");
+        assert_eq!(bin, fleet_bin);
+        assert_eq!(
+            args,
+            vec![
+                "ask",
+                "--preset",
+                "synthesis",
+                "--cwd",
+                "/tmp/repo",
+                "--quiet",
+                "--",
+                "Summarize module architecture",
+            ]
+        );
+
+        // 2. Patch mode via wm-grok-fleet preserves confined and verify_cmd
+        lane.preset = "patch".into();
+        lane.confined = true;
+        lane.verify_cmd = Some("cargo test".into());
+        let (bin_p, args_p) =
+            select_tier2_grok_command(&lane, cwd, Some(fleet_bin.clone()), None)
+                .expect("should select wm-grok-fleet in patch mode");
+        assert_eq!(bin_p, fleet_bin);
+        assert_eq!(
+            args_p,
+            vec![
+                "ask",
+                "--preset",
+                "patch",
+                "--cwd",
+                "/tmp/repo",
+                "--quiet",
+                "--confined",
+                "--verify-cmd",
+                "cargo test",
+                "--",
+                "Summarize module architecture",
+            ]
+        );
+
+        // 3. Falls back to wm-grok-swarm when wm-grok-fleet is absent
+        let (bin_s, args_s) =
+            select_tier2_grok_command(&lane, cwd, None, Some(swarm_bin.clone()))
+                .expect("should fall back to wm-grok-swarm");
+        assert_eq!(bin_s, swarm_bin);
+        assert_eq!(args_s[0], "worktree");
+
+        lane.preset = "dataset".into();
+        lane.confined = false;
+        lane.verify_cmd = None;
+        let (bin_s2, args_s2) =
+            select_tier2_grok_command(&lane, cwd, None, Some(swarm_bin.clone()))
+                .expect("should fall back to wm-grok-swarm ask mode");
+        assert_eq!(bin_s2, swarm_bin);
+        assert_eq!(
+            args_s2,
+            vec![
+                "--mode",
+                "ask",
+                "--preset",
+                "dataset",
+                "--empty-cwd",
+                "--prompt",
+                "Summarize module architecture",
+            ]
+        );
+
+        // 4. Fails closed when neither binary is available
+        let err = select_tier2_grok_command(&lane, cwd, None, None).unwrap_err();
+        assert!(err.contains("wm-grok-fleet") && err.contains("wm-grok-swarm"));
     }
 }

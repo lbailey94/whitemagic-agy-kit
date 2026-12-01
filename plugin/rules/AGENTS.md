@@ -1,4 +1,4 @@
-# WhiteMagic AGY Turbo+Fast Directives (v4.7.0)
+# WhiteMagic AGY Turbo+Fast Directives (v4.11.0)
 
 ## 1. Tool Routing & Latency Hygiene (5 Eager Tools + Fast Built-ins)
 
@@ -14,9 +14,9 @@
 ## 2. Context, Cache & Swarm Orchestration
 - **PreToolUse & Squeeze:** `wm-squeeze --pre-tool` clamps >250L reads (<=150L >=120k, <=100L >=160k, <=80L >=200k, <=50L wide JSONL), wraps noisy/for/heredoc cmds, and dedups re-reads.
 - **Longevity & CPR:** Keep Turn-0 fixed (`wm-sim audit --scope-plugins`). Watch HUD Neon 100k/120k rollover & ping-pong (`>=2` flips); flush `pending_crystals.jsonl` (`wm-handoff --flush-wm3`), publish `<=150`-tok CPRs (`wm-cpr-bridge`), reset via `wm-reset`.
-- **Swarm & Agents:** Use `wm-handoff --swarm-map .` (<=600 tok); dispatch `hydrogen-builder`, `fresh-verifier` (<60k), `swarm-coordinator` (<80k) with `model="gemini-4-hydrogen-high"` + `workspace="share"` (no `fork` >=80k); board posts <=4 KB.
-- **4-Tier Pyramid:** `tricameral_dispatch` ($0 local) -> `whitemagic-agy-kit_fast` / `Hydrogen` -> `grok_dispatch` -> `Neon` (plan `<80k`, pin `>100k` via `/model`, `/btw`).
-- **Lakshmi Interoception:** `vitals.json` / regime reflexes clamp `>=200k` reads (`<=80L`), clamp `>=120k` long-wait `run_command` (`WaitMsBeforeAsync=2000`), and guard `stressed`/`critical` bloat.
+- **Swarm, GAS & Neon Lock:** Boot `General -> Officer (Hydrogen XHigh) -> Soldiers (Hydrogen High) + Verifier (Hydrogen Low)` via `wm-swarm-boot` + `WM_SWARM_ALLOWED_PATHS` leases, `wm-handoff --swarm-map .` (<=600 tok), `workspace="share"` (no `fork` >=80k), `<=4 KB` board posts. Neon `invoke_subagent(inherit)` is locked—use `swarm(action="add", model="gemini-4-hydrogen-high")` or `wm-grok-fleet` (`hydrogen-builder`, `fresh-verifier`, `swarm-coordinator`).
+- **4-Tier & Async Grok:** `tricameral_dispatch` ($0) -> `whitemagic-agy-kit_fast` / `Hydrogen` -> async `wm-grok-fleet --preset patch --confined` (over sync `grok_dispatch` for heavy/multi worktrees) -> `Neon` (`<80k` plan, `>100k` pin `/model`, `/btw`).
+- **Lakshmi & Spill Guard:** `vitals.json` clamps `>=200k` reads (`<=80L`), clamps `>=120k` or `<75s` TTL `run_command` (`WaitMsBeforeAsync=2000` at `>=100k`), guards `stressed`/`critical` bloat, and gates `>25 KB` `write_file` spills (`force_ask`).
 - **CUA-First Browser:** Use `firecrawl_scrape`/`wm-page-to-spec` or `cua_dispatch` delta+batch `@e1` over `webview_browser` (fresh `<60k` subagent only); never solo `update_steps`—batch with work.
 
 ## 3. SIM Continuity & Safety

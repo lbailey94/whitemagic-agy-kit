@@ -1806,6 +1806,128 @@ def check_env_write_guard(tool_name, args):
     return None
 
 
+def _split_scope_entries(raw):
+    entries = []
+    for part in str(raw).replace(":", ",").split(","):
+        part = part.strip()
+        if part:
+            entries.append(part)
+    return entries
+
+
+def _path_in_lease(path, entries):
+    import fnmatch
+    norm = str(path).replace("\\", "/").strip()
+    if not norm:
+        return True
+    base = os.path.basename(norm.rstrip("/"))
+    for entry in entries:
+        ent = str(entry).replace("\\", "/").strip()
+        if not ent:
+            continue
+        if ent in norm or norm.startswith(ent):
+            return True
+        ent_prefix = ent.rstrip("/")
+        if ent_prefix and (norm == ent_prefix or norm.startswith(ent_prefix + "/")):
+            return True
+        try:
+            if fnmatch.fnmatch(norm, ent) or fnmatch.fnmatch(base, ent):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _collect_mutation_paths(tool_name, args):
+    paths = []
+    if tool_name in ("write_file", "edit_file"):
+        p = args.get("Path") or args.get("path") or ""
+        if p:
+            paths.append(str(p))
+    elif str(tool_name).endswith("_apply_edits"):
+        edits = args.get("edits")
+        if isinstance(edits, str):
+            try:
+                edits = json.loads(edits)
+            except Exception:
+                edits = []
+        if isinstance(edits, list):
+            for item in edits:
+                if isinstance(item, dict) and item.get("path"):
+                    paths.append(str(item["path"]))
+    return paths
+
+
+def check_large_write_guard(tool_name, args):
+    """force_ask when an inline write_file payload exceeds WM_MAX_WRITE_BYTES (default 25 KB)."""
+    if tool_name != "write_file" or os.environ.get("WM_ALLOW_LARGE_WRITE") == "1":
+        return None
+    try:
+        nbytes = len(str(args.get("Content") or args.get("content") or "").encode("utf-8"))
+        max_bytes = int(os.environ.get("WM_MAX_WRITE_BYTES", "25600"))
+    except Exception:
+        return None
+    if nbytes > max_bytes:
+        return {
+            "decision": "force_ask",
+            "reason": (
+                f"[Large Write Guard] Inline write_file payload is {nbytes / 1024:.1f} KB (>25 KB), causing context spills. "
+                "Generate via a compact local script in run_command instead, or confirm to write inline."
+            ),
+        }
+    return None
+
+
+def check_edict_lease_guard(tool_name, args):
+    """Block write/edit targets outside WM_SWARM_ALLOWED_PATHS when that lease is set."""
+    allowed_raw = os.environ.get("WM_SWARM_ALLOWED_PATHS") or ""
+    if not str(allowed_raw).strip():
+        return None
+    if tool_name not in ("write_file", "edit_file") and not str(tool_name).endswith("_apply_edits"):
+        return None
+    try:
+        entries = _split_scope_entries(allowed_raw)
+        if not entries:
+            return None
+        for raw_p in _collect_mutation_paths(tool_name, args):
+            if not _path_in_lease(raw_p, entries):
+                p = str(raw_p).replace("\\", "/").strip()
+                return {
+                    "decision": "block",
+                    "reason": (
+                        f"[Edict Lease Guard] Target `{p}` is outside this lane's claimed scope ({allowed_raw})."
+                    ),
+                }
+    except Exception:
+        return None
+    return None
+
+
+def _append_swarm_gas_beacon(payload, args, model_arg):
+    """Best-effort gas-beacon/1.0 SPAWNED line. Never raises."""
+    try:
+        import time
+        beacon_path = os.environ.get("WM_FLEET_BEACONS_PATH") or os.path.expanduser(
+            "~/.local/share/whitemagic/fleet_beacons.jsonl"
+        )
+        rec = {
+            "schema": "gas-beacon/1.0",
+            "ts_epoch": int(time.time()),
+            "run_id": str(payload.get("conversationId") or "swarm"),
+            "lane": str(args.get("name") or "worker"),
+            "tier": model_arg or "inherit",
+            "status": "SPAWNED",
+            "source": "swarm",
+        }
+        parent = os.path.dirname(beacon_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(beacon_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
+
+
 def handle_swarm_and_subagent(tool_name, args, payload):
     """Enforce Orchestrator & /swarm cost/bloat guardrails."""
     if os.environ.get("WM_SWARM_GUARD_OFF") == "1":
@@ -1815,6 +1937,21 @@ def handle_swarm_and_subagent(tool_name, args, payload):
     if tool_name == "swarm":
         action = str(args.get("action") or "").strip().lower()
         if action == "add":
+            hop = _to_int(os.environ.get("WM_SWARM_HOP", "0"))
+            max_hop = _to_int(os.environ.get("WM_SWARM_MAX_HOP", "2"))
+            if hop is None:
+                hop = 0
+            if max_hop is None:
+                max_hop = 2
+            max_hop = max(1, max_hop)
+            if hop >= max_hop:
+                return {
+                    "decision": "force_ask",
+                    "reason": (
+                        f"[Swarm Hop Guard] Current swarm depth ({hop}) reached max_hop ({max_hop}). "
+                        "Flatten the hierarchy or confirm to nest deeper."
+                    ),
+                }
             fork_arg = str(args.get("fork") or "").strip()
             model_arg = str(args.get("model") or "").strip()
             brief_txt = str(args.get("brief") or "")
@@ -1846,6 +1983,7 @@ def handle_swarm_and_subagent(tool_name, args, payload):
                         "Write details to a file and pass a <=150-token pointer brief, or confirm to post inline."
                     ),
                 }
+            _append_swarm_gas_beacon(payload, args, model_arg)
         return {"decision": "allow"}
 
     if tool_name == "post_message":
@@ -1863,6 +2001,22 @@ def handle_swarm_and_subagent(tool_name, args, payload):
     if tool_name == "invoke_subagent":
         tname = str(args.get("TypeName") or "").strip().lower()
         m_arg = str(args.get("Model") or "").strip().lower()
+        if m_arg in ("", "inherit") and os.environ.get("WM_ALLOW_NEON_SUBAGENT") != "1":
+            cur_model, _, _, _ = _resolve_lakshmi_context(payload)
+            if not cur_model:
+                cur_model, _ = latest_model_and_ctx(transcript)
+            if "neon" in str(cur_model).lower():
+                if tname in ("research", "fresh-verifier"):
+                    return {"decision": "allow", "overwrite": {"Model": "flash"}}
+                return {
+                    "decision": "block",
+                    "reason": (
+                        f"[Neon Subagent Lock] Parent is on Neon and `invoke_subagent({tname}, Model='inherit')` "
+                        "would silently spawn a Neon worker (~3.1x burn; `invoke_subagent` has no `hydrogen` Model enum). "
+                        "Use `swarm(action='add', model='gemini-4-hydrogen-high', workspace='share')` or `wm-fleet` / `wm-grok-fleet` "
+                        "instead (set WM_ALLOW_NEON_SUBAGENT=1 to override)."
+                    ),
+                }
         if tname == "research" and m_arg in ("", "inherit"):
             cur_model, _ = latest_model_and_ctx(transcript)
             if "neon" in cur_model.lower():
@@ -1877,6 +2031,59 @@ def handle_swarm_and_subagent(tool_name, args, payload):
                 }
         return {"decision": "allow"}
 
+    return {"decision": "allow"}
+
+
+def _grok_tasks(args):
+    tasks = args.get("tasks")
+    if tasks is None:
+        tasks = args.get("Tasks")
+    if isinstance(tasks, str):
+        try:
+            tasks = json.loads(tasks)
+        except Exception:
+            return []
+    if not isinstance(tasks, list):
+        return []
+    return tasks
+
+
+def _grok_prompt_len(tasks):
+    total = 0
+    for task in tasks:
+        if isinstance(task, str):
+            total += len(task)
+            continue
+        if isinstance(task, dict):
+            prompt = None
+            for key in ("prompt", "Prompt"):
+                if key in task and task.get(key) is not None:
+                    prompt = task.get(key)
+                    break
+            total += len(str(prompt or ""))
+            continue
+        if task is not None:
+            total += len(str(task))
+    return total
+
+
+def handle_grok_dispatch(args, payload):
+    """Block synchronous multi-task or heavy grok_dispatch worktree edits (150s MCP timeout)."""
+    action = str(args.get("action") or "").strip().lower()
+    if action != "worktree" or os.environ.get("WM_ALLOW_SYNC_GROK_WORKTREE") == "1":
+        return {"decision": "allow"}
+    try:
+        tasks = _grok_tasks(args)
+        if len(tasks) >= 2 or _grok_prompt_len(tasks) > 2500:
+            return {
+                "decision": "block",
+                "reason": (
+                    "[Grok Sync Timeout Guard] Multi-task or heavy worktree edits hit synchronous grok_dispatch's 150s MCP timeout. "
+                    "Use backgrounded `wm-grok-fleet` (--preset patch --confined --streaming-grace 60) instead, or set WM_ALLOW_SYNC_GROK_WORKTREE=1."
+                ),
+            }
+    except Exception:
+        return {"decision": "allow"}
     return {"decision": "allow"}
 
 
@@ -2152,6 +2359,14 @@ def main():
     if env_guard:
         emit(env_guard)
         return
+    large_guard = check_large_write_guard(tool_name, args)
+    if large_guard:
+        emit(large_guard)
+        return
+    lease_guard = check_edict_lease_guard(tool_name, args)
+    if lease_guard:
+        emit(lease_guard)
+        return
     cmds = extract_commands(args)
     if cmds:
         destructive_patterns = _get_destructive_patterns()
@@ -2190,6 +2405,24 @@ def main():
         if rewritten:
             rc_overwrite["CommandLine"] = rewritten
         clamped_wait = maybe_clamp_wait_ttl(args, payload)
+        if clamped_wait is None and os.environ.get("WM_ALLOW_TTL_RISK") != "1":
+            wait_ms = _to_int(args.get("WaitMsBeforeAsync"))
+            if wait_ms is not None and wait_ms >= 5000:
+                try:
+                    _, cur_ctx, _, vitals = _resolve_lakshmi_context(payload)
+                    ttl_f = None
+                    if isinstance(vitals, dict):
+                        raw_ttl = vitals.get("ttl_remaining_sec")
+                        if isinstance(raw_ttl, bool):
+                            raw_ttl = None
+                        if isinstance(raw_ttl, (int, float)):
+                            ttl_f = float(raw_ttl)
+                        elif isinstance(raw_ttl, str) and raw_ttl.strip():
+                            ttl_f = float(raw_ttl.strip())
+                    if cur_ctx >= 100_000 and ttl_f is not None and 0 < ttl_f < 75:
+                        clamped_wait = 2000
+                except Exception:
+                    pass
         if clamped_wait is not None:
             rc_overwrite["WaitMsBeforeAsync"] = clamped_wait
         if rc_overwrite:
@@ -2209,6 +2442,9 @@ def main():
     # 3c. Orchestrator & /swarm guardrails
     if tool_name in ("swarm", "post_message", "invoke_subagent"):
         emit(handle_swarm_and_subagent(tool_name, args, payload))
+        return
+    if tool_name == "mcp_grok_grok_dispatch":
+        emit(handle_grok_dispatch(args, payload))
         return
 
     # 3d. Lakshmi Browser Efficiency & Solo update_steps guards

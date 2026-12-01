@@ -282,6 +282,120 @@ fn find_trailing_ws_unique_match(
     }
 }
 
+fn leading_ws(line: &str) -> &str {
+    let idx = line
+        .bytes()
+        .position(|b| b != b' ' && b != b'\t')
+        .unwrap_or(line.len());
+    &line[..idx]
+}
+
+/// Find a single unique whitespace-normalized (trim per line) match for a multi-line target.
+/// Returns `(span_start, span_end, first_matched_line_indent)` ONLY when `target` has at least
+/// 2 non-empty trimmed lines and matches at exactly 1 span across the entire `content`.
+fn find_whitespace_normalized_unique_match<'a>(
+    content: &'a str,
+    target: &str,
+) -> Option<(usize, usize, &'a str)> {
+    let (target_body, include_trailing_nl) = match target.strip_suffix('\n') {
+        Some(b) => (b, true),
+        None => (target, false),
+    };
+    let target_lines: Vec<&str> = target_body.split('\n').map(|l| l.trim()).collect();
+    if target_lines.len() < 2 || target_lines.iter().filter(|l| !l.is_empty()).count() < 2 {
+        return None;
+    }
+
+    let mut clines: Vec<(usize, usize, &str, &str)> = Vec::new();
+    let mut pos = 0usize;
+    for part in content.split('\n') {
+        let end = pos + part.len();
+        clines.push((pos, end, part.trim(), leading_ws(part)));
+        pos = end + 1;
+    }
+
+    let n = target_lines.len();
+    if clines.len() < n {
+        return None;
+    }
+
+    let mut found: Option<(usize, usize, &'a str)> = None;
+    for i in 0..=clines.len() - n {
+        let mut ok = true;
+        for k in 0..n {
+            if clines[i + k].2 != target_lines[k] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            if found.is_some() {
+                return None;
+            }
+            let span_start = clines[i].0;
+            let mut span_end = clines[i + n - 1].1;
+            if include_trailing_nl && span_end < content.len() {
+                span_end += 1;
+            }
+            let file_indent = clines[i..i + n]
+                .iter()
+                .find(|c| !c.2.is_empty())
+                .map(|c| c.3)
+                .unwrap_or("");
+            found = Some((span_start, span_end, file_indent));
+        }
+    }
+    found
+}
+
+fn adjust_normalized_replacement(
+    norm_target: &str,
+    norm_replacement: &str,
+    file_indent: &str,
+) -> String {
+    if norm_replacement.is_empty() {
+        return String::new();
+    }
+    let target_indent = norm_target
+        .split('\n')
+        .find(|l| !l.trim().is_empty())
+        .map(leading_ws)
+        .unwrap_or("");
+    let repl_indent = norm_replacement
+        .split('\n')
+        .find(|l| !l.trim().is_empty())
+        .map(leading_ws)
+        .unwrap_or("");
+    if target_indent == file_indent || repl_indent != target_indent {
+        return norm_replacement.to_string();
+    }
+    let (body, trailing_nl) = match norm_replacement.strip_suffix('\n') {
+        Some(b) => (b, true),
+        None => (norm_replacement, false),
+    };
+    let lines: Vec<&str> = body.split('\n').collect();
+    if !lines
+        .iter()
+        .all(|l| l.trim().is_empty() || l.starts_with(target_indent))
+    {
+        return norm_replacement.to_string();
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line.trim().is_empty() {
+            out.push(String::new());
+        } else {
+            let rest = &line[target_indent.len()..];
+            out.push(format!("{file_indent}{rest}"));
+        }
+    }
+    let mut joined = out.join("\n");
+    if trailing_nl {
+        joined.push('\n');
+    }
+    joined
+}
+
 fn plan_hunks_for_content(
     normalized_content: &str,
     hunks: &[EditHunk],
@@ -404,6 +518,29 @@ fn plan_hunks_for_content(
                         idx + 1
                     ));
                     continue;
+                }
+                if !hunk.replace_all {
+                    if let Some((ws_s, ws_e, file_indent)) =
+                        find_whitespace_normalized_unique_match(normalized_content, &norm_target)
+                    {
+                        let actual_line = offset_to_line(&line_starts, ws_s);
+                        let adjusted_repl = adjust_normalized_replacement(
+                            &norm_target,
+                            &norm_replacement,
+                            file_indent,
+                        );
+                        spans.push(MatchSpan {
+                            start: ws_s,
+                            end: ws_e,
+                            replacement: adjusted_repl,
+                            hunk_index: idx,
+                        });
+                        notes.push(format!(
+                            "hunk #{} whitespace normalized at L{actual_line}",
+                            idx + 1
+                        ));
+                        continue;
+                    }
                 }
             }
 
@@ -1141,4 +1278,110 @@ pub fn run_apply_edits(args: &Map<String, Value>) -> (String, bool) {
     let _ = Path::new(".");
     let out = truncate_with_byte_notice(&parts.join("\n"), DEFAULT_INLINE_MAX_BYTES);
     (append_lakshmi_trailer(out, DEFAULT_INLINE_MAX_BYTES), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_hunk(target: &str, replacement: &str, strict_window: Option<bool>) -> EditHunk {
+        EditHunk {
+            target: target.to_string(),
+            replacement: replacement.to_string(),
+            start_line: None,
+            end_line: None,
+            replace_all: false,
+            strict_window,
+        }
+    }
+
+    #[test]
+    fn test_whitespace_normalized_unique_match_succeeds() {
+        let content = concat!(
+            "fn outer() {\n",
+            "    if ready {\n",
+            "        let x = 1;  \n",
+            "        let y = 2;\n",
+            "    }\n",
+            "}\n"
+        );
+        // Target omits the 8-space indent and adds extra inner/trailing spaces
+        let hunks = vec![mk_hunk(
+            "  let x = 1;\n  let y = 2;   ",
+            "  let x = 10;\n  let y = 20;",
+            None,
+        )];
+        let (updated, count, notes, errs) =
+            plan_hunks_for_content(content, &hunks, "demo.rs", false);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        assert_eq!(count, 1);
+        assert!(notes.iter().any(|n| n.contains("whitespace normalized at L3")));
+        assert_eq!(
+            updated,
+            concat!(
+                "fn outer() {\n",
+                "    if ready {\n",
+                "        let x = 10;\n",
+                "        let y = 20;\n",
+                "    }\n",
+                "}\n"
+            )
+        );
+
+        // If replacement already matches file indentation, do not double-indent
+        let hunks_preindented = vec![mk_hunk(
+            "let x = 1;\nlet y = 2;",
+            "        let x = 30;\n        let y = 40;",
+            Some(false),
+        )];
+        let (updated2, count2, _, errs2) =
+            plan_hunks_for_content(content, &hunks_preindented, "demo.rs", false);
+        assert!(errs2.is_empty(), "unexpected errors: {errs2:?}");
+        assert_eq!(count2, 1);
+        assert!(updated2.contains("        let x = 30;\n        let y = 40;\n"));
+    }
+
+    #[test]
+    fn test_whitespace_normalized_ambiguous_or_strict_fails_closed() {
+        let content = concat!(
+            "fn a() {\n",
+            "    let x = 1;\n",
+            "    let y = 2;\n",
+            "}\n",
+            "fn b() {\n",
+            "        let x = 1;\n",
+            "        let y = 2;\n",
+            "}\n"
+        );
+        let hunks = vec![mk_hunk(
+            "let x = 1;\nlet y = 2;",
+            "let x = 9;\nlet y = 9;",
+            None,
+        )];
+        let (unchanged, count, _, errs) =
+            plan_hunks_for_content(content, &hunks, "dup.rs", false);
+        assert_eq!(count, 0);
+        assert_eq!(unchanged, content);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("target text not found"));
+
+        // strict_window = true also disables whitespace-normalized fallback even on unique match
+        let unique_content = "    let alpha = 1;\n    let beta = 2;\n";
+        let strict_hunks = vec![mk_hunk(
+            "let alpha = 1;\nlet beta = 2;",
+            "let alpha = 3;\nlet beta = 4;",
+            Some(true),
+        )];
+        let (_, strict_count, _, strict_errs) =
+            plan_hunks_for_content(unique_content, &strict_hunks, "strict.rs", false);
+        assert_eq!(strict_count, 0);
+        assert_eq!(strict_errs.len(), 1);
+
+        // Single-line target with different leading indent must not trigger multi-line fallback
+        let single_hunks = vec![mk_hunk("        let alpha = 1;", "        let alpha = 9;", None)];
+        let (_, single_count, _, single_errs) =
+            plan_hunks_for_content(unique_content, &single_hunks, "single.rs", false);
+        assert_eq!(single_count, 0);
+        assert_eq!(single_errs.len(), 1);
+    }
 }

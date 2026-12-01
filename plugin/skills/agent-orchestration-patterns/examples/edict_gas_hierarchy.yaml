@@ -1,0 +1,71 @@
+# GAS-v2 hierarchy edict
+# General (<45k Neon) -> Officer (gemini-4-hydrogen-xhigh, <80k)
+#   -> Soldier 1 + Soldier 2 (gemini-4-hydrogen-high, workspace share, disjoint leases)
+#   -> Verifier (gemini-4-hydrogen-low, read-only)
+# Boot:
+#   bin/wm-swarm-boot --edict plugin/skills/agent-orchestration-patterns/examples/edict_gas_hierarchy.yaml --repo . --out-dir /tmp/swarm-boot --write-swarm-plan /tmp/swarm-boot/plan.json
+edict_id: "edict-2026-12-01-gas-hierarchy"
+goal: "Boot a General-Officer-Soldier swarm with disjoint write leases, a shared codemap, and <=150-token CPR receipts"
+repo: "."
+verify_cmd: "python3 -m unittest tests.test_v411_guards"
+max_uncached_tok: 180000
+max_ctx_tok: 45000
+allow_neon_above_80k: false
+
+lanes:
+  - name: "general"
+    role: "general"
+    model: "gemini-4-neon-high"
+    max_ctx_tok: 45000
+    workspace: "share"
+    preferred_tier: "tier3-neon"
+    scope_paths: []
+    task: "Plan under 45k Neon and hand disjoint leases to the officer"
+    verify_cmd: "python3 -m py_compile bin/wm-swarm-boot"
+    budget_tok: 45000
+
+  - name: "officer"
+    role: "officer"
+    model: "gemini-4-hydrogen-xhigh"
+    max_ctx_tok: 80000
+    workspace: "share"
+    preferred_tier: "tier2-hydrogen"
+    scope_paths: []
+    task: "Hold the codemap, assign soldier leases, and collect CPR receipts"
+    verify_cmd: "test -s plugin/skills/agent-orchestration-patterns/examples/edict_gas_hierarchy.yaml"
+    budget_tok: 80000
+
+  - name: "soldier-1"
+    role: "soldier"
+    model: "gemini-4-hydrogen-high"
+    workspace: "share"
+    preferred_tier: "tier2-hydrogen"
+    scope_paths:
+      - "tools/wm-fleet/src/main.rs"
+      - "tools/wm-turbo-mcp/src/apply_edits.rs"
+    task: "Edit only the fleet router and turbo apply_edits lease"
+    verify_cmd: "test -s tools/wm-fleet/src/main.rs && test -s tools/wm-turbo-mcp/src/apply_edits.rs"
+    budget_tok: 60000
+
+  - name: "soldier-2"
+    role: "soldier"
+    model: "gemini-4-hydrogen-high"
+    workspace: "share"
+    preferred_tier: "tier2-hydrogen"
+    scope_paths:
+      - "plugin/rules/AGENTS.md"
+      - "plugin/skills/agent-orchestration-patterns/SKILL.md"
+    task: "Edit only the AGENTS rule and orchestration skill lease"
+    verify_cmd: "test -s plugin/rules/AGENTS.md && test -s plugin/skills/agent-orchestration-patterns/SKILL.md"
+    budget_tok: 20000
+
+  - name: "verifier"
+    role: "verifier"
+    model: "gemini-4-hydrogen-low"
+    read_only: true
+    workspace: "share"
+    preferred_tier: "tier2-hydrogen"
+    scope_paths: []
+    task: "Read-only fresh check of soldier diffs and verify_cmd results"
+    verify_cmd: "python3 -m unittest tests.test_v411_guards"
+    budget_tok: 60000
