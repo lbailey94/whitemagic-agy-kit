@@ -1,0 +1,11 @@
+[Unit]
+Description=WhiteMagic Hash-Gated Ambition Matrix Sync & Matrix->War Room Edict Bridge ($0 idle)
+After=network.target sangha-bridge.service wm-army-daemon.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wm-ambition-sync
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+StandardOutput=journal
+StandardError=journal

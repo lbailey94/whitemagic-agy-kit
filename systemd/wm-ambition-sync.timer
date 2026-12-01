@@ -1,0 +1,10 @@
+[Unit]
+Description=Run WhiteMagic Ambition Matrix Sync every 30 minutes (hash-gated $0 idle)
+
+[Timer]
+OnCalendar=*:00,30:00
+RandomizedDelaySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

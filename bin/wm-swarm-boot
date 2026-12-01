@@ -653,8 +653,80 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--soldier-model", default="gemini-4-hydrogen-high")
     parser.add_argument("--sim-topic", default="orchestration")
     parser.add_argument("--write-swarm-plan", default="", help="Optional swarm_pane JSON output path")
+    parser.add_argument("--sangha-lease", action="store_true", help="Acquire Sangha path/repo leases for write lanes")
+    parser.add_argument("--release-leases", action="store_true", help="Release Sangha leases owned by this edict/conv")
+    parser.add_argument("--lease-ttl", type=int, default=1800, help="Sangha lease TTL seconds (default 1800)")
     parser.add_argument("--json", action="store_true", help="Print a JSON summary")
     return parser.parse_args(argv)
+
+
+def _manage_sangha_leases(
+    edict: dict[str, Any],
+    lanes: list[dict[str, Any]],
+    repo: Path,
+    conv: str,
+    *,
+    release: bool = False,
+    ttl_s: int = 1800,
+) -> list[dict[str, Any]]:
+    sw = Path("/home/lucas/SharedWorkspace")
+    bus_path = sw / "sangha_ide_bus.py"
+    if not bus_path.is_file():
+        return []
+    if str(repo).startswith("/tmp/"):
+        return []
+    eid = str(edict.get("edict_id") or "swarm")
+    owner_cid = conv or f"swarm:{eid}"
+    owner_alias = f"swarm-{eid[:16]}"
+    resources: list[str] = []
+    for lane in lanes:
+        if lane.get("read_only") is True:
+            continue
+        scopes = as_scope_list(lane.get("scope_paths"))
+        if scopes:
+            for sp in scopes:
+                resources.append(f"path:{repo.name}:{sp.strip('/')}")
+        else:
+            resources.append(f"repo:{repo.name}")
+    if not resources:
+        resources.append(f"repo:{repo.name}")
+    seen: list[str] = []
+    for r in resources:
+        if r not in seen:
+            seen.append(r)
+    helper = (
+        "import json, os, sys; sys.path.insert(0, '/home/lucas/SharedWorkspace'); "
+        "import sangha_ide_bus as bus; "
+        "p = json.loads(os.environ['WM_LEASE_PAYLOAD']); out = []; "
+        "for res in p['resources']: "
+        "  r = (bus.release_lease(res, owner_cid=p['cid'], force=False) if p['release'] "
+        "       else bus.acquire_lease(res, owner_cid=p['cid'], owner_alias=p['alias'], intent=p['intent'], ttl_s=p['ttl'])); "
+        "  bus.notify_bridge_sse('lease', r); "
+        "  out.append({'resource': res, 'ok': bool(r.get('ok')), 'conflict': bool(r.get('conflict', False))}); "
+        "print(json.dumps(out))"
+    )
+    payload = {
+        "resources": seen,
+        "cid": owner_cid,
+        "alias": owner_alias,
+        "intent": f"GAS swarm {eid}: {str(edict.get('goal') or '')[:120]}",
+        "ttl": ttl_s,
+        "release": release,
+    }
+    env = os.environ.copy()
+    env["WM_LEASE_PAYLOAD"] = json.dumps(payload)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", helper],
+            capture_output=True, text=True, timeout=8, env=env, check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, list):
+                return parsed
+    except Exception:
+        pass
+    return []
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -705,6 +777,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         plan_path = str(plan_file)
 
+    sangha_leases: list[dict[str, Any]] = []
+    if args.release_leases:
+        sangha_leases = _manage_sangha_leases(
+            edict, lanes, repo, str(args.conv or ""), release=True, ttl_s=int(args.lease_ttl)
+        )
+    elif args.sangha_lease:
+        sangha_leases = _manage_sangha_leases(
+            edict, lanes, repo, str(args.conv or ""), release=False, ttl_s=int(args.lease_ttl)
+        )
+
     summary = build_summary(
         edict=edict,
         lanes=lanes,
@@ -721,6 +803,8 @@ def main(argv: list[str] | None = None) -> int:
         plan_path=plan_path,
         guardrails=guardrails,
     )
+    if sangha_leases:
+        summary["sangha_leases"] = sangha_leases
     if as_json:
         sys.stdout.write(json.dumps(summary, ensure_ascii=False) + "\n")
     else:

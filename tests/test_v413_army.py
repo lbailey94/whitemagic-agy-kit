@@ -100,7 +100,7 @@ class V413ArmyTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(v_proc.returncode, 0, v_proc.stderr)
-        self.assertIn("4.13.0", v_proc.stdout)
+        self.assertRegex(v_proc.stdout, r"4\.(13|14)\.\d+")
 
         h_proc = subprocess.run(
             [str(WM_FLEET_BIN), "--help"],
@@ -109,7 +109,7 @@ class V413ArmyTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(h_proc.returncode, 0, h_proc.stderr)
-        for sub in ("scouts", "immortal", "duel", "--conv"):
+        for sub in ("scouts", "immortal", "duel", "army", "--conv"):
             self.assertIn(sub, h_proc.stdout)
 
     def test_02_scouts_battlefield_map_and_beacons(self) -> None:

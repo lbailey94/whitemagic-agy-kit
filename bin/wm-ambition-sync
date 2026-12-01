@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Hash-gated $0-idle Ambition Matrix Sync + Matrix <-> War Room Edict Compiler.
+
+Capabilities:
+  1. Runs `wm-ambition-probe` and checks semantic SHA-256 against cached hash
+     (~/.cache/wm-handoff/ambition_sync_state.json). If unchanged and not --force,
+     exits immediately at $0 with zero file churn.
+  2. Wave 2 Matrix <-> War Room Bridge:
+     - Parses unchecked `- [ ]` lines in AMBITION_MATRIX.md containing `[army:...]`
+       directives (e.g. `[army:P80 repo=/path verify="cargo test" mode=auto]`),
+       generating deterministic IDs `ed-mx-<sha8>` and enqueueing into wm-army-daemon.
+     - Automatically checks off `- [ ]` -> `- [x]` for any `ed-mx-*` Edict that
+       reached `status == "done"` in `army_queue.json`, appending tier + receipt SHA.
+  3. Updates the live header timestamp + managed `<!-- LIVE_SANGHA_ARMY_PULSE_START -->`
+     block inside AMBITION_MATRIX.md atomically without touching human prose.
+  4. Optionally (`--grok-synthesize`) runs zero-tool `wm-grok-fleet ask --preset synthesis`
+     (~$0.02) to add a 3-bullet executive delta.
+  5. Posts a 0-token ambient (`quiet=True`) summary to Sangha `#general` (`ide_chat.db`).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+SHARED = HOME / "SharedWorkspace"
+DEFAULT_MATRIX = SHARED / "AMBITION_MATRIX.md"
+CACHE_DIR = Path(os.environ.get("WM_HANDOFF_CACHE_DIR") or HOME / ".cache/wm-handoff")
+SYNC_STATE_FILE = CACHE_DIR / "ambition_sync_state.json"
+
+PULSE_START = "<!-- LIVE_SANGHA_ARMY_PULSE_START -->"
+PULSE_END = "<!-- LIVE_SANGHA_ARMY_PULSE_END -->"
+ARMY_TAG_RE = re.compile(r"\[army:([^\]]+)\]")
+
+
+def _utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _est_str(now_utc: dt.datetime) -> str:
+    est = now_utc.astimezone(dt.timezone(dt.timedelta(hours=-5)))
+    return est.strftime("%Y-%m-%d %H:%M EST")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_army_tag(tag_inner: str) -> dict[str, Any]:
+    """Parse `[army:P80 repo=/path verify="cargo test" mode=auto arch=code]`."""
+    out: dict[str, Any] = {
+        "priority": 50,
+        "repo": str(HOME / "Desktop/front burner/repos/whitemagic-agy-kit"),
+        "verify": "true",
+        "mode": "auto",
+        "archetype": "code",
+        "resource": "",
+        "confined": True,
+        "runner": "",
+    }
+    try:
+        tokens = shlex.split(tag_inner)
+    except ValueError:
+        tokens = tag_inner.split()
+    for tok in tokens:
+        if re.fullmatch(r"[Pp]\d{1,3}", tok):
+            out["priority"] = max(0, min(100, int(tok[1:])))
+        elif "=" in tok:
+            k, v = tok.split("=", 1)
+            k = k.strip().lower()
+            v = v.strip()
+            if k in ("priority", "prio", "p"):
+                try:
+                    out["priority"] = max(0, min(100, int(v.lstrip("Pp"))))
+                except ValueError:
+                    pass
+            elif k == "repo":
+                out["repo"] = os.path.expanduser(v)
+            elif k in ("verify", "verify_cmd"):
+                out["verify"] = v
+            elif k == "mode":
+                out["mode"] = v
+            elif k in ("arch", "archetype"):
+                out["archetype"] = v
+            elif k in ("res", "resource"):
+                out["resource"] = v
+            elif k == "confined":
+                out["confined"] = v.lower() not in ("0", "false", "no")
+            elif k in ("runner", "runner_cmd"):
+                out["runner"] = v
+    return out
+
+
+def _edict_id_for_line(line: str) -> str:
+    clean = re.sub(r"^\s*-\s*\[[ xX]\]\s*", "", line).strip()
+    return "ed-mx-" + hashlib.sha256(clean.encode("utf-8")).hexdigest()[:8]
+
+
+def sync_matrix_with_army(
+    matrix_text: str,
+    *,
+    state_dir: Path,
+    dry_run: bool = False,
+) -> tuple[str, list[str], list[str]]:
+    """Compile `[army:...]` checklist items -> army_queue.json & auto-close completed items."""
+    q_path = state_dir / "army_queue.json"
+    existing_edicts: dict[str, dict[str, Any]] = {}
+    if q_path.is_file():
+        try:
+            q_doc = json.loads(q_path.read_text(encoding="utf-8"))
+            for e in q_doc.get("edicts") or []:
+                if isinstance(e, dict) and e.get("id"):
+                    existing_edicts[str(e["id"])] = e
+        except Exception:
+            pass
+
+    army_bin = str(HOME / ".local/bin/wm-army-daemon")
+    if not Path(army_bin).is_file():
+        army_bin = "wm-army-daemon"
+
+    enqueued: list[str] = []
+    closed: list[str] = []
+    new_lines: list[str] = []
+
+    for line in matrix_text.splitlines():
+        m_unchecked = re.match(r"^(\s*-\s*)\[ \](\s+.*)$", line)
+        if not m_unchecked:
+            new_lines.append(line)
+            continue
+        m_tag = ARMY_TAG_RE.search(line)
+        if not m_tag:
+            new_lines.append(line)
+            continue
+
+        eid = _edict_id_for_line(line)
+        existing = existing_edicts.get(eid)
+        if existing and existing.get("status") == "done":
+            tier = existing.get("winning_tier") or "army"
+            rcpt_path = existing.get("cpr_receipt") or ""
+            sha_short = ""
+            if rcpt_path and Path(rcpt_path).is_file():
+                try:
+                    rd = json.loads(Path(rcpt_path).read_text(encoding="utf-8"))
+                    sha_short = str(rd.get("receipt_sha256") or "")[:12]
+                except Exception:
+                    pass
+            suffix = f" *(auto-closed by `wm-army-daemon`: `{eid}` · `{tier}`" + (f" · `sha={sha_short}`" if sha_short else "") + ")*"
+            new_lines.append(f"{m_unchecked.group(1)}[x]{m_unchecked.group(2)}{suffix}")
+            closed.append(eid)
+            continue
+
+        if existing is None:
+            cfg = _parse_army_tag(m_tag.group(1))
+            task_body = ARMY_TAG_RE.sub("", m_unchecked.group(2)).strip().strip("`").strip()
+            title = re.sub(r"[*_`]", "", task_body)[:64].strip() or eid
+            if not dry_run:
+                cmd = [
+                    army_bin, "enqueue",
+                    "--state-dir", str(state_dir),
+                    "--id", eid,
+                    "--title", title,
+                    "--task", task_body,
+                    "--verify-cmd", cfg["verify"],
+                    "--repo", cfg["repo"],
+                    "--priority", str(cfg["priority"]),
+                    "--mode", cfg["mode"],
+                    "--archetype", cfg["archetype"],
+                ]
+                if cfg["resource"]:
+                    cmd.extend(["--resource", cfg["resource"]])
+                if not cfg["confined"]:
+                    cmd.append("--no-confined")
+                if cfg["runner"]:
+                    cmd.extend(["--runner-cmd", cfg["runner"]])
+                subprocess.run(cmd, capture_output=True, text=True, check=False)
+            enqueued.append(eid)
+        new_lines.append(line)
+
+    trailing = "\n" if matrix_text.endswith("\n") else ""
+    return "\n".join(new_lines) + trailing, enqueued, closed
+
+
+def _run_probe(stable: bool = False) -> str:
+    probe_bin = str(HOME / ".local/bin/wm-ambition-probe")
+    if not Path(probe_bin).is_file():
+        probe_bin = "wm-ambition-probe"
+    cmd = [probe_bin] + (["--stable"] if stable else [])
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=True)
+    return res.stdout.strip()
+
+
+def _optional_grok_delta(probe_text: str) -> str:
+    fleet_bin = HOME / ".local/bin/wm-grok-fleet"
+    if not fleet_bin.is_file():
+        return ""
+    prompt = (
+        "Summarize the 3 most salient changes/priorities in this live WhiteMagic estate snapshot "
+        "in 3 concise Markdown bullets (<=40 words each). No preamble.\n\n"
+        + probe_text[:5000]
+    )
+    try:
+        res = subprocess.run(
+            [str(fleet_bin), "ask", "--preset", "synthesis", "--quiet", "--", prompt],
+            capture_output=True, text=True, timeout=45, check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            results = data.get("results") or []
+            if results:
+                txt = (results[0].get("output") or "").strip()
+                if txt:
+                    return txt
+    except Exception:
+        pass
+    return ""
+
+
+def _post_sangha_ambient(summary: str, matrix_path: Path) -> None:
+    if not (SHARED / "sangha_ide_bus.py").is_file():
+        return
+    try:
+        sys.path.insert(0, str(SHARED))
+        import sangha_ide_bus as bus  # type: ignore
+
+        msg = bus.post_message(
+            body=summary[:1150],
+            sender_cid="wm-ambition-sync",
+            sender_alias="ambition-sync",
+            sender_ide="systemd-timer",
+            target="@all",
+            room="general",
+            kind="fyi",
+            refs=[f"file://{matrix_path}"],
+            quiet=True,
+            mirror_board=False,
+        )
+        bus.notify_bridge_sse("chat", msg)
+    except Exception:
+        pass
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Hash-gated Ambition Matrix sync + War Room Edict bridge")
+    ap.add_argument("--matrix", default=str(DEFAULT_MATRIX), help="Path to AMBITION_MATRIX.md")
+    ap.add_argument("--state-dir", default=str(CACHE_DIR), help="Army/sync state directory")
+    ap.add_argument("--force", action="store_true", help="Run sync even if probe hash is unchanged")
+    ap.add_argument("--grok-synthesize", action="store_true", help="Add 3-bullet zero-tool Grok synthesis")
+    ap.add_argument("--no-sangha", action="store_true", help="Skip ambient Sangha Group Chat post")
+    ap.add_argument("--dry-run", action="store_true", help="Compute changes without writing files")
+    ap.add_argument("--json", action="store_true", help="Emit JSON result")
+    args = ap.parse_args()
+
+    matrix_path = Path(args.matrix)
+    state_dir = Path(args.state_dir)
+    sync_state_path = state_dir / "ambition_sync_state.json"
+
+    stable_probe = _run_probe(stable=True)
+    probe_hash = hashlib.sha256(stable_probe.encode("utf-8")).hexdigest()[:16]
+
+    prev_state: dict[str, Any] = {}
+    if sync_state_path.is_file():
+        try:
+            prev_state = json.loads(sync_state_path.read_text(encoding="utf-8"))
+        except Exception:
+            prev_state = {}
+
+    # Always run Matrix <-> Army closure check even if probe hash matched, because done Edicts close items
+    matrix_text = matrix_path.read_text(encoding="utf-8") if matrix_path.is_file() else "# WhiteMagic Labs — Live Ambition Matrix\n"
+    updated_matrix, enqueued, closed = sync_matrix_with_army(
+        matrix_text, state_dir=state_dir, dry_run=args.dry_run
+    )
+
+    changed = args.force or (probe_hash != prev_state.get("probe_hash")) or bool(enqueued) or bool(closed)
+    if not changed:
+        res = {
+            "ok": True,
+            "action": "unchanged_zero_cost",
+            "probe_hash": probe_hash,
+            "enqueued": [],
+            "closed": [],
+        }
+        print(json.dumps(res, indent=2) if args.json else f"wm-ambition-sync: unchanged ($0, hash={probe_hash})")
+        return 0
+
+    live_probe = _run_probe(stable=False)
+    now_utc = _utc_now()
+    est_s = _est_str(now_utc)
+    utc_s = now_utc.strftime("%Y-%m-%dT%H:%MZ")
+
+    # Update header Last Updated line cleanly if present
+    updated_matrix = re.sub(
+        r"^> \*\*Last Updated:\*\* .*$",
+        f"> **Last Updated:** `{est_s}` (`{utc_s}`) · **Maintained By:** `COORDINATION` (`e0d6b23c`) + `wm-ambition-sync.timer` (hash-gated `$0`-idle) + `wm-army-daemon`",
+        updated_matrix,
+        count=1,
+        flags=re.MULTILINE,
+    )
+
+    grok_block = ""
+    if args.grok_synthesize and not args.dry_run:
+        delta_txt = _optional_grok_delta(live_probe)
+        if delta_txt:
+            grok_block = f"\n### Executive Delta (Grok Synthesis)\n{delta_txt}\n"
+
+    pulse_section = (
+        f"{PULSE_START}\n"
+        f"---\n\n"
+        f"## Live Sangha, Army & Estate Pulse (`{est_s}` · `sha={probe_hash}`)\n\n"
+        f"> Auto-maintained by `wm-ambition-sync.timer` (Matrix→Edict enqueued: `{len(enqueued)}`, auto-closed: `{len(closed)}`).\n"
+        f"{grok_block}\n"
+        f"<details>\n<summary>Expand Full Live Probe Digest (`wm-ambition-probe`)</summary>\n\n"
+        f"{live_probe}\n\n"
+        f"</details>\n"
+        f"{PULSE_END}\n"
+    )
+
+    if PULSE_START in updated_matrix and PULSE_END in updated_matrix:
+        pre = updated_matrix.split(PULSE_START, 1)[0].rstrip()
+        post = updated_matrix.split(PULSE_END, 1)[1].lstrip("\n")
+        final_text = pre + "\n\n" + pulse_section + (("\n" + post) if post else "")
+    else:
+        final_text = updated_matrix.rstrip() + "\n\n" + pulse_section
+
+    if not args.dry_run:
+        _write_atomic(matrix_path, final_text)
+        _write_atomic(
+            sync_state_path,
+            json.dumps(
+                {
+                    "schema": "wm-ambition-sync/1.0",
+                    "updated_at": now_utc.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                    "probe_hash": probe_hash,
+                    "enqueued": enqueued,
+                    "closed": closed,
+                    "matrix_path": str(matrix_path),
+                },
+                indent=2,
+            ) + "\n",
+        )
+        if not args.no_sangha:
+            summary = (
+                f"AMBITION_MATRIX.md refreshed ({est_s}, sha={probe_hash}): "
+                f"enqueued={len(enqueued)} army edicts, auto-closed={len(closed)}. "
+                f"Ambient FYI (0 tokens)."
+            )
+            _post_sangha_ambient(summary, matrix_path)
+
+    res = {
+        "ok": True,
+        "action": "synced",
+        "probe_hash": probe_hash,
+        "enqueued": enqueued,
+        "closed": closed,
+        "matrix_path": str(matrix_path),
+        "updated_at": utc_s,
+    }
+    print(json.dumps(res, indent=2) if args.json else f"wm-ambition-sync: synced ({est_s}, sha={probe_hash}, enqueued={len(enqueued)}, closed={len(closed)})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

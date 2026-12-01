@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""Read-only unified fleet, Sangha, Army & session probe (v2.0).
+
+Outputs a bounded (<9.5 KB) Markdown digest of:
+  1. Active & recent Antigravity IDE/CLI sessions (ghost cursor-worktrees filtered)
+  2. Sangha Group Chat unread/recent messages + active TTL leases (ide_chat.db)
+  3. Live wm-army-daemon War Room state, queue, stashes, recent gas-beacons & SIM tail
+  4. Newest Sangha Whiteboard posts + recently modified SharedWorkspace docs
+  5. Gen3 continuity, PREFLIGHT_BRIEF, Cybersec STATUS, dirty repos & GitHub snapshot
+
+Designed to run in <2.5s at $0 cost for wm-ambition-sync.timer and COORDINATION.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+SHARED = HOME / "SharedWorkspace"
+CYBERSEC = HOME / "Desktop/cybersecurity/STATUS.md"
+REPOS_ROOT = HOME / "Desktop/front burner/repos"
+CACHE_DIR = Path(os.environ.get("WM_HANDOFF_CACHE_DIR") or HOME / ".cache/wm-handoff")
+WM_DATA_DIR = HOME / ".local/share/whitemagic"
+SANGHA_DB = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "sangha/ide_chat.db"
+
+NOW_UTC = dt.datetime.now(dt.timezone.utc)
+NOW_EST = NOW_UTC.astimezone(dt.timezone(dt.timedelta(hours=-5)))
+CUTOFF_UTC = (NOW_UTC - dt.timedelta(hours=36)).strftime("%Y-%m-%d %H:%M")
+
+GHOST_PATTERNS = ("cursor-worktrees", "wm-duel-", "wm-immortal-", "wm-fleet-duel")
+
+
+def _clean(text: str, limit: int) -> str:
+    return " ".join((text or "").split())[:limit]
+
+
+def _is_ghost_title(title: str) -> bool:
+    low = (title or "").lower()
+    return any(g in low for g in GHOST_PATTERNS)
+
+
+def _read_json(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _tail_jsonl(path: Path, limit: int = 8) -> list[dict]:
+    if not path.is_file():
+        return []
+    try:
+        sz = path.stat().st_size
+        with path.open("r", encoding="utf-8", errors="ignore") as f:
+            if sz > 131072:
+                f.seek(sz - 131072)
+                f.readline()
+            lines = f.readlines()
+        out = []
+        for raw in reversed(lines):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    out.append(obj)
+                    if len(out) >= limit:
+                        break
+            except Exception:
+                continue
+        out.reverse()
+        return out
+    except Exception:
+        return []
+
+
+def probe_sessions() -> list[str]:
+    out = ["## 1. Active & Recent Antigravity Sessions (Last 36h)"]
+    sources = [
+        ("IDE", HOME / ".gemini/antigravity/conversation_summaries.db", HOME / ".gemini/antigravity/brain"),
+        ("CLI", HOME / ".gemini/antigravity-cli/conversation_summaries.db", HOME / ".gemini/antigravity-cli/brain"),
+    ]
+    seen: set[str] = set()
+    rows_all = []
+    for label, db, bdir in sources:
+        if not db.exists():
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            rows = conn.execute(
+                """
+                SELECT conversation_id, title, step_count, last_modified_time, preview
+                FROM conversation_summaries
+                WHERE COALESCE(parent_conversation_id,'')='' AND COALESCE(nesting_depth,0)=0
+                  AND last_modified_time >= ?
+                ORDER BY last_modified_time DESC
+                LIMIT 24
+                """,
+                (CUTOFF_UTC,),
+            ).fetchall()
+            conn.close()
+        except Exception as exc:
+            out.append(f"- [{label}] DB read warning: {exc}")
+            continue
+        for cid, title, sc, lmt, prev in rows:
+            if cid in seen:
+                continue
+            seen.add(cid)
+            t_str = title or prev or ""
+            if "Hourly Ambition Matrix Sync" in t_str or _is_ghost_title(t_str):
+                continue
+            tr = bdir / cid / ".system_generated/logs/transcript.jsonl"
+            last_u, last_a = "", ""
+            if tr.exists():
+                try:
+                    sz = tr.stat().st_size
+                    with tr.open("r", errors="ignore") as f:
+                        if sz > 262144:
+                            f.seek(sz - 262144)
+                            f.readline()
+                        for line in f:
+                            try:
+                                o = json.loads(line)
+                            except Exception:
+                                continue
+                            t = o.get("type", "")
+                            c = (o.get("content") or "").strip()
+                            if not c:
+                                continue
+                            if t == "USER_INPUT" or o.get("source") == "USER_EXPLICIT":
+                                if "<USER_REQUEST>" in c:
+                                    c = c.split("<USER_REQUEST>", 1)[1].split("</USER_REQUEST>", 1)[0]
+                                last_u = _clean(c, 90)
+                            elif t == "PLANNER_RESPONSE":
+                                last_a = _clean(c, 120)
+                except Exception:
+                    pass
+            rows_all.append((str(lmt)[:16], label, cid[:8], int(sc or 0), _clean(t_str, 50), last_u, last_a))
+
+    rows_all.sort(reverse=True)
+    for lmt, label, cid8, sc, title, lu, la in rows_all[:10]:
+        out.append(f"- `{lmt}Z` [{label} `{cid8}` | s={sc}] **{title}**")
+        if lu:
+            out.append(f"  - U: {lu}")
+        if la:
+            out.append(f"  - A: {la}")
+    return out
+
+
+def probe_sangha_bus() -> list[str]:
+    out = ["## 2. Sangha Group Chat & Active Leases (ide_chat.db)"]
+    if not SANGHA_DB.is_file():
+        return out + ["- (ide_chat.db not initialized)"]
+    try:
+        con = sqlite3.connect(f"file:{SANGHA_DB}?mode=ro", uri=True, timeout=2.0)
+        con.row_factory = sqlite3.Row
+        now_iso = NOW_UTC.isoformat(timespec="seconds").replace("+00:00", "Z")
+        leases = con.execute(
+            "SELECT resource, owner_alias, intent, expires_at FROM leases WHERE expires_at > ? ORDER BY acquired_at DESC",
+            (now_iso,),
+        ).fetchall()
+        msgs = con.execute(
+            "SELECT id, ts, room, sender_alias, target, kind, body FROM messages ORDER BY id DESC LIMIT 8"
+        ).fetchall()
+        con.close()
+    except Exception as exc:
+        return out + [f"- (ide_chat.db read warning: {exc})"]
+
+    if leases:
+        out.append("**Active Leases:**")
+        for l in leases:
+            out.append(f"- `{l['resource']}` ← **@{l['owner_alias']}** (exp `{l['expires_at']}`) — {_clean(l['intent'], 95)}")
+    else:
+        out.append("**Active Leases:** none")
+
+    if msgs:
+        out.append("**Recent Group Chat (last 8):**")
+        for m in reversed(msgs):
+            out.append(
+                f"- `#{m['id']}` `{m['ts'][5:16]}` `#{m['room']}` **@{m['sender_alias']}** → `{m['target']}` ({m['kind']}): {_clean(m['body'], 115)}"
+            )
+    return out
+
+
+def probe_army_and_fleet() -> list[str]:
+    out = ["## 3. Sangha War Room (`wm-army-daemon`), Fleet Beacons & SIM"]
+    st = _read_json(CACHE_DIR / "army_state.json")
+    ctrl = _read_json(CACHE_DIR / "army_control.json")
+    q_doc = _read_json(CACHE_DIR / "army_queue.json")
+    if st or ctrl:
+        status = (st or {}).get("status", "unknown")
+        rss_kb = (st or {}).get("rss_kb", 0)
+        pivots = (st or {}).get("pivots_completed", 0)
+        directive = (ctrl or {}).get("directive", "RUN")
+        seq = (ctrl or {}).get("seq", 0)
+        edicts = (q_doc or {}).get("edicts") or []
+        counts = {"queued": 0, "running": 0, "stashed": 0, "done": 0, "failed": 0}
+        for e in edicts:
+            k = str(e.get("status") or "")
+            if k in counts:
+                counts[k] += 1
+        out.append(
+            f"- **wm-army-daemon:** `{status}` | directive=`{directive}` (seq={seq}) | RSS=`{rss_kb} KB` | pivots=`{pivots}` | queue=`{counts}`"
+        )
+        active = (st or {}).get("active_mission")
+        if isinstance(active, dict):
+            out.append(f"  - Active mission: `{active.get('id')}` ({active.get('strategy')}/{active.get('tier')}) — {_clean(str(active.get('title', '')), 80)}")
+    else:
+        out.append("- **wm-army-daemon:** not yet started")
+
+    beacons = _tail_jsonl(WM_DATA_DIR / "fleet_beacons.jsonl", limit=5)
+    if beacons:
+        parts = []
+        for b in beacons:
+            st_b = b.get("state") or b.get("status") or "?"
+            tier = b.get("tier") or b.get("model") or "?"
+            lane = b.get("lane") or b.get("run_id") or "?"
+            parts.append(f"`{lane}`:{tier}={st_b}")
+        out.append("- **Recent Beacons:** " + " · ".join(parts))
+
+    sims = _tail_jsonl(WM_DATA_DIR / "sim_ledger.jsonl", limit=4)
+    if sims:
+        out.append("- **Latest SIM Entries:**")
+        for s in sims:
+            sid = s.get("id") or "?"
+            grp = s.get("problem_group") or s.get("group") or "?"
+            outc = s.get("outcome") or "?"
+            obs = _clean(str(s.get("observed") or s.get("rationale") or ""), 110)
+            out.append(f"  - `{sid}` [{grp}] ({outc}): {obs}")
+    return out
+
+
+def probe_board() -> list[str]:
+    out = ["## 4. Newest Sangha Board Posts (Top 6)"]
+    bdir = SHARED / "board"
+    if not bdir.is_dir():
+        return out + ["- (board dir missing)"]
+    files = sorted(
+        (p for p in bdir.iterdir() if p.is_file() and p.suffix == ".md"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:6]
+    for p in files:
+        ts = dt.datetime.fromtimestamp(p.stat().st_mtime, dt.timezone.utc).strftime("%m-%d %H:%MZ")
+        first = ""
+        try:
+            for line in p.open("r", errors="ignore"):
+                if line.strip():
+                    first = _clean(line.lstrip("# "), 90)
+                    break
+        except Exception:
+            pass
+        out.append(f"- `{ts}` `{p.name}` — {first}")
+    return out
+
+
+def probe_status_snippets() -> list[str]:
+    out = ["## 5. Gen3 Continuity, Preflight, Cybersec & Repo Health"]
+    pf = SHARED / "PREFLIGHT_BRIEF.md"
+    if pf.exists():
+        lines = pf.read_text(errors="ignore").splitlines()[:4]
+        out.append("**PREFLIGHT_BRIEF:** " + " | ".join(_clean(l, 120) for l in lines if l.strip()))
+
+    # Fast Gen3 latest checkpoint via wm3 CLI
+    wm3_bin = HOME / ".local/bin/wm3"
+    if wm3_bin.is_file():
+        try:
+            res = subprocess.run(
+                [str(wm3_bin), "--store", str(WM_DATA_DIR / "gen3"), "session", "continuity", "--limit", "1"],
+                capture_output=True, text=True, timeout=3, check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                summary_lines = [l.strip() for l in res.stdout.splitlines() if l.strip()][:4]
+                out.append("**Gen3 Continuity:** " + _clean(" | ".join(summary_lines), 220))
+        except Exception:
+            pass
+
+    if CYBERSEC.exists():
+        lines = [l for l in CYBERSEC.read_text(errors="ignore").splitlines() if l.strip()]
+        out.append("**CYBERSEC STATUS:** " + _clean(" ".join(lines[:3]), 180))
+
+    dirty = []
+    for name in (
+        "VALKYRIE", "whitemagic-agy-kit", "VIOLET", "MANDALA_OS",
+        "continuity-receipt", "WHITEMAGIC/WMv10", "WHITEMAGIC/whitemagic-site",
+    ):
+        r = REPOS_ROOT / name
+        if (r / ".git").exists():
+            try:
+                res = subprocess.run(
+                    ["git", "-C", str(r), "status", "--porcelain"],
+                    capture_output=True, text=True, timeout=3, check=False,
+                )
+                cnt = len([x for x in res.stdout.splitlines() if x.strip()])
+                if cnt:
+                    dirty.append(f"{name}={cnt}")
+            except Exception:
+                pass
+    out.append(f"**Dirty repos:** {', '.join(dirty) if dirty else 'none'}")
+    try:
+        gh = subprocess.run(
+            ["gh", "repo", "list", "lbailey94", "--limit", "6", "--json", "name,updatedAt,visibility",
+             "--jq", '.[] | "\\(.updatedAt[:16]) \\(.visibility) \\(.name)"'],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if gh.returncode == 0 and gh.stdout.strip():
+            out.append("**GitHub latest 6:** " + " | ".join(gh.stdout.strip().splitlines()))
+    except Exception:
+        pass
+    return out
+
+
+def main() -> None:
+    strip_ts = "--stable" in sys.argv
+    header = (
+        ["# wm-ambition-probe Snapshot (stable-hash mode)", ""]
+        if strip_ts
+        else [f"# wm-ambition-probe Snapshot ({NOW_EST.strftime('%Y-%m-%d %H:%M EST')} / {NOW_UTC.strftime('%Y-%m-%d %H:%M UTC')})", ""]
+    )
+    sections = (
+        header
+        + probe_sessions()
+        + [""]
+        + probe_sangha_bus()
+        + [""]
+        + probe_army_and_fleet()
+        + [""]
+        + probe_board()
+        + [""]
+        + probe_status_snippets()
+    )
+    body = "\n".join(sections)
+    if len(body) > 9500:
+        body = body[:9450] + "\n... [bounded at 9.5KB]"
+    print(body)
+
+
+if __name__ == "__main__":
+    main()
