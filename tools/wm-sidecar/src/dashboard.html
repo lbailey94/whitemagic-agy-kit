@@ -47,15 +47,130 @@
   .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 4px; background: var(--ok); }
   .dot.amber { background: var(--warn); }
   .dot.red { background: var(--bad); }
+  /* Cursor-style Sticky 4-Ring SVG HUD Strip */
+  .hud-sticky { position: sticky; top: 0; z-index: 50; background: rgba(14, 17, 22, 0.96); backdrop-filter: blur(8px); border: 1px solid var(--bd); border-radius: 10px; padding: 8px 10px; margin: 0 0 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45); }
+  .hud-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 7px; flex-wrap: wrap; }
+  .hud-title { font-size: 12.5px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+  .hud-rings { display: grid; grid-template-columns: repeat(4, minmax(76px, 1fr)); gap: 6px; margin-bottom: 7px; }
+  .ring-box { background: var(--card); border: 1px solid var(--bd); border-radius: 8px; padding: 6px 4px; display: flex; flex-direction: column; align-items: center; text-align: center; min-width: 0; }
+  .ring-svg { width: 58px; height: 58px; display: block; }
+  .ring-bg { fill: none; stroke: #21262d; stroke-width: 5.5; }
+  .ring-fg { fill: none; stroke: var(--ok); stroke-width: 5.5; stroke-linecap: round; transform: rotate(-90deg); transform-origin: 30px 30px; transition: stroke-dashoffset 0.35s ease, stroke 0.25s ease; }
+  .ring-fg.amber { stroke: var(--warn); }
+  .ring-fg.red { stroke: var(--bad); }
+  .ring-fg.purple { stroke: var(--purple); }
+  .ring-tick { stroke: var(--muted); stroke-width: 1.4; opacity: 0.7; }
+  .ring-center { font-size: 11px; font-weight: 700; fill: var(--fg); font-variant-numeric: tabular-nums; }
+  .ring-lbl { font-size: 10px; font-weight: 600; color: var(--fg); margin-top: 2px; line-height: 1.2; }
+  .ring-sub { font-size: 9.5px; color: var(--muted); margin-top: 1px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .hud-footer { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; border-top: 1px solid var(--bd); padding-top: 6px; }
+  .split-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 10.5px; padding: 3px 8px; border-radius: 999px; background: #0d1117; border: 1px solid var(--bd); color: var(--fg); font-variant-numeric: tabular-nums; flex-wrap: wrap; }
+  .split-bars { display: inline-flex; align-items: center; gap: 4px; }
+  .mini-bar { width: 34px; height: 5px; background: #21262d; border-radius: 999px; overflow: hidden; display: inline-block; vertical-align: middle; }
+  .mini-fill { height: 100%; width: 0%; background: var(--ok); transition: width 0.3s ease, background 0.25s ease; }
+  .mini-fill.amber { background: var(--warn); }
+  .mini-fill.red { background: var(--bad); }
+  .hud-actions { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .hud-actions button { padding: 3px 7px; font-size: 10.5px; }
+  .pill.cliff-pulse { color: #fff; background: #da3633; border-color: #f85149; animation: pulse-cliff 1.1s infinite ease-in-out; }
+  .pill.regime-nominal { color: var(--ok); border-color: var(--ok); }
+  .pill.regime-conserving { color: var(--warn); border-color: var(--warn); }
+  .pill.regime-stressed { color: var(--bad); border-color: var(--bad); }
+  .pill.regime-critical { color: #fff; background: #da3633; border-color: #f85149; animation: pulse-cliff 1.1s infinite ease-in-out; }
+  .pill.state-pass { color: var(--ok); border-color: var(--ok); }
+  .pill.state-fail { color: var(--bad); border-color: var(--bad); }
+  .pill.state-running { color: var(--warn); border-color: var(--warn); }
+  .hud-toast { margin-top: 5px; font-size: 10.5px; color: var(--accent); background: #0d1117; border: 1px solid var(--bd); border-radius: 6px; padding: 4px 7px; display: none; white-space: pre-wrap; word-break: break-word; }
+  .hud-toast.show { display: block; }
+  @keyframes pulse-cliff { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.62; transform: scale(1.04); } }
+  body.compact-hud .verbose-section { display: none !important; }
+  body.compact-hud h1.page-hdr { display: none !important; }
+  body.compact-hud { padding: 6px; }
+  body.compact-hud .hud-sticky { margin-bottom: 0; }
 </style>
 </head>
 <body>
-  <h1>
+  <section id="hud-strip" class="hud-sticky" aria-label="Lakshmi 4-Ring Telemetry HUD">
+    <div class="hud-top">
+      <div class="hud-title">
+        <span>WhiteMagic HUD</span>
+        <span id="hud-regime-pill" class="pill regime-nominal">NOMINAL</span>
+        <span id="hud-cliff-badge" class="pill cliff-pulse" style="display:none;">2x CLIFF</span>
+        <span id="hud-action-pill" class="pill">CONTINUE</span>
+      </div>
+      <div class="hud-actions">
+        <span id="ttl-pill" class="pill">TTL -</span>
+        <span id="ver-pill" class="pill">v4.9.0</span>
+        <button id="btn-compact-hud" class="sec" type="button" title="Toggle Compact HUD Mode">Compact HUD</button>
+      </div>
+    </div>
+
+    <div class="hud-rings">
+      <div class="ring-box" id="ring-box-ctx">
+        <svg class="ring-svg" viewBox="0 0 60 60" aria-label="Context Usage">
+          <circle class="ring-bg" cx="30" cy="30" r="24"></circle>
+          <line class="ring-tick" x1="30" y1="54" x2="30" y2="59"></line>
+          <line class="ring-tick" x1="16" y1="49" x2="13" y2="53"></line>
+          <circle id="ring-ctx-fg" class="ring-fg" cx="30" cy="30" r="24" stroke-dasharray="150.8" stroke-dashoffset="150.8"></circle>
+          <text id="ring-ctx-val" class="ring-center" x="30" y="34" text-anchor="middle">0%</text>
+        </svg>
+        <div class="ring-lbl">Context</div>
+        <div id="ring-ctx-sub" class="ring-sub">0k / 120k</div>
+      </div>
+
+      <div class="ring-box" id="ring-box-hit">
+        <svg class="ring-svg" viewBox="0 0 60 60" aria-label="Cache Hit Rate">
+          <circle class="ring-bg" cx="30" cy="30" r="24"></circle>
+          <circle id="ring-hit-fg" class="ring-fg" cx="30" cy="30" r="24" stroke-dasharray="150.8" stroke-dashoffset="150.8"></circle>
+          <text id="ring-hit-val" class="ring-center" x="30" y="34" text-anchor="middle">-%</text>
+        </svg>
+        <div class="ring-lbl">Cache Hit</div>
+        <div id="ring-hit-sub" class="ring-sub">0 flips</div>
+      </div>
+
+      <div class="ring-box" id="ring-box-ttl">
+        <svg class="ring-svg" viewBox="0 0 60 60" aria-label="KV TTL Warmth">
+          <circle class="ring-bg" cx="30" cy="30" r="24"></circle>
+          <circle id="ring-ttl-fg" class="ring-fg" cx="30" cy="30" r="24" stroke-dasharray="150.8" stroke-dashoffset="150.8"></circle>
+          <text id="ring-ttl-val" class="ring-center" x="30" y="34" text-anchor="middle">300s</text>
+        </svg>
+        <div class="ring-lbl">KV TTL</div>
+        <div id="ring-ttl-sub" class="ring-sub">idle</div>
+      </div>
+
+      <div class="ring-box" id="ring-box-neon">
+        <svg class="ring-svg" viewBox="0 0 60 60" aria-label="24h Neon Share">
+          <circle class="ring-bg" cx="30" cy="30" r="24"></circle>
+          <circle id="ring-neon-fg" class="ring-fg" cx="30" cy="30" r="24" stroke-dasharray="150.8" stroke-dashoffset="150.8"></circle>
+          <text id="ring-neon-val" class="ring-center" x="30" y="34" text-anchor="middle">0%</text>
+        </svg>
+        <div class="ring-lbl">24h Neon</div>
+        <div id="ring-neon-sub" class="ring-sub">rolling 24h</div>
+      </div>
+    </div>
+
+    <div class="hud-footer">
+      <div class="split-pill" id="hud-surface-pill">
+        <span id="hud-surface-split">IDE: 0% Neon (0t) | CLI: 0% Neon (0t)</span>
+        <span class="split-bars" title="IDE vs CLI 24h Neon %">
+          <span class="mini-bar"><span id="bar-ide-neon" class="mini-fill"></span></span>
+          <span class="mini-bar"><span id="bar-cli-neon" class="mini-fill"></span></span>
+        </span>
+      </div>
+      <div class="hud-actions">
+        <button id="btn-hud-handoff" type="button" title="Crystallize &amp; Copy <=150-tok Handoff">Handoff</button>
+        <button id="btn-hud-reset" class="sec" type="button" title="Copy wm-reset command">Reset</button>
+      </div>
+    </div>
+    <div id="hud-toast" class="hud-toast"></div>
+  </section>
+
+  <h1 class="page-hdr">
     <span>WhiteMagic AGY Telemetry</span>
-    <span><span id="ttl-pill" class="pill">TTL -</span> <span id="ver-pill" class="pill">v4.7.0</span></span>
+    <span id="hdr-surface-tag" class="pill">surface: -</span>
   </h1>
 
-  <div class="card">
+  <div class="card verbose-section">
     <h2>
       <span>Live Context Meter (<span id="live-model">idle</span>)</span>
       <span id="live-zone-pill" class="pill">green</span>
@@ -71,7 +186,7 @@
     </div>
   </div>
 
-  <div class="card" id="cua-card">
+  <div class="card verbose-section" id="cua-card">
     <h2>
       <span>Live Computer-Use Stream (0-Token)</span>
       <span id="cua-pill" class="pill">idle</span>
@@ -91,7 +206,15 @@
     <img id="cua-stream" alt="Live CUA Stream" style="width:100%;max-height:360px;object-fit:contain;border-radius:6px;background:#0d1117;border:1px solid var(--bd);display:none;cursor:crosshair;">
   </div>
 
-  <div class="card">
+  <div class="card verbose-section" id="gas-beacons-card">
+    <h2><span>GAS-v2 Fleet Beacons</span><span id="beacon-count" style="color:var(--muted);">0</span></h2>
+    <table>
+      <thead><tr><th>Lane</th><th>Tier / Model</th><th>State</th><th class="num">Unc Tok</th><th class="num">Wall</th><th class="num">Merit</th></tr></thead>
+      <tbody id="tbl-beacons"></tbody>
+    </table>
+  </div>
+
+  <div class="card verbose-section">
     <h2><span>Quick Actions (Zero-LLM)</span><span id="spool-badge" style="color:var(--accent);">spool: 0 pending</span></h2>
     <div class="row">
       <button id="btn-handoff" type="button">Crystallize &amp; Copy Handoff (&lt;=150 tok)</button>
@@ -102,7 +225,7 @@
     <pre id="action-out" class="out"></pre>
   </div>
 
-  <div class="card">
+  <div class="card verbose-section">
     <h2><span>WhiteMagic Memory Recall (Zero-LLM · Read-Only)</span><span id="recall-meta" style="color:var(--muted);">wm3 --readonly</span></h2>
     <form id="form-recall" class="row" style="margin-bottom:4px;" toolname="wm_sidecar_recall" tooldescription="Zero-LLM-token read-only WhiteMagic Gen3 and crystal spool memory recall.">
       <input id="recall-q" name="query" type="text" placeholder="Search Gen3 memories &amp; local crystal spool..." style="flex:1;margin-bottom:0;">
@@ -111,7 +234,7 @@
     <ul id="list-recall"></ul>
   </div>
 
-  <div class="card">
+  <div class="card verbose-section">
     <h2><span>Uncached Burn Decomposition</span><span id="bd-total" style="color:var(--muted);">-</span></h2>
     <div id="bd-bar" class="stack-bar"></div>
     <table>
@@ -120,7 +243,7 @@
     </table>
   </div>
 
-  <div class="card">
+  <div class="card verbose-section">
     <h2><span>Active Sessions &amp; Swarm Workers</span><span id="worker-count" style="color:var(--muted);">0</span></h2>
     <table>
       <thead><tr><th>Worker</th><th>Model</th><th class="num">Ctx</th><th class="num">Hit%</th><th class="num">Unc</th><th class="num">Idle</th></tr></thead>
@@ -128,25 +251,26 @@
     </table>
   </div>
 
-  <div class="grid">
+  <div class="grid verbose-section">
     <div class="card"><div class="kpi-lbl">Avg Cache Hit</div><div class="kpi-val" id="kpi-hit">-</div></div>
     <div class="card"><div class="kpi-lbl">Recent Flips</div><div class="kpi-val" id="kpi-flips">-</div></div>
     <div class="card"><div class="kpi-lbl">Squeeze Saved</div><div class="kpi-val" id="kpi-sq">-</div></div>
     <div class="card"><div class="kpi-lbl">Ready Crystals</div><div class="kpi-val" id="kpi-crys">-</div></div>
   </div>
 
-  <div class="card"><h2>Adaptive Grimoire &amp; wm_fast</h2><div id="grimoire-line">Not detected</div></div>
-  <div class="card"><h2>Ready Handoff Crystals (wm-reset)</h2><ul id="list-crystals"></ul></div>
-  <div class="card"><h2>Recent CPR Ledger (wm-receipt/1.2)</h2><ul id="list-receipts"></ul></div>
-  <div class="card"><h2>Recent Turn Telemetry</h2><ul id="list-stops"></ul></div>
+  <div class="card verbose-section"><h2>Adaptive Grimoire &amp; wm_fast</h2><div id="grimoire-line">Not detected</div></div>
+  <div class="card verbose-section"><h2>Ready Handoff Crystals (wm-reset)</h2><ul id="list-crystals"></ul></div>
+  <div class="card verbose-section"><h2>Recent CPR Ledger (wm-receipt/1.2)</h2><ul id="list-receipts"></ul></div>
+  <div class="card verbose-section"><h2>Recent Turn Telemetry</h2><ul id="list-stops"></ul></div>
 
-  <div class="card">
+  <div class="card verbose-section">
     <h2>WebMCP Interactive Controls</h2>
     <div class="row">
       <form id="form-status" toolname="wm_sidecar_status" tooldescription="Refresh telemetry, cache warmth, squeeze savings, and ready handoff crystals." toolautosubmit>
         <button id="btn-refresh" type="submit">Refresh Telemetry</button>
       </form>
       <a href="/api/webmcp" style="font-size:11px;color:var(--accent);text-decoration:none;">/api/webmcp</a>
+      <a href="/api/vitals" style="font-size:11px;color:var(--accent);text-decoration:none;">/api/vitals</a>
     </div>
     <form id="form-verify" method="post" action="/api/receipt" toolname="wm_sidecar_verify_receipt" tooldescription="Verify and optionally record a CPR wm-receipt/1.2 JSON payload.">
       <textarea id="receipt-input" name="receipt_json" rows="2" placeholder='{"schema":"wm-receipt/1.2",...}'></textarea>
@@ -159,6 +283,36 @@
   </div>
 <script>
 let lastTurnEpoch = null;
+let latestCrystalResetCmd = "wm-reset";
+const RING_CIRC = 2 * Math.PI * 24;
+const COMPACT_STORAGE_KEY = "wm_sidecar_compact_hud";
+
+function setRing(fgId, pct, colorCls) {
+  const el = document.getElementById(fgId);
+  if (!el) return;
+  const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
+  const offset = RING_CIRC * (1 - clamped / 100);
+  el.setAttribute("stroke-dasharray", RING_CIRC.toFixed(2));
+  el.setAttribute("stroke-dashoffset", offset.toFixed(2));
+  el.setAttribute("class", "ring-fg" + (colorCls ? (" " + colorCls) : ""));
+}
+function showHudToast(text) {
+  const el = document.getElementById("hud-toast");
+  if (!el) return;
+  el.textContent = text;
+  el.classList.add("show");
+  clearTimeout(showHudToast._t);
+  showHudToast._t = setTimeout(() => el.classList.remove("show"), 6000);
+}
+function applyCompactHud(enabled) {
+  document.body.classList.toggle("compact-hud", Boolean(enabled));
+  const btn = document.getElementById("btn-compact-hud");
+  if (btn) btn.textContent = enabled ? "Expand HUD" : "Compact HUD";
+  try { localStorage.setItem(COMPACT_STORAGE_KEY, enabled ? "1" : "0"); } catch (e) {}
+}
+try {
+  applyCompactHud(localStorage.getItem(COMPACT_STORAGE_KEY) === "1");
+} catch (e) {}
 
 function fmtTok(n) {
   n = Number(n || 0);
@@ -186,6 +340,7 @@ function showActionOut(text) {
   const el = document.getElementById("action-out");
   el.textContent = text;
   el.classList.add("show");
+  showHudToast(text.split("\n")[0]);
 }
 async function copyText(txt) {
   try {
@@ -197,19 +352,142 @@ async function copyText(txt) {
   return false;
 }
 function tickTtl() {
-  if (!lastTurnEpoch) return;
+  if (!lastTurnEpoch) {
+    setRing("ring-ttl-fg", 0, "red");
+    document.getElementById("ring-ttl-val").textContent = "0s";
+    document.getElementById("ring-ttl-sub").textContent = "no turn";
+    return;
+  }
   const idle = Math.max(0, Math.floor(Date.now() / 1000 - lastTurnEpoch));
+  const rem = Math.max(0, 300 - idle);
   const pill = document.getElementById("ttl-pill");
   const det = document.getElementById("live-ttl-detail");
-  let state = "warm", ret = "97.8%", cls = "pill";
-  if (idle <= 15) { state = "warm"; ret = "97.8%"; cls = "pill"; }
-  else if (idle <= 30) { state = "warm"; ret = "96.1%"; cls = "pill"; }
-  else if (idle <= 60) { state = "cooling"; ret = "90.2%"; cls = "pill amber"; }
-  else if (idle <= 180) { state = "cold"; ret = "84.7%"; cls = "pill red"; }
-  else { state = "cold"; ret = "51.8%"; cls = "pill red"; }
+  let state = "warm", ret = "97.8%", cls = "pill", ringCls = "", ringSub = "warm (<30s)";
+  if (idle < 30) {
+    state = "warm"; ret = idle <= 15 ? "97.8%" : "96.1%"; cls = "pill"; ringCls = ""; ringSub = "warm · " + idle + "s idle";
+  } else if (idle <= 180) {
+    state = "cooling"; ret = idle <= 60 ? "90.2%" : "84.7%"; cls = "pill amber"; ringCls = "amber"; ringSub = "cooling · " + fmtAge(idle);
+  } else {
+    state = "cold"; ret = "51.8%"; cls = "pill red"; ringCls = "red"; ringSub = rem === 0 ? "EXPIRED (TTL)" : "TTL RISK (>180s)";
+  }
   pill.className = cls;
-  pill.textContent = "TTL " + fmtAge(idle) + " (" + state + ")";
-  det.textContent = "Neon TTL: " + fmtAge(idle) + " · " + state + " (~" + ret + " keep)";
+  pill.textContent = "TTL " + rem + "s (" + state + ")";
+  if (det) det.textContent = "Neon TTL: " + fmtAge(idle) + " · " + state + " (~" + ret + " keep)";
+  setRing("ring-ttl-fg", (rem / 300) * 100, ringCls);
+  document.getElementById("ring-ttl-val").textContent = rem + "s";
+  document.getElementById("ring-ttl-sub").textContent = ringSub;
+}
+function renderHudVitals(v, act) {
+  if (!v) return;
+  const ctxTok = Number(v.ctx_tok || 0);
+  const cliffTok = Number(v.cliff_tok || 200000);
+  const isNeon = String(v.model || "").toLowerCase().includes("neon");
+  const targetTok = isNeon ? 120000 : cliffTok;
+  const ctxPctCliff = Math.min(100, (ctxTok / cliffTok) * 100);
+  const regime = String(v.regime || "nominal").toLowerCase();
+  const ctxCls = regime === "critical" || regime === "stressed" || ctxTok >= targetTok ? "red" : (regime === "conserving" || ctxTok >= Number(v.warn_tok || 100000) ? "amber" : "");
+  setRing("ring-ctx-fg", ctxPctCliff, ctxCls);
+  document.getElementById("ring-ctx-val").textContent = Math.round((ctxTok / cliffTok) * 100) + "%";
+  document.getElementById("ring-ctx-sub").textContent = fmtTok(ctxTok) + " / " + fmtTok(targetTok);
+
+  const rpill = document.getElementById("hud-regime-pill");
+  rpill.textContent = regime.toUpperCase();
+  rpill.className = "pill regime-" + regime;
+
+  const cliffBadge = document.getElementById("hud-cliff-badge");
+  cliffBadge.style.display = v.long_ctx_200k || ctxTok >= 200000 ? "inline-block" : "none";
+
+  const apill = document.getElementById("hud-action-pill");
+  const recAct = String(v.recommended_action || "CONTINUE");
+  apill.textContent = recAct;
+  apill.className = "pill" + (regime === "critical" || regime === "stressed" ? " red" : (regime === "conserving" ? " amber" : ""));
+
+  const hitPct = Number(v.cache_hit_pct || 0);
+  const hitCls = hitPct < 75 ? "red" : (hitPct < 90 ? "amber" : "");
+  setRing("ring-hit-fg", hitPct, hitCls);
+  document.getElementById("ring-hit-val").textContent = hitPct > 0 ? hitPct.toFixed(1) + "%" : "-%";
+  const flips = Number(v.model_flips || 0);
+  document.getElementById("ring-hit-sub").textContent = v.flip_locked ? (flips + " flips · LOCKED") : (flips + " flips · " + (v.surface || "app"));
+
+  const neonPct = Number(v.neon_share_24h_pct || 0);
+  const neonCls = neonPct >= 65 ? "red" : (neonPct >= 50 ? "amber" : "");
+  setRing("ring-neon-fg", neonPct, neonCls);
+  document.getElementById("ring-neon-val").textContent = neonPct.toFixed(0) + "%";
+  document.getElementById("ring-neon-sub").textContent = neonPct >= 65 ? "HIGH Neon 24h" : "24h Neon";
+
+  const split = v.ide_vs_cli_24h || {};
+  const ideT = Number(split.ide_turns || 0);
+  const ideP = Number(split.ide_neon_pct || 0);
+  const cliT = Number(split.cli_turns || 0);
+  const cliP = Number(split.cli_neon_pct || 0);
+  document.getElementById("hud-surface-split").textContent =
+    "IDE: " + ideP.toFixed(0) + "% Neon (" + ideT + "t) | CLI: " + cliP.toFixed(0) + "% Neon (" + cliT + "t)";
+  const bIde = document.getElementById("bar-ide-neon");
+  const bCli = document.getElementById("bar-cli-neon");
+  bIde.style.width = Math.min(100, ideP) + "%";
+  bIde.className = "mini-fill" + (ideP >= 65 ? " red" : (ideP >= 50 ? " amber" : ""));
+  bCli.style.width = Math.min(100, cliP) + "%";
+  bCli.className = "mini-fill" + (cliP >= 65 ? " red" : (cliP >= 50 ? " amber" : ""));
+
+  const stag = document.getElementById("hdr-surface-tag");
+  if (stag) stag.textContent = "surface: " + (v.surface || "app") + " · " + (v.model || "unknown");
+  if (v.crystal_path) {
+    latestCrystalResetCmd = "wm-reset --crystal " + v.crystal_path;
+  } else if (v.conv_id) {
+    latestCrystalResetCmd = "wm-reset --conv " + v.conv_id;
+  }
+}
+function renderGasBeacons(beacons) {
+  const tbody = document.getElementById("tbl-beacons");
+  while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+  const list = Array.isArray(beacons) ? beacons : [];
+  document.getElementById("beacon-count").textContent = String(list.length);
+  if (list.length === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 6;
+    td.textContent = "No GAS-v2 fleet beacons recorded yet.";
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  for (const b of list) {
+    const tr = document.createElement("tr");
+    const laneTd = document.createElement("td");
+    laneTd.textContent = String(b.lane || "?");
+    tr.appendChild(laneTd);
+
+    const tmTd = document.createElement("td");
+    const shortM = String(b.model || "").replace("gemini-4-", "").replace("-xhigh", " xh");
+    const tierPart = b.tier ? String(b.tier) : "";
+    tmTd.textContent = tierPart && shortM ? (tierPart + " / " + shortM) : (tierPart || shortM || "-");
+    tr.appendChild(tmTd);
+
+    const stTd = document.createElement("td");
+    const st = String(b.state || "UNKNOWN").toUpperCase();
+    const badge = document.createElement("span");
+    badge.className = "pill" + (st === "PASS" ? " state-pass" : (st === "FAIL" ? " state-fail" : (st === "RUNNING" ? " state-running" : "")));
+    badge.textContent = st;
+    stTd.appendChild(badge);
+    tr.appendChild(stTd);
+
+    const uncTd = document.createElement("td");
+    uncTd.className = "num";
+    uncTd.textContent = fmtTok(b.uncached_tok || 0);
+    tr.appendChild(uncTd);
+
+    const wallTd = document.createElement("td");
+    wallTd.className = "num";
+    wallTd.textContent = Number(b.wall_sec || 0).toFixed(1) + "s";
+    tr.appendChild(wallTd);
+
+    const merTd = document.createElement("td");
+    merTd.className = "num";
+    merTd.textContent = b.merit_score !== null && b.merit_score !== undefined ? Number(b.merit_score).toFixed(3) : "-";
+    tr.appendChild(merTd);
+
+    tbody.appendChild(tr);
+  }
 }
 function renderBreakdown(active) {
   const bar = document.getElementById("bd-bar");
@@ -297,7 +575,7 @@ async function refresh() {
     document.getElementById("kpi-crys").textContent = String((d.crystals || []).length);
 
     const sp = d.spool || {};
-    document.getElementById("spool-badge").textContent = "spool: " + (sp.pending_count || 0) + " pending · " + (sp.flushed_count || 0) + " flushed";
+    document.getElementById("spool-badge").textContent = "spool: " + (sp.pending_count ?? sp.pending ?? 0) + " pending · " + (sp.flushed_count || 0) + " flushed";
 
     const live = d.live || {};
     const act = live.active;
@@ -315,7 +593,12 @@ async function refresh() {
       meter.className = "meter-fill " + (act.ctx_zone || "green");
       document.getElementById("live-conv").textContent = act.surface + ":" + act.conv_short + " · " + act.turns + " turns · avg " + (act.avg_hit_pct ?? "-") + "% hit";
       tickTtl();
+    } else {
+      lastTurnEpoch = null;
+      tickTtl();
     }
+    renderHudVitals(d.vitals || null, act);
+    renderGasBeacons(d.gas_beacons || []);
     renderBreakdown(act);
     renderWorkers(live.workers || []);
 
@@ -327,9 +610,9 @@ async function refresh() {
     setList(document.getElementById("list-crystals"), d.crystals, "No cached crystals yet.", (c) => {
       const li = document.createElement("li");
       const code = document.createElement("code");
-      code.textContent = c.reset_cmd || "";
+      code.textContent = c.reset_cmd || ("wm-reset --conv " + (c.conv_id || ""));
       li.appendChild(code);
-      li.appendChild(document.createTextNode(" | " + (c.model || "?") + " | " + Math.round((c.last_ctx || 0) / 1000) + "k ctx | flips=" + (c.model_flips || 0)));
+      li.appendChild(document.createTextNode(" | " + (c.model || c.sig_alg || "?") + " | " + (c.last_ctx ? (Math.round(c.last_ctx / 1000) + "k ctx") : ((c.est_tokens || 0) + " tok"))));
       return li;
     });
     setList(document.getElementById("list-receipts"), d.cpr_ledger_tail, "No CPR bridge entries yet.", (r) => {
@@ -436,17 +719,28 @@ refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 2000);
 setInterval(() => { if (!document.hidden) tickTtl(); }, 1000);
 
-document.getElementById("btn-handoff").addEventListener("click", async () => {
+async function triggerHandoff() {
   showActionOut("Crystallizing active session & spooling...");
   try {
     const res = await fetch("/api/actions/handoff", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     const j = await res.json();
     if (!j.ok) { showActionOut("Handoff error: " + (j.error || "unknown")); return; }
-    const copied = await copyText(j.pointer_prompt || "");
-    showActionOut((copied ? "[Copied <=150-tok Handoff to clipboard]\n" : "[Copy Handoff Prompt]\n") + (j.pointer_prompt || "") + "\nsha256=" + j.crystal_sha256 + " | spooled=" + j.spooled);
+    const promptTxt = j.pointer_prompt || (j.result && (j.result.pointer_prompt || j.result.output)) || "";
+    const sha = j.crystal_sha256 || (j.result && j.result.crystal_sha256) || "";
+    const copied = await copyText(promptTxt);
+    showActionOut((copied ? "[Copied <=150-tok Handoff to clipboard]\n" : "[Copy Handoff Prompt]\n") + promptTxt + (sha ? ("\nsha256=" + sha) : ""));
     refresh();
   } catch (err) { showActionOut("Handoff failed: " + String(err)); }
+}
+document.getElementById("btn-compact-hud").addEventListener("click", () => {
+  applyCompactHud(!document.body.classList.contains("compact-hud"));
 });
+document.getElementById("btn-hud-handoff").addEventListener("click", triggerHandoff);
+document.getElementById("btn-hud-reset").addEventListener("click", async () => {
+  const copied = await copyText(latestCrystalResetCmd);
+  showHudToast((copied ? "Copied: " : "Run: ") + latestCrystalResetCmd);
+});
+document.getElementById("btn-handoff").addEventListener("click", triggerHandoff);
 document.getElementById("btn-compact").addEventListener("click", async () => {
   const copied = await copyText("/compact");
   showActionOut(copied ? "Copied `/compact` to clipboard — paste into chat to compact current session." : "Type `/compact` in chat to compact current session.");
@@ -515,6 +809,10 @@ try {
     const reg = (name, description, inputSchema, execute) => navigator.modelContext.registerTool({ name, description, inputSchema, execute });
     reg("wm_sidecar_status", "Read live telemetry, context meter, squeeze savings, and ready handoff crystals.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/status", { cache: "no-store" })).json());
     reg("wm_sidecar_live", "Read active IDE/CLI context meter, Neon TTL timer, uncached breakdown, and swarm workers.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/live", { cache: "no-store" })).json());
+    reg("wm_sidecar_vitals", "Read machine-readable lakshmi-vitals/1.0 AI interoception (regime, context cliff, TTL warmth, 24h Neon share, IDE vs CLI split).", { type: "object", properties: { conv: { type: "string" } }, additionalProperties: false }, async (input) => {
+      const q = input && input.conv ? ("?conv=" + encodeURIComponent(input.conv)) : "";
+      return (await fetch("/api/vitals" + q, { cache: "no-store" })).json();
+    });
     reg("wm_sidecar_crystals", "List cached handoff crystals from wm-handoff.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/crystals", { cache: "no-store" })).json());
     reg("wm_sidecar_receipts", "List recent verified CPR bridge ledger receipts.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/receipts", { cache: "no-store" })).json());
     reg("wm_sidecar_verify_receipt", "Verify and optionally record a CPR wm-receipt/1.2 JSON payload.", { type: "object", properties: { receipt: { type: "object" }, dry_run: { type: "boolean" } }, required: ["receipt"], additionalProperties: false }, async (input) => {

@@ -9,7 +9,9 @@ import argparse
 import json
 import os
 import re
+import statistics
 import sys
+import time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -517,6 +519,266 @@ def build_markdown_report(rows: list[dict[str, Any]], agg: dict[str, Any], targe
     return sanitize_report("\n".join(md))
 
 
+def _model_quota_weight(model_name: str) -> float:
+    m = (model_name or "").lower()
+    if "neon" in m:
+        return 3.0
+    if "carbon" in m or "pro" in m:
+        return 1.5
+    if "flash" in m or "lite" in m:
+        return 0.3
+    return 1.0
+
+
+def scan_surface_compare(brain_dirs: list[Path], days: int) -> dict[str, Any]:
+    cutoff = time.time() - max(1, days) * 86400.0
+    logs: list[Path] = []
+    seen_real: set[str] = set()
+    for bdir in brain_dirs:
+        if not bdir or not bdir.is_dir():
+            continue
+        for lp in bdir.glob("*/.system_generated/logs/transcript.jsonl"):
+            try:
+                st = lp.stat()
+            except OSError:
+                continue
+            if st.st_mtime < cutoff:
+                continue
+            rp = str(lp.resolve())
+            if rp not in seen_real:
+                seen_real.add(rp)
+                logs.append(lp)
+
+    convs = 0
+    parent_convs = 0
+    subagent_convs = 0
+    user_prompts = 0
+    planner_turns = 0
+    parent_turns = 0
+    parent_neon_turns = 0
+    sub_turns = 0
+    sub_neon_turns = 0
+    neon_turns = 0
+    neon_cliff_200k_turns = 0
+    all_cliff_200k_turns = 0
+    tot_unc = 0
+    tot_cac = 0
+    tot_out = 0
+    nx_unc = 0
+    nx_cac = 0
+    nx_turns = 0
+    t0_parent_unc: list[int] = []
+    weighted_quota_tok = 0.0
+
+    causes: dict[str, dict[str, int]] = {
+        "ttl_5m+": {"turns": 0, "tokens": 0},
+        "idle_1m_5m": {"turns": 0, "tokens": 0},
+        "model_flip": {"turns": 0, "tokens": 0},
+        "mid_sys_msg": {"turns": 0, "tokens": 0},
+        "compaction": {"turns": 0, "tokens": 0},
+    }
+    bust_unc_total = 0
+
+    for lp in logs:
+        c_ui = 0
+        c_turns = 0
+        c_neon_turns = 0
+        c_t0_unc: int | None = None
+        prev_model = ""
+        prev_ts: datetime | None = None
+        prev_ctx = 0
+        saw_cp = False
+        saw_mid_sys = False
+        is_sub_hint = False
+
+        try:
+            lines = lp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+
+        for ln in lines:
+            if not ln.startswith("{"):
+                continue
+            try:
+                o = json.loads(ln)
+            except Exception:
+                continue
+            t = o.get("type")
+            if t == "USER_INPUT":
+                c_ui += 1
+            elif t == "CHECKPOINT":
+                saw_cp = True
+            elif t == "SYSTEM_MESSAGE":
+                content = str(o.get("content") or o.get("systemMessage") or "")
+                if c_turns == 0 and ("[Message]" in content or "subagent_reminder" in content):
+                    is_sub_hint = True
+                if c_turns > 0 and content.strip():
+                    saw_mid_sys = True
+            elif t == "PLANNER_RESPONSE":
+                u = int(o.get("input_tokens") or 0)
+                c = int(o.get("cache_read_tokens") or 0)
+                ot = int(o.get("output_tokens") or 0)
+                ctx = u + c
+                if ctx + ot <= 0:
+                    continue
+                cur_m = str(o.get("model") or "")
+                cur_m_low = cur_m.lower()
+                c_turns += 1
+                planner_turns += 1
+                tot_unc += u
+                tot_cac += c
+                tot_out += ot
+                if c_turns == 1:
+                    c_t0_unc = u
+
+                is_neon = "neon" in cur_m_low
+                if is_neon:
+                    c_neon_turns += 1
+                    neon_turns += 1
+                    if ctx >= 200_000:
+                        neon_cliff_200k_turns += 1
+                if ctx >= 200_000:
+                    all_cliff_200k_turns += 1
+                if "neon" in cur_m_low and "xhigh" in cur_m_low:
+                    nx_turns += 1
+                    nx_unc += u
+                    nx_cac += c
+
+                cliff_mult = 2.0 if ctx >= 200_000 else 1.0
+                weighted_quota_tok += _model_quota_weight(cur_m) * cliff_mult * (u + 0.1 * c + 4.0 * ot)
+
+                gap_s = 0.0
+                ts_s = o.get("created_at") or o.get("timestamp")
+                if ts_s:
+                    try:
+                        dt = datetime.fromisoformat(str(ts_s).replace("Z", "+00:00"))
+                        if prev_ts is not None:
+                            gap_s = max(0.0, (dt - prev_ts).total_seconds())
+                        prev_ts = dt
+                    except Exception:
+                        pass
+
+                turn_hit = (100.0 * c / ctx) if ctx > 0 else 0.0
+                flipped = bool(cur_m and prev_model and cur_m != prev_model)
+                compacted = saw_cp or (prev_ctx >= 40_000 and ctx > 0 and ctx < int(prev_ctx * 0.85))
+
+                if c_turns >= 2:
+                    is_bust = (
+                        flipped
+                        or compacted
+                        or (turn_hit < 85.0 and u >= 10_000)
+                        or (gap_s >= 60.0 and turn_hit < 90.0)
+                    )
+                    if is_bust:
+                        cause_key = None
+                        if flipped:
+                            cause_key = "model_flip"
+                        elif compacted:
+                            cause_key = "compaction"
+                        elif gap_s >= 300.0:
+                            cause_key = "ttl_5m+"
+                        elif gap_s >= 60.0:
+                            cause_key = "idle_1m_5m"
+                        elif saw_mid_sys:
+                            cause_key = "mid_sys_msg"
+                        if cause_key is not None:
+                            causes[cause_key]["turns"] += 1
+                            causes[cause_key]["tokens"] += u
+                            bust_unc_total += u
+
+                saw_cp = False
+                saw_mid_sys = False
+                if ctx > 0:
+                    prev_ctx = ctx
+                if cur_m:
+                    prev_model = cur_m
+
+        if c_turns == 0:
+            continue
+        convs += 1
+        user_prompts += c_ui
+        is_parent = c_ui > 0 and not is_sub_hint
+        if is_parent:
+            parent_convs += 1
+            parent_turns += c_turns
+            parent_neon_turns += c_neon_turns
+            if c_t0_unc is not None:
+                t0_parent_unc.append(c_t0_unc)
+        else:
+            subagent_convs += 1
+            sub_turns += c_turns
+            sub_neon_turns += c_neon_turns
+
+    cause_summary: dict[str, dict[str, Any]] = {}
+    for ck, cv in causes.items():
+        cause_summary[ck] = {
+            "turns": cv["turns"],
+            "tokens": cv["tokens"],
+            "pct": round(100.0 * cv["tokens"] / max(bust_unc_total, 1), 1) if bust_unc_total > 0 else 0.0,
+        }
+
+    return {
+        "conversations": convs,
+        "parent_convs": parent_convs,
+        "subagent_convs": subagent_convs,
+        "user_prompts": user_prompts,
+        "planner_turns": planner_turns,
+        "planner_turns_per_prompt": round(planner_turns / max(user_prompts, 1), 2) if user_prompts else 0.0,
+        "parent_neon_pct": round(100.0 * parent_neon_turns / max(parent_turns, 1), 1) if parent_turns else 0.0,
+        "subagent_neon_pct": round(100.0 * sub_neon_turns / max(sub_turns, 1), 1) if sub_turns else 0.0,
+        "neon_turns": neon_turns,
+        "neon_cliff_200k_turns": neon_cliff_200k_turns,
+        "neon_cliff_200k_pct": round(100.0 * neon_cliff_200k_turns / max(neon_turns, 1), 1) if neon_turns else 0.0,
+        "all_cliff_200k_turns": all_cliff_200k_turns,
+        "overall_hit_pct": round(100.0 * tot_cac / max(tot_unc + tot_cac, 1), 1) if (tot_unc + tot_cac) else 0.0,
+        "same_model_neon_xhigh_turns": nx_turns,
+        "same_model_neon_xhigh_hit_pct": round(100.0 * nx_cac / max(nx_unc + nx_cac, 1), 1) if (nx_unc + nx_cac) else 0.0,
+        "tot_unc": tot_unc,
+        "tot_cac": tot_cac,
+        "tot_out": tot_out,
+        "uncached_per_turn": round(tot_unc / max(planner_turns, 1)) if planner_turns else 0,
+        "turn0_parent_cold_median": round(statistics.median(t0_parent_unc)) if t0_parent_unc else 0,
+        "turn0_parent_cold_mean": round(statistics.mean(t0_parent_unc)) if t0_parent_unc else 0,
+        "cache_bust_attribution": cause_summary,
+        "cache_bust_unc_total": bust_unc_total,
+        "quota_proxy_k_per_prompt": round((weighted_quota_tok / max(user_prompts, 1)) / 1000.0, 1) if user_prompts else 0.0,
+    }
+
+
+def format_compare_table(ide: dict[str, Any], cli: dict[str, Any], days: int) -> str:
+    def row(metric: str, v_ide: str, v_cli: str) -> str:
+        return f"{metric:34s} | {v_ide:>22s} | {v_cli:>22s}"
+
+    lines = [
+        f"=== AGY Side-by-Side Surface Audit: IDE/App vs CLI (last {days}d) ===",
+        f"{'METRIC':34s} | {'IDE / APP':>22s} | {'CLI':>22s}",
+        "-" * 84,
+        row("Conversations (parent/sub)", f"{ide['conversations']} ({ide['parent_convs']}p/{ide['subagent_convs']}s)", f"{cli['conversations']} ({cli['parent_convs']}p/{cli['subagent_convs']}s)"),
+        row("User prompts", str(ide["user_prompts"]), str(cli["user_prompts"])),
+        row("Planner turns / prompt", f"{ide['planner_turns_per_prompt']:.2f} ({ide['planner_turns']}t)", f"{cli['planner_turns_per_prompt']:.2f} ({cli['planner_turns']}t)"),
+        row("Parent vs Subagent Neon %", f"{ide['parent_neon_pct']:.1f}% / {ide['subagent_neon_pct']:.1f}%", f"{cli['parent_neon_pct']:.1f}% / {cli['subagent_neon_pct']:.1f}%"),
+        row(">=200k Neon cliff %", f"{ide['neon_cliff_200k_pct']:.1f}% ({ide['neon_cliff_200k_turns']}t)", f"{cli['neon_cliff_200k_pct']:.1f}% ({cli['neon_cliff_200k_turns']}t)"),
+        row("Overall cache hit %", f"{ide['overall_hit_pct']:.1f}%", f"{cli['overall_hit_pct']:.1f}%"),
+        row("Same-model (neon-xhigh) hit %", f"{ide['same_model_neon_xhigh_hit_pct']:.1f}% ({ide['same_model_neon_xhigh_turns']}t)", f"{cli['same_model_neon_xhigh_hit_pct']:.1f}% ({cli['same_model_neon_xhigh_turns']}t)"),
+        row("Uncached tok / turn", f"{ide['uncached_per_turn']/1000:.1f}k", f"{cli['uncached_per_turn']/1000:.1f}k"),
+        row("Turn-0 parent cold (med / mean)", f"{ide['turn0_parent_cold_median']/1000:.1f}k / {ide['turn0_parent_cold_mean']/1000:.1f}k", f"{cli['turn0_parent_cold_median']/1000:.1f}k / {cli['turn0_parent_cold_mean']/1000:.1f}k"),
+        row("Quota proxy / prompt (model+200k)", f"{ide['quota_proxy_k_per_prompt']:.1f}k eq", f"{cli['quota_proxy_k_per_prompt']:.1f}k eq"),
+        "-" * 84,
+        "Cache-Bust Root-Cause Attribution (% of bust uncached tok, turns):",
+    ]
+    for ck in ("ttl_5m+", "idle_1m_5m", "model_flip", "mid_sys_msg", "compaction"):
+        ci = ide["cache_bust_attribution"][ck]
+        cc = cli["cache_bust_attribution"][ck]
+        lines.append(
+            row(
+                f"  {ck}",
+                f"{ci['pct']:5.1f}% ({ci['turns']}t, {_fmt_tok(ci['tokens']).strip()})",
+                f"{cc['pct']:5.1f}% ({cc['turns']}t, {_fmt_tok(cc['tokens']).strip()})",
+            )
+        )
+    return "\n".join(lines)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Forensic token & prefix-cache audit for Antigravity App/IDE/CLI sessions and swarms.")
     ap.add_argument("--recent", type=int, default=15, help="Audit N most recent sessions (default 15)")
@@ -525,9 +787,21 @@ def main() -> int:
     ap.add_argument("--session", type=str, help="Audit one exact session ID or prefix (no swarm expansion)")
     ap.add_argument("--swarm", type=str, help="Audit a swarm coordinator ID and all its spawned workers")
     ap.add_argument("--breakdown", action="store_true", help="Display uncached burn decomposition table (Flips, TTL Expiries, Warm Work, Partial/Compactions, Turn-0)")
+    ap.add_argument("--compare", action="store_true", help="Compare IDE/App (~/.gemini/antigravity/brain) vs CLI (~/.gemini/antigravity-cli/brain) side by side")
+    ap.add_argument("--days", type=int, default=7, help="Lookback window in days for --compare (default: 7)")
     ap.add_argument("--json", action="store_true", help="Print JSON output")
     ap.add_argument("--report-md", type=str, help="Write Zero-PII Markdown telemetry report to path")
     args = ap.parse_args()
+
+    if args.compare:
+        brains = _surface_brains()
+        ide_stats = scan_surface_compare([brains["app"], brains["ide"]], days=args.days)
+        cli_stats = scan_surface_compare([brains["cli"]], days=args.days)
+        if args.json:
+            print(json.dumps({"window_days": args.days, "ide": ide_stats, "cli": cli_stats}, indent=2))
+        else:
+            print(format_compare_table(ide_stats, cli_stats, args.days))
+        return 0
 
     targets: list[tuple[str, str]] = []
     target_label = f"recent-{args.recent}-{args.surface}"

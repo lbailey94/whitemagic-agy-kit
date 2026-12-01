@@ -1,8 +1,8 @@
 use crate::util::{
-    CorruptedItem, DEFAULT_INLINE_MAX_BYTES, ParsedArray, clamp_int, default_ignore_dirs,
-    describe_value_type, exec_binary, find_executable, fit_sections_to_byte_budget,
-    format_corrupted_array_error, glob_to_regex, is_likely_binary, parse_maybe_json_array,
-    relative_posix, resolve_path, slice_safe_chars, walk_files,
+    CorruptedItem, DEFAULT_INLINE_MAX_BYTES, ParsedArray, append_lakshmi_trailer, clamp_int,
+    default_ignore_dirs, describe_value_type, exec_binary, find_executable,
+    fit_sections_to_byte_budget, format_corrupted_array_error, glob_to_regex, is_likely_binary,
+    parse_maybe_json_array, relative_posix, resolve_path, slice_safe_chars, walk_files,
 };
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
@@ -1426,5 +1426,6 @@ pub fn run_batch_search(args: &Map<String, Value>) -> (String, bool) {
     });
 
     let text = fit_sections_to_byte_budget(&sections, max_chars, DEFAULT_INLINE_MAX_BYTES, "\n\n");
+    let text = append_lakshmi_trailer(text, DEFAULT_INLINE_MAX_BYTES);
     (text, false)
 }

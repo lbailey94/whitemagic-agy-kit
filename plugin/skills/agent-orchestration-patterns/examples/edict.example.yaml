@@ -1,0 +1,38 @@
+# GAS-v2 Standardized Edict Contract
+# Validate with: wm-fleet edict plugin/skills/agent-orchestration-patterns/examples/edict.example.yaml --json
+edict_id: "edict-2026-12-01-gas-v2-demo"
+goal: "Deliver disjoint multi-tier upgrades with verified tests and <=150-tok CPR pointer returns"
+repo: "."
+verify_cmd: "cargo test --manifest-path tools/wm-fleet/Cargo.toml"
+max_uncached_tok: 180000
+max_ctx_tok: 80000
+allow_neon_above_80k: false
+
+lanes:
+  - name: "lane-rust-fleet"
+    scope_paths:
+      - "tools/wm-fleet/src/main.rs"
+    task: "Implement GAS-v2 edict validation, Qin 20-rank merit router, Lakshmi critical refusal, and gas-beacon/1.0 bus"
+    archetype: "rust_build"
+    verify_cmd: "cargo test --manifest-path tools/wm-fleet/Cargo.toml"
+    budget_tok: 60000
+    preferred_tier: "auto"
+
+  - name: "lane-drill-scripts"
+    scope_paths:
+      - "plugin/skills/agent-orchestration-patterns/scripts/gas_battle_drills.py"
+      - "plugin/skills/agent-orchestration-patterns/examples/edict.example.yaml"
+    task: "Create GAS-v2 reusable battle drills (builder_verifier, clean_lanes, grok_sweep) with <=150-tok CPR returns"
+    archetype: "synthesis"
+    verify_cmd: "python3 -m py_compile plugin/skills/agent-orchestration-patterns/scripts/gas_battle_drills.py"
+    budget_tok: 20000
+    preferred_tier: "tier2-grok"
+
+  - name: "lane-skill-docs"
+    scope_paths:
+      - "plugin/skills/agent-orchestration-patterns/SKILL.md"
+    task: "Document GAS-v2 Edict-first handoffs, Merit Routing, Beacon Bus, Lakshmi interoception, and Battle Drills"
+    archetype: "audit"
+    verify_cmd: "test -s plugin/skills/agent-orchestration-patterns/SKILL.md"
+    budget_tok: 10000
+    preferred_tier: "auto"

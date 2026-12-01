@@ -1,9 +1,10 @@
 use crate::squeeze::try_run_with_wm_squeeze;
 use crate::util::{
     CorruptedItem, DEFAULT_INLINE_MAX_BYTES, ExecResult, MCP_CALL_BUDGET_SEC, ParsedArray,
-    clamp_int, describe_value_type, fit_sections_to_byte_budget, format_compact_command_output,
-    format_corrupted_array_error, normalize_terminal_output, parse_maybe_json_array, resolve_path,
-    run_shell_command, truncate_with_byte_notice, truncate_with_notice,
+    append_lakshmi_trailer, clamp_int, describe_value_type, fit_sections_to_byte_budget,
+    format_compact_command_output, format_corrupted_array_error, normalize_terminal_output,
+    parse_maybe_json_array, resolve_path, run_shell_command, truncate_with_byte_notice,
+    truncate_with_notice,
 };
 use serde_json::{Map, Value};
 use std::env;
@@ -420,5 +421,6 @@ pub fn run_checks(args: &Map<String, Value>) -> (String, bool) {
     let joined = format!("{summary_header}\n\n{fitted}");
     let text = truncate_with_notice(&joined, max_chars);
     let text = truncate_with_byte_notice(&text, max_bytes);
+    let text = append_lakshmi_trailer(text, max_bytes);
     (text, false)
 }

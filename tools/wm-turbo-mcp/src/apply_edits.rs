@@ -1,9 +1,9 @@
 use crate::squeeze::try_run_with_wm_squeeze;
 use crate::util::{
-    CorruptedItem, DEFAULT_INLINE_MAX_BYTES, MCP_CALL_BUDGET_SEC, ParsedArray, clamp_int,
-    describe_value_type, format_compact_command_output, format_corrupted_array_error,
-    parse_maybe_json_array, read_text_file, relative_posix, resolve_path, run_shell_command,
-    slice_safe_chars, truncate_with_byte_notice,
+    CorruptedItem, DEFAULT_INLINE_MAX_BYTES, MCP_CALL_BUDGET_SEC, ParsedArray,
+    append_lakshmi_trailer, clamp_int, describe_value_type, format_compact_command_output,
+    format_corrupted_array_error, parse_maybe_json_array, read_text_file, relative_posix,
+    resolve_path, run_shell_command, slice_safe_chars, truncate_with_byte_notice,
 };
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -1139,8 +1139,6 @@ pub fn run_apply_edits(args: &Map<String, Value>) -> (String, bool) {
     }
 
     let _ = Path::new(".");
-    (
-        truncate_with_byte_notice(&parts.join("\n"), DEFAULT_INLINE_MAX_BYTES),
-        false,
-    )
+    let out = truncate_with_byte_notice(&parts.join("\n"), DEFAULT_INLINE_MAX_BYTES);
+    (append_lakshmi_trailer(out, DEFAULT_INLINE_MAX_BYTES), false)
 }

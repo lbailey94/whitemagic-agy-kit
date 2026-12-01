@@ -8,11 +8,14 @@ Shows:
 """
 import json
 import os
+import re
 import shutil
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+
+_CONV_SAN_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
 RST = "\033[0m"
 DIM = "\033[2m"
@@ -109,6 +112,84 @@ def read_cache_telemetry(tp):
         return None, None, 0
 
 
+def read_24h_neon_pct():
+    """Fast O(1) tail read of rolling 24h agy_telemetry.jsonl for Neon usage %."""
+    try:
+        tp = Path(
+            os.environ.get(
+                "WM_AGY_TELEMETRY",
+                str(Path.home() / ".local" / "share" / "whitemagic" / "agy_telemetry.jsonl"),
+            )
+        )
+        if not tp.is_file():
+            return None
+        sz = tp.stat().st_size
+        with open(tp, "rb") as f:
+            if sz > 65536:
+                f.seek(sz - 65536)
+            tail = f.read().decode("utf-8", errors="replace")
+        cutoff = time.time() - 86400.0
+        tot = 0
+        neon = 0
+        for ln in tail.splitlines():
+            if not ln.startswith("{"):
+                continue
+            try:
+                r = json.loads(ln)
+            except Exception:
+                continue
+            if r.get("event", "stop") == "tool_spill":
+                continue
+            ts = r.get("ts_epoch")
+            if ts is None:
+                continue
+            if float(ts) < cutoff:
+                continue
+            m = str(r.get("model") or "")
+            if not m:
+                continue
+            tot += 1
+            if "neon" in m.lower():
+                neon += 1
+        if tot == 0:
+            return None
+        return 100.0 * neon / tot
+    except Exception:
+        return None
+
+
+def read_vitals_flips_and_regime(conv_id):
+    """Read fresh (<120s) lakshmi-vitals/1.0 snapshot if present."""
+    try:
+        hdir = Path(os.environ.get("WM_HANDOFF_CACHE_DIR") or str(Path.home() / ".cache" / "wm-handoff"))
+        cands = []
+        if conv_id:
+            san = _CONV_SAN_RE.sub("", str(conv_id))[:20] or "default"
+            cands.append(hdir / f"vitals_{san}.json")
+        cands.append(hdir / "vitals.json")
+        now = time.time()
+        for cp in cands:
+            if not cp.is_file():
+                continue
+            v = json.loads(cp.read_text(encoding="utf-8"))
+            ts = float(v.get("ts_epoch") or 0)
+            if (now - ts) < 120.0:
+                return int(v.get("model_flips") or 0), str(v.get("regime") or "")
+    except Exception:
+        pass
+    return 0, ""
+
+
+def classify_regime(in_tok, over_200k, is_neon, flips, vitals_regime):
+    if over_200k or in_tok >= 200_000 or vitals_regime == "critical":
+        return "critical"
+    if (is_neon and in_tok >= 120_000) or (not is_neon and in_tok >= 180_000) or flips >= 2:
+        return "stressed"
+    if (is_neon and in_tok >= 100_000) or (not is_neon and in_tok >= 120_000) or flips == 1:
+        return "conserving"
+    return "nominal"
+
+
 def main():
     try:
         data = json.loads(sys.stdin.read() or "{}")
@@ -139,8 +220,18 @@ def main():
     cw = data.get("context_window") or {}
     used_pct = cw.get("used_percentage")
     in_tok = cw.get("total_input_tokens") or 0
-    over_200k = bool(data.get("exceeds_200k_tokens"))
+    over_200k = bool(data.get("exceeds_200k_tokens")) or in_tok >= 200_000
     is_neon = "neon" in m_name.lower()
+    cid = data.get("conversation_id") or data.get("conversationId") or data.get("session_id") or ""
+    v_flips, v_regime = read_vitals_flips_and_regime(cid)
+    regime = classify_regime(in_tok, over_200k, is_neon, v_flips, v_regime)
+    r_col = (
+        f"{RED}{BOLD}"
+        if regime == "critical"
+        else (RED if regime == "stressed" else (YELLOW if regime == "conserving" else GREEN))
+    )
+    parts.append(f"{r_col}●{regime}{RST}")
+
     if used_pct is not None or in_tok:
         if is_neon:
             if over_200k or in_tok >= 120000:
@@ -162,7 +253,8 @@ def main():
             c_col = GREEN
             tip = ""
         pct_s = f" {used_pct:.0f}%" if isinstance(used_pct, (int, float)) else ""
-        parts.append(f"{c_col}ctx:{fmt_k(in_tok)}{pct_s}{tip}{RST}")
+        cliff_badge = f" {RED}{BOLD}[2x]{RST}" if over_200k else ""
+        parts.append(f"{c_col}ctx:{fmt_k(in_tok)}{pct_s}{tip}{RST}{cliff_badge}")
 
     # Live cache hit % + warmth countdown + uncached burn
     tp = resolve_transcript(data)
@@ -182,6 +274,11 @@ def main():
             if rec_unc > 0:
                 cache_seg += f" {DIM}unc:{fmt_k(rec_unc)}{RST}"
             parts.append(cache_seg)
+
+    neon_24h = read_24h_neon_pct()
+    if neon_24h is not None:
+        n_col = GREEN if neon_24h <= 30.0 else (YELLOW if neon_24h <= 60.0 else RED)
+        parts.append(f"{n_col}24hN:{neon_24h:.0f}%{RST}")
 
     subs = data.get("subagents") or []
     running_subs = sum(1 for s in subs if isinstance(s, dict) and s.get("status") == "running")

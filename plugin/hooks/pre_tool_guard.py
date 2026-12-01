@@ -42,6 +42,12 @@ _KEKKAI_RE_CACHE = None
 _SHELL_RE_CACHE = None
 _ENV_RE_CACHE = None
 _SECRET_PREFLIGHT_CACHE = None
+_LONG_WAIT_RE_CACHE = None
+
+LONG_WAIT_CMD_PATTERN = (
+    r"(?:\bsleep\s+|\bcargo\s+build\b[^\n;|&]*--release\b|\bpytest\b"
+    r"|\bnpm\s+run\s+build\b|\bwatch\s+|\btail\s+(?:-[^\s]*f\b|--follow\b))"
+)
 
 SECRET_PREFLIGHT_SPECS = (
     (r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----", "PEM private key"),
@@ -104,6 +110,14 @@ def _get_secret_preflight_patterns():
         import re
         _SECRET_PREFLIGHT_CACHE = [(re.compile(p), label) for p, label in SECRET_PREFLIGHT_SPECS]
     return _SECRET_PREFLIGHT_CACHE
+
+
+def _get_long_wait_re():
+    global _LONG_WAIT_RE_CACHE
+    if _LONG_WAIT_RE_CACHE is None:
+        import re
+        _LONG_WAIT_RE_CACHE = re.compile(LONG_WAIT_CMD_PATTERN, re.IGNORECASE)
+    return _LONG_WAIT_RE_CACHE
 
 
 def check_secret_preflight_cmd(cmd: str):
@@ -286,6 +300,80 @@ def latest_model_and_ctx(transcript_path):
 
 def latest_ctx_tokens(transcript_path):
     return latest_model_and_ctx(transcript_path)[1]
+
+
+def _handoff_cache_dir() -> str:
+    return os.environ.get("WM_HANDOFF_CACHE_DIR") or os.path.join(
+        os.path.expanduser("~"), ".cache", "wm-handoff"
+    )
+
+
+def _read_lakshmi_vitals(conv_id: str = ""):
+    """Fast O(1) read of fresh (<300s) Lakshmi vitals_<san_conv_id>.json (or vitals.json)."""
+    try:
+        import time
+        cache_dir = _handoff_cache_dir()
+        san = _san_conv_id(conv_id) if conv_id else ""
+        candidates = []
+        if san:
+            candidates.append((os.path.join(cache_dir, f"vitals_{san}.json"), True))
+        candidates.append((os.path.join(cache_dir, "vitals.json"), False))
+        now = time.time()
+        for path, is_specific in candidates:
+            try:
+                st = os.stat(path)
+            except Exception:
+                continue
+            if (st.st_mode & 0o170000) != 0o100000:
+                continue
+            if (now - st.st_mtime) >= 300.0:
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    data = json.loads(fh.read())
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            ts_val = data.get("ts_epoch")
+            if ts_val is None:
+                ts_val = data.get("ts")
+            if isinstance(ts_val, (int, float)) and ts_val > 0 and (now - float(ts_val)) >= 300.0:
+                continue
+            if not is_specific and san:
+                v_cid = str(data.get("conversation_id") or data.get("conv_id") or "")
+                if v_cid and _san_conv_id(v_cid) != san:
+                    continue
+            data["_specific"] = is_specific
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_lakshmi_context(payload):
+    """Return (model, cur_ctx, regime, vitals) using fresh Lakshmi vitals + transcript fallback."""
+    conv_id = str(payload.get("conversationId") or "")
+    transcript = payload.get("transcriptPath") or ""
+    vitals = _read_lakshmi_vitals(conv_id)
+    t_model, t_ctx = latest_model_and_ctx(transcript) if transcript else ("", 0)
+    v_model = ""
+    v_ctx = 0
+    regime = ""
+    if isinstance(vitals, dict):
+        regime = str(vitals.get("regime") or "").strip().lower()
+        v_model = str(vitals.get("model") or "")
+        for k in ("ctx_tok", "ctx_tokens", "ctx", "context_tokens"):
+            val = _to_int(vitals.get(k))
+            if val is not None and val > 0:
+                v_ctx = val
+                break
+    cur_model = t_model or v_model or str(payload.get("modelName") or payload.get("model") or "")
+    if t_ctx > 0:
+        cur_ctx = max(t_ctx, v_ctx) if (vitals and vitals.get("_specific")) else t_ctx
+    else:
+        cur_ctx = v_ctx
+    return cur_model, cur_ctx, regime, vitals
 
 
 def find_wm_squeeze():
@@ -1514,10 +1602,14 @@ def handle_read_file(args, payload):
         span = (e_int - s_int + 1) if (s_int is not None and e_int is not None and not inverted) else None
         wide_lines = (inverted or span is None or span > 50) and is_wide_line_file(p_str, st.st_size)
 
-        already_compact = (not inverted) and (span is not None) and span <= (50 if wide_lines else 150)
+        already_compact = (not inverted) and (span is not None) and span <= (50 if wide_lines else 80)
         if not already_compact:
             cur_ctx = latest_ctx_tokens(transcript)
-            if cur_ctx >= 160_000:
+            if cur_ctx == 0:
+                _, cur_ctx, _, _ = _resolve_lakshmi_context(payload)
+            if cur_ctx >= 200_000:
+                max_span, clamp_trigger = 80, 80
+            elif cur_ctx >= 160_000:
                 max_span, clamp_trigger = 100, 150
             elif cur_ctx >= 120_000:
                 max_span, clamp_trigger = 150, 200
@@ -1788,6 +1880,138 @@ def handle_swarm_and_subagent(tool_name, args, payload):
     return {"decision": "allow"}
 
 
+def _record_work_tool_if_tracking(conv_id: str, tool_name: str, step_idx: int) -> None:
+    """Append a non-update_steps tool to recent-tool history only when update_steps tracking is active."""
+    if not conv_id or not tool_name or tool_name == "update_steps":
+        return
+    try:
+        rf = os.path.join(_state_dir(), f"recent_{_san_conv_id(conv_id)}.json")
+        if not os.path.isfile(rf):
+            return
+        import time
+        entries = []
+        try:
+            with open(rf, "r", encoding="utf-8") as fh:
+                raw = json.loads(fh.read())
+            if isinstance(raw, list):
+                entries = raw
+        except Exception:
+            entries = []
+        entries.append([tool_name, int(step_idx or 0), int(time.time())])
+        _write_json_atomic(rf, entries[-16:])
+    except Exception:
+        pass
+
+
+def handle_webview_browser(args, payload):
+    """Lakshmi Browser Efficiency Reflex: block high-ctx / stressed webview_browser screenshot bloat."""
+    if os.environ.get("WM_ALLOW_WEBVIEW_HIGH_CTX") == "1":
+        return {"decision": "allow"}
+    cur_model, cur_ctx, regime, _ = _resolve_lakshmi_context(payload)
+    is_neon = "neon" in cur_model.lower()
+    blocked = (
+        regime in ("stressed", "critical")
+        or (is_neon and cur_ctx >= 120_000)
+        or cur_ctx >= 180_000
+    )
+    if blocked:
+        ctx_str = f"~{cur_ctx // 1000}k ctx" if cur_ctx > 0 else "high ctx"
+        if regime and cur_ctx > 0:
+            state_str = f"regime={regime}, {ctx_str}"
+        elif regime:
+            state_str = f"regime={regime}"
+        else:
+            state_str = ctx_str
+        model_tag = f" on {cur_model}" if cur_model else ""
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[Lakshmi Browser Guard] Blocked `webview_browser` ({state_str}{model_tag}). "
+                "Inline screenshots add +7-12k tok/step and stall prompt cache. "
+                "Use Tier-0/1 `firecrawl_scrape` or `cua_dispatch(action='observe', mode='delta')` + batched `@e1` steps (~50x faster), "
+                "or delegate visual QA to a fresh <60k subagent (override: WM_ALLOW_WEBVIEW_HIGH_CTX=1)."
+            ),
+        }
+    return {"decision": "allow"}
+
+
+def handle_update_steps(args, payload):
+    """Lakshmi Solo update_steps Guard: deny consecutive or repeated solo update_steps at >=100k ctx."""
+    if os.environ.get("WM_UPDATE_STEPS_GUARD_OFF") == "1":
+        return {"decision": "allow"}
+    conv_id = str(payload.get("conversationId") or "")
+    if not conv_id:
+        return {"decision": "allow"}
+    _, cur_ctx, regime, _ = _resolve_lakshmi_context(payload)
+    high_ctx = cur_ctx >= 100_000 or regime in ("stressed", "critical")
+    extreme_ctx = cur_ctx >= 180_000 or regime == "critical"
+    if not high_ctx:
+        return {"decision": "allow"}
+    step_idx = int(payload.get("stepIdx") or 0)
+    try:
+        import time
+        state_dir = _state_dir()
+        os.makedirs(state_dir, exist_ok=True)
+        rf = os.path.join(state_dir, f"recent_{_san_conv_id(conv_id)}.json")
+        now_ts = int(time.time())
+        entries = []
+        if os.path.isfile(rf):
+            try:
+                with open(rf, "r", encoding="utf-8") as fh:
+                    raw = json.loads(fh.read())
+                if isinstance(raw, list):
+                    entries = raw
+            except Exception:
+                entries = []
+        kept = [
+            e for e in entries
+            if isinstance(e, list) and len(e) == 3 and isinstance(e[2], (int, float))
+            and 0 <= (now_ts - int(e[2])) <= 600
+        ]
+        consecutive = False
+        if kept and kept[-1][0] == "update_steps":
+            prev_step = int(kept[-1][1] or 0)
+            if step_idx > 0 and prev_step > 0:
+                consecutive = 0 <= (step_idx - prev_step) <= 1
+            else:
+                consecutive = (now_ts - int(kept[-1][2])) <= 180
+        recent_us_count = sum(1 for e in kept[-6:] if e[0] == "update_steps")
+        repeated_extreme = extreme_ctx and recent_us_count >= 2
+
+        kept.append(["update_steps", step_idx, now_ts])
+        _write_json_atomic(rf, kept[-16:])
+
+        if consecutive or repeated_extreme:
+            ctx_str = f"~{cur_ctx // 1000}k ctx" if cur_ctx > 0 else f"regime={regime}"
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[Lakshmi Solo-Steps Guard] Consecutive/repeated solo `update_steps` at {ctx_str}. "
+                    "Avoid spending a full high-context turn on checklist-only updates — "
+                    "batch `update_steps` in parallel with work tools (`read_file`, `apply_edits`, `run_checks`)."
+                ),
+            }
+    except Exception:
+        pass
+    return {"decision": "allow"}
+
+
+def maybe_clamp_wait_ttl(args, payload):
+    """Mid-Agent-Wait TTL Guard: clamp WaitMsBeforeAsync>=8000 -> 2000 on long-wait commands at >=120k ctx."""
+    if os.environ.get("WM_WAIT_TTL_GUARD_OFF") == "1":
+        return None
+    wait_ms = _to_int(args.get("WaitMsBeforeAsync"))
+    if wait_ms is None or wait_ms < 8000:
+        return None
+    cmd = str(args.get("CommandLine") or "")
+    if not cmd or not _get_long_wait_re().search(cmd):
+        return None
+    _, cur_ctx, regime, _ = _resolve_lakshmi_context(payload)
+    if cur_ctx >= 120_000 or regime in ("stressed", "critical"):
+        return 2000
+    return None
+
+
 def _emit_host_allow(host: str):
     if host == "cursor":
         emit({"permission": "allow"})
@@ -1954,11 +2178,22 @@ def main():
                 emit({"decision": "force_ask", "reason": kekkai_reason})
                 return
 
-    # 2. Safe CLI output compression for run_command
+    conv_id_main = str(payload.get("conversationId") or "")
+    step_idx_main = int(payload.get("stepIdx") or 0)
+    if conv_id_main and tool_name and tool_name != "update_steps":
+        _record_work_tool_if_tracking(conv_id_main, tool_name, step_idx_main)
+
+    # 2. Safe CLI output compression + Mid-Agent-Wait TTL Guard for run_command
     if tool_name == "run_command" and args.get("CommandLine"):
+        rc_overwrite = {}
         rewritten = maybe_squeeze_command(str(args["CommandLine"]))
         if rewritten:
-            emit({"decision": "allow", "overwrite": {"CommandLine": rewritten}})
+            rc_overwrite["CommandLine"] = rewritten
+        clamped_wait = maybe_clamp_wait_ttl(args, payload)
+        if clamped_wait is not None:
+            rc_overwrite["WaitMsBeforeAsync"] = clamped_wait
+        if rc_overwrite:
+            emit({"decision": "allow", "overwrite": rc_overwrite})
             return
 
     # 3. read_file self-heal, missing-path hints, anti-bloat & cache-cliff guard
@@ -1974,6 +2209,14 @@ def main():
     # 3c. Orchestrator & /swarm guardrails
     if tool_name in ("swarm", "post_message", "invoke_subagent"):
         emit(handle_swarm_and_subagent(tool_name, args, payload))
+        return
+
+    # 3d. Lakshmi Browser Efficiency & Solo update_steps guards
+    if tool_name == "webview_browser":
+        emit(handle_webview_browser(args, payload))
+        return
+    if tool_name == "update_steps":
+        emit(handle_update_steps(args, payload))
         return
 
     # 4. WhiteMagic, Research Engine & Firecrawl MCP auto-budget enforcement

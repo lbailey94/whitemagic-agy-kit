@@ -41,3 +41,14 @@ Invoke `run_workflow` with `ScriptPath` pointing to one of the scripts in `./scr
 3. **Shared Codemap & Pointer Receipts (`<=150` tok):** Generate one shared codebase map with `wm-handoff --swarm-map .` (`<=600` tok), assign workers `workspace="share"` + explicit `model: "gemini-4-hydrogen-high"` (never `fork` at `>=80k`), and post `<=150`-token CPR pointers on the board instead of inline logs (`>4 KB`).
 4. **Native Plugin Agents (`plugin/agents/`):** Dispatch `hydrogen-builder` for cache-pinned coding, `fresh-verifier` for unbiased read-only diff/test checks (`<60k` ctx, never forked), and `swarm-coordinator` for multi-worker swarm orchestration.
 5. **Inter-Turn Gaps:** Implicit caching drops sharply past `30s` idle gaps on Neon/Carbon; batch independent reads/commands in parallel and run `>10s` commands asynchronously. See [references/gemini4_cache_discipline.md](./references/gemini4_cache_discipline.md).
+
+## GAS-v2 Orchestration Protocol (Edict · Merit · Lakshmi · Beacons)
+
+Grounded in our Nov 2026 transcript forensics (stopping Neon `>80k` execution, 300k model ping-pong, and overlapping-scope regressions), `wm-fleet` enforces four machine-checked contracts:
+
+1. **Edict-First Handoffs (`wm-fleet edict` / `--edict`):** Declare `{edict_id, goal, repo, verify_cmd, max_uncached_tok, max_ctx_tok, allow_neon_above_80k: false, lanes: [...]}` in YAML/JSON (see [examples/edict.example.yaml](./examples/edict.example.yaml)). `wm-fleet` validates **disjoint `scope_paths`** fail-closed before spawning any lane.
+2. **Qin 20-Rank Empirical Merit Routing (`wm-fleet merit` & `wm-fleet route`):** Computes `merit = pass_rate * (1 / (1 + avg_uncached_k / 100))` from `sim_ledger.jsonl`, `agy_telemetry.jsonl`, and `fleet_beacons.jsonl`, with cold-start priors `tricameral $0 > local $0 > grok-4.7 > hydrogen-high > neon <80k`.
+3. **Lakshmi Interoception (`vitals.json`) & No-Flip-Above-80k:** Reads `~/.cache/wm-handoff/vitals.json`. If parent regime is `critical` (`>=200k`), `wm-fleet` **refuses** Neon spawns (exit 3 / auto-downgrade to `tier2-hydrogen`). Past `80k` ctx, paid LLM lanes pin to the active model tier to stop mid-session model ping-pong.
+4. **GAS-v2 Beacon Bus (`gas-beacon/1.0`):** Every lane transition (`RUNNING` -> `PASS|FAIL|BLOCKED`) appends a compact JSONL event to `~/.local/share/whitemagic/fleet_beacons.jsonl`. Inspect with zero LLM tokens via `wm-fleet beacons --tail 20`.
+5. **Reusable GAS-v2 Battle Drills ([scripts/gas_battle_drills.py](./scripts/gas_battle_drills.py)):** Generates/runs `builder_verifier`, `clean_lanes`, and `grok_sweep` drills from an `edict.yaml` with `wm-fleet merit` routing, `<=150`-token CPR pointer returns, and automatic **fresh `<60k` fixer retry** on red `verify_cmd`:
+   - `python3 plugin/skills/agent-orchestration-patterns/scripts/gas_battle_drills.py --drill clean_lanes --edict plugin/skills/agent-orchestration-patterns/examples/edict.example.yaml --dry-run`

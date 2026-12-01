@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_INLINE_MAX_BYTES: usize = 8_800;
 pub const MCP_CALL_BUDGET_SEC: usize = 170;
@@ -1079,4 +1079,147 @@ pub fn find_executable(name: &str, env_override: Option<&str>) -> Option<PathBuf
         }
     }
     None
+}
+
+pub fn lakshmi_suffix_trailer_from_path(vitals_path: &Path, now_epoch: u64) -> Option<String> {
+    let raw = fs::read_to_string(vitals_path).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    let ts_epoch = v.get("ts_epoch").and_then(|x| x.as_u64())?;
+    let elapsed = now_epoch.saturating_sub(ts_epoch);
+    if elapsed >= 120 {
+        return None;
+    }
+    let regime = v.get("regime").and_then(|x| x.as_str())?;
+    if regime != "stressed" && regime != "critical" {
+        return None;
+    }
+    let ctx_tok = v.get("ctx_tok").and_then(|x| x.as_u64()).unwrap_or(0);
+    let ctx_k = (ctx_tok + 500) / 1000;
+    let hit = v
+        .get("cache_hit_pct")
+        .and_then(|x| x.as_f64())
+        .map(|f| (f + 0.5).floor().max(0.0) as u64)
+        .unwrap_or(0);
+    let ttl_raw = v
+        .get("ttl_remaining_sec")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+    let ttl = ttl_raw.saturating_sub(elapsed);
+    let default_act = if regime == "critical" {
+        "COMPACT_OR_RESET_NOW"
+    } else {
+        "WRAP_AND_HANDOFF"
+    };
+    let action = v
+        .get("recommended_action")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_act);
+    Some(format!(
+        "\n[lakshmi:{regime} ctx={ctx_k}k hit={hit}% ttl={ttl}s action={action}]"
+    ))
+}
+
+pub fn lakshmi_suffix_trailer() -> Option<String> {
+    if env::var("WM_AGY_BENCH_VANILLA").ok().as_deref() == Some("1")
+        || env::var("WM_LAKSHMI_TRAILER_OFF").ok().as_deref() == Some("1")
+    {
+        return None;
+    }
+    let dir = env::var("WM_HANDOFF_CACHE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".cache/wm-handoff"));
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    lakshmi_suffix_trailer_from_path(&dir.join("vitals.json"), now_epoch)
+}
+
+pub fn append_trailer_capped(text: String, trailer: &str, max_bytes: usize) -> String {
+    if trailer.is_empty() || max_bytes <= trailer.len() {
+        return truncate_with_byte_notice(&text, max_bytes);
+    }
+    if text.len() + trailer.len() <= max_bytes {
+        let mut out = text;
+        out.push_str(trailer);
+        return out;
+    }
+    let body_cap = max_bytes - trailer.len();
+    let mut out = truncate_with_byte_notice(&text, body_cap);
+    out.push_str(trailer);
+    if out.len() <= max_bytes {
+        out
+    } else {
+        slice_utf8_bytes(&out, max_bytes).to_string()
+    }
+}
+
+pub fn append_lakshmi_trailer(text: String, max_bytes: usize) -> String {
+    match lakshmi_suffix_trailer() {
+        Some(trailer) => append_trailer_capped(text, &trailer, max_bytes),
+        None => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lakshmi_suffix_trailer_regimes_and_freshness() {
+        let dir = env::temp_dir().join(format!("wm_lakshmi_ut_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let vp = dir.join("vitals.json");
+
+        // Nominal -> None
+        fs::write(
+            &vp,
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"regime":"nominal","ctx_tok":50000,"cache_hit_pct":95.0,"ttl_remaining_sec":280,"recommended_action":"CONTINUE"}"#,
+        )
+        .unwrap();
+        assert_eq!(lakshmi_suffix_trailer_from_path(&vp, 1010), None);
+
+        // Conserving -> None
+        fs::write(
+            &vp,
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"regime":"conserving","ctx_tok":125000,"cache_hit_pct":92.0,"ttl_remaining_sec":250,"recommended_action":"TRIM_AND_PIN"}"#,
+        )
+        .unwrap();
+        assert_eq!(lakshmi_suffix_trailer_from_path(&vp, 1010), None);
+
+        // Stressed & fresh (<120s) -> Some
+        fs::write(
+            &vp,
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"regime":"stressed","ctx_tok":126000,"cache_hit_pct":93.0,"ttl_remaining_sec":205,"recommended_action":"WRAP_AND_HANDOFF"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lakshmi_suffix_trailer_from_path(&vp, 1010),
+            Some("\n[lakshmi:stressed ctx=126k hit=93% ttl=195s action=WRAP_AND_HANDOFF]".to_string())
+        );
+
+        // Stale (>=120s) -> None
+        assert_eq!(lakshmi_suffix_trailer_from_path(&vp, 1120), None);
+
+        // Critical & capped <= 8800B
+        fs::write(
+            &vp,
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"regime":"critical","ctx_tok":205000,"cache_hit_pct":88.0,"ttl_remaining_sec":120,"recommended_action":"COMPACT_OR_RESET_NOW"}"#,
+        )
+        .unwrap();
+        let tr = lakshmi_suffix_trailer_from_path(&vp, 1005).unwrap();
+        assert_eq!(
+            tr,
+            "\n[lakshmi:critical ctx=205k hit=88% ttl=115s action=COMPACT_OR_RESET_NOW]"
+        );
+        let big = "a".repeat(DEFAULT_INLINE_MAX_BYTES + 500);
+        let capped = append_trailer_capped(big, &tr, DEFAULT_INLINE_MAX_BYTES);
+        assert!(capped.len() <= DEFAULT_INLINE_MAX_BYTES);
+        assert!(capped.ends_with(&tr));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

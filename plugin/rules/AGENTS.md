@@ -12,11 +12,13 @@
 | >=2 build/lint/test or noisy commands | `run_checks` (`compact` default) | Concurrent execution + `wm-squeeze` + 300s git cache |
 
 ## 2. Context, Cache & Swarm Orchestration
-- **Rust PreToolUse & Squeeze:** `wm-squeeze --pre-tool` clamps >250L reads (<=150L >=120k, <=100L >=160k, <=50L wide JSONL), wraps `rg`/`find`/`git`/test/`python3 -c`/safe `for`/heredocs, and deduplicates re-reads.
-- **Longevity, Sidecar & CPR Bridge:** Keep Turn-0 fixed (`wm-sim audit --scope-plugins` scopes optional plugins). Watch HUD Neon 100k/120k rollover & ping-pong (`>=2` flips) / live Aux-Pane cockpit; auto-crystal spools to `pending_crystals.jsonl` (`wm-handoff --flush-wm3`); verify/publish `<=150`-tok pointers via `wm-cpr-bridge` & reset via `wm-reset`.
-- **Swarm & Native Agents:** Generate `wm-handoff --swarm-map .` (<=600 tok); dispatch `hydrogen-builder`, `fresh-verifier` (<60k), or `swarm-coordinator` (<80k). Pass `model="gemini-4-hydrogen-high"` + `workspace="share"` (never `fork` >=80k); keep board posts <=4 KB (`<=150`-tok CPRs).
-- **4-Tier Pyramid:** `tricameral_dispatch` ($0 local) -> `whitemagic-agy-kit_fast` / `Hydrogen` -> `grok_dispatch` -> `Neon` (plan `<80k`, pin `>100k` via `/model`, `/btw` for asides).
+- **PreToolUse & Squeeze:** `wm-squeeze --pre-tool` clamps >250L reads (<=150L >=120k, <=100L >=160k, <=80L >=200k, <=50L wide JSONL), wraps noisy/for/heredoc cmds, and dedups re-reads.
+- **Longevity & CPR:** Keep Turn-0 fixed (`wm-sim audit --scope-plugins`). Watch HUD Neon 100k/120k rollover & ping-pong (`>=2` flips); flush `pending_crystals.jsonl` (`wm-handoff --flush-wm3`), publish `<=150`-tok CPRs (`wm-cpr-bridge`), reset via `wm-reset`.
+- **Swarm & Agents:** Use `wm-handoff --swarm-map .` (<=600 tok); dispatch `hydrogen-builder`, `fresh-verifier` (<60k), `swarm-coordinator` (<80k) with `model="gemini-4-hydrogen-high"` + `workspace="share"` (no `fork` >=80k); board posts <=4 KB.
+- **4-Tier Pyramid:** `tricameral_dispatch` ($0 local) -> `whitemagic-agy-kit_fast` / `Hydrogen` -> `grok_dispatch` -> `Neon` (plan `<80k`, pin `>100k` via `/model`, `/btw`).
+- **Lakshmi Interoception:** `vitals.json` / regime reflexes clamp `>=200k` reads (`<=80L`), clamp `>=120k` long-wait `run_command` (`WaitMsBeforeAsync=2000`), and guard `stressed`/`critical` bloat.
+- **CUA-First Browser:** Use `firecrawl_scrape`/`wm-page-to-spec` or `cua_dispatch` delta+batch `@e1` over `webview_browser` (fresh `<60k` subagent only); never solo `update_steps`—batch with work.
 
 ## 3. SIM Continuity & Safety
-- Query `wm-sim query "<topic>" --include-failures` before modifying harnesses/prompts/benchmarks; log verified outcomes via `wm-sim log`.
-- Check `session_continuity()` at startup, checkpoint via `session_checkpoint`, confirm destructive edits, and keep clickable `file://` links.
+- Query `wm-sim query "<topic>" --include-failures` before harness/prompt/benchmark edits; log outcomes via `wm-sim log`.
+- Check `session_continuity()`, checkpoint via `session_checkpoint`, confirm destructive edits, keep `file://` links.

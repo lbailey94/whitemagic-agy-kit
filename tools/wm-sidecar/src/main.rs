@@ -84,6 +84,18 @@ fn fleet_ledger_path() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".local/share/whitemagic/fleet_ledger.jsonl"))
 }
 
+fn fleet_beacons_path() -> PathBuf {
+    env::var("WM_FLEET_BEACONS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".local/share/whitemagic/fleet_beacons.jsonl"))
+}
+
+fn vitals_cache_path() -> PathBuf {
+    handoff_cache_dir().join("vitals.json")
+}
+
 fn load_fleet_summary() -> Value {
     let lp = fleet_ledger_path();
     let sp = handoff_cache_dir().join("fleet_state.json");
@@ -257,13 +269,13 @@ fn parse_iso_epoch(s: &str) -> Option<f64> {
     Some((days * 86_400 + hh * 3600 + mm * 60 + ss - tz_off) as f64)
 }
 
-fn read_jsonl_tail(path: &Path, limit: usize) -> Vec<Value> {
+fn read_jsonl_tail_bounded(path: &Path, max_bytes: u64, limit: usize) -> Vec<Value> {
     let Ok(mut f) = File::open(path) else {
         return Vec::new();
     };
     let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if sz > 131_072 {
-        let _ = f.seek(SeekFrom::Start(sz - 131_072));
+    if sz > max_bytes {
+        let _ = f.seek(SeekFrom::Start(sz - max_bytes));
     }
     let mut buf = String::new();
     if f.read_to_string(&mut buf).is_err() {
@@ -285,6 +297,89 @@ fn read_jsonl_tail(path: &Path, limit: usize) -> Vec<Value> {
         rows.drain(0..(rows.len() - limit));
     }
     rows
+}
+
+fn read_jsonl_tail(path: &Path, limit: usize) -> Vec<Value> {
+    read_jsonl_tail_bounded(path, 131_072, limit)
+}
+
+fn parse_gas_beacons(rows: Vec<Value>) -> Vec<Value> {
+    let mut out = Vec::new();
+    for r in rows {
+        let schema = r.get("schema").and_then(|x| x.as_str()).unwrap_or("");
+        if !schema.is_empty() && !schema.starts_with("gas-beacon") {
+            continue;
+        }
+        let lane = r
+            .get("lane")
+            .or_else(|| r.get("lane_id"))
+            .or_else(|| r.get("name"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let tier = r
+            .get("tier")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let model = r
+            .get("model")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let state = r
+            .get("state")
+            .or_else(|| r.get("status"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("UNKNOWN")
+            .trim()
+            .to_uppercase();
+        let uncached_tok = r
+            .get("uncached_tok")
+            .or_else(|| r.get("uncached_tokens"))
+            .or_else(|| r.get("actual_uncached_tok"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0);
+        let wall_sec = r
+            .get("wall_sec")
+            .or_else(|| r.get("elapsed_sec"))
+            .or_else(|| r.get("duration_sec"))
+            .and_then(|x| x.as_f64())
+            .map(|v| (v * 10.0).round() / 10.0)
+            .unwrap_or(0.0);
+        let merit_score = r
+            .get("merit_score")
+            .or_else(|| r.get("merit"))
+            .and_then(|x| x.as_f64())
+            .map(|v| json!((v * 1000.0).round() / 1000.0))
+            .unwrap_or(Value::Null);
+        let ts = r
+            .get("ts")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(24)
+            .collect::<String>();
+        let ts_epoch = r.get("ts_epoch").cloned().unwrap_or(Value::Null);
+        out.push(json!({
+            "schema": if schema.is_empty() { "gas-beacon/1.0" } else { schema },
+            "ts": ts,
+            "ts_epoch": ts_epoch,
+            "lane": lane,
+            "tier": tier,
+            "model": model,
+            "state": state,
+            "uncached_tok": uncached_tok,
+            "wall_sec": wall_sec,
+            "merit_score": merit_score,
+        }));
+    }
+    out.reverse();
+    out
+}
+
+fn load_gas_beacons(limit: usize) -> Vec<Value> {
+    parse_gas_beacons(read_jsonl_tail(&fleet_beacons_path(), limit))
 }
 
 fn load_grimoire_summary() -> Value {
@@ -681,27 +776,415 @@ fn ttl_classification(idle_sec: i64) -> (&'static str, f64) {
     }
 }
 
-fn collect_live_cockpit(tx_cache: &Mutex<TxCache>) -> Value {
-    let now_ts = now_epoch_f64();
+fn vitals_ttl_state(idle_sec: i64) -> &'static str {
+    let rem = 300i64.saturating_sub(idle_sec.max(0)).max(0);
+    if rem >= 240 {
+        "warm"
+    } else if rem >= 60 {
+        "cooling"
+    } else if rem > 0 {
+        "expiring"
+    } else {
+        "cold"
+    }
+}
+
+fn detect_surface_from_path(path: &Path, fallback: &str) -> &'static str {
+    let s = path.to_string_lossy();
+    if s.contains("antigravity-cli") {
+        "cli"
+    } else if s.contains("antigravity-ide") || s.contains("antigravity/brain") {
+        "ide"
+    } else {
+        match fallback {
+            "cli" => "cli",
+            "ide" => "ide",
+            _ => "app",
+        }
+    }
+}
+
+fn classify_regime(
+    is_neon: bool,
+    ctx_tok: u64,
+    uncached_budget_pct: f64,
+    model_flips: u64,
+    neon_share_24h_pct: f64,
+) -> (&'static str, &'static str) {
+    if ctx_tok >= 200_000 || uncached_budget_pct >= 100.0 {
+        ("critical", "STOP_AND_RESET")
+    } else if (is_neon && ctx_tok >= 120_000) || (!is_neon && ctx_tok >= 180_000) || model_flips >= 2 {
+        ("stressed", "WRAP_AND_HANDOFF")
+    } else if (is_neon && ctx_tok >= 100_000)
+        || (!is_neon && ctx_tok >= 120_000)
+        || model_flips == 1
+        || neon_share_24h_pct >= 65.0
+    {
+        ("conserving", "BATCH_AND_PIN")
+    } else {
+        ("nominal", "CONTINUE")
+    }
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn brain_dirs() -> [(&'static str, PathBuf); 3] {
     let home = home_dir();
-    let brains = [
-        ("app", env::var("WM_BRAIN_APP_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".gemini/antigravity/brain"))),
-        ("ide", env::var("WM_BRAIN_IDE_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".gemini/antigravity-ide/brain"))),
-        ("cli", env::var("WM_BRAIN_CLI_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".gemini/antigravity-cli/brain"))),
-    ];
+    [
+        ("app", env::var("WM_BRAIN_APP_DIR").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".gemini/antigravity/brain"))),
+        ("ide", env::var("WM_BRAIN_IDE_DIR").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".gemini/antigravity-ide/brain"))),
+        ("cli", env::var("WM_BRAIN_CLI_DIR").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from).unwrap_or_else(|| home.join(".gemini/antigravity-cli/brain"))),
+    ]
+}
+
+fn scan_brain_transcripts() -> Vec<(f64, PathBuf, &'static str)> {
+    let brains = brain_dirs();
     let mut cands: Vec<(f64, PathBuf, &'static str)> = Vec::new();
-    for (surf, bdir) in &brains {
+    for (surf_fallback, bdir) in &brains {
         if let Ok(rd) = fs::read_dir(bdir) {
             for ent in rd.flatten() {
                 let tp = ent.path().join(".system_generated/logs/transcript.jsonl");
                 if let Ok(md) = fs::metadata(&tp) {
-                    let mt = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                    let mt = md
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    let surf = detect_surface_from_path(&tp, surf_fallback);
                     cands.push((mt, tp, surf));
                 }
             }
         }
     }
     cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    cands
+}
+
+struct SurfaceIndexCache {
+    refreshed_at: Instant,
+    ide_ids: Vec<String>,
+    cli_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Neon24hStats {
+    neon_share_24h_pct: f64,
+    ide_turns: u64,
+    ide_neon_pct: f64,
+    cli_turns: u64,
+    cli_neon_pct: f64,
+}
+
+fn list_dir_names(dir: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .collect()
+}
+
+fn get_surface_ids(cache: &Mutex<Option<SurfaceIndexCache>>) -> (Vec<String>, Vec<String>) {
+    if let Ok(g) = cache.lock() {
+        if let Some(ref entry) = *g {
+            if entry.refreshed_at.elapsed() < Duration::from_secs(30) {
+                return (entry.ide_ids.clone(), entry.cli_ids.clone());
+            }
+        }
+    }
+    let brains = brain_dirs();
+    let mut ide_ids = Vec::new();
+    let mut cli_ids = Vec::new();
+    for (label, bdir) in &brains {
+        let names = list_dir_names(bdir);
+        let surf = detect_surface_from_path(bdir, label);
+        if surf == "cli" {
+            cli_ids.extend(names);
+        } else {
+            ide_ids.extend(names);
+        }
+    }
+    if let Ok(mut g) = cache.lock() {
+        *g = Some(SurfaceIndexCache {
+            refreshed_at: Instant::now(),
+            ide_ids: ide_ids.clone(),
+            cli_ids: cli_ids.clone(),
+        });
+    }
+    (ide_ids, cli_ids)
+}
+
+fn resolve_row_surface(row: &Value, ide_ids: &[String], cli_ids: &[String]) -> &'static str {
+    if let Some(s) = row.get("surface").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let sl = s.to_lowercase();
+        if sl == "cli" || sl.contains("antigravity-cli") {
+            return "cli";
+        }
+        if sl == "ide" || sl == "app" || sl.contains("antigravity-ide") || sl.contains("antigravity/brain") {
+            return "ide";
+        }
+    }
+    if let Some(cid) = row.get("conv_id").and_then(|x| x.as_str()).map(str::trim).filter(|s| s.len() >= 4) {
+        if cli_ids.iter().any(|id| id.starts_with(cid) || cid.starts_with(id.as_str())) {
+            return "cli";
+        }
+        if ide_ids.iter().any(|id| id.starts_with(cid) || cid.starts_with(id.as_str())) {
+            return "ide";
+        }
+    }
+    "unknown"
+}
+
+fn compute_neon_24h_stats(rows: &[Value], now_epoch: f64, ide_ids: &[String], cli_ids: &[String]) -> Neon24hStats {
+    let cutoff = now_epoch - 86_400.0;
+    let mut tot_turns = 0u64;
+    let mut tot_neon = 0u64;
+    let mut ide_turns = 0u64;
+    let mut ide_neon = 0u64;
+    let mut cli_turns = 0u64;
+    let mut cli_neon = 0u64;
+
+    for r in rows {
+        if r.get("event").and_then(|x| x.as_str()).unwrap_or("stop") != "stop" {
+            continue;
+        }
+        let Some(ep) = r
+            .get("ts_epoch")
+            .and_then(|x| x.as_f64())
+            .or_else(|| r.get("ts").and_then(|x| x.as_str()).and_then(parse_iso_epoch))
+        else {
+            continue;
+        };
+        if ep < cutoff {
+            continue;
+        }
+        let model = r.get("model").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if model.is_empty() {
+            continue;
+        }
+        let turns = r
+            .get("sampled_turns")
+            .or_else(|| r.get("turns"))
+            .and_then(|x| x.as_u64())
+            .filter(|&n| n > 0)
+            .unwrap_or(1);
+        let is_neon = model.to_lowercase().contains("neon");
+        tot_turns += turns;
+        if is_neon {
+            tot_neon += turns;
+        }
+        match resolve_row_surface(r, ide_ids, cli_ids) {
+            "cli" => {
+                cli_turns += turns;
+                if is_neon {
+                    cli_neon += turns;
+                }
+            }
+            "ide" => {
+                ide_turns += turns;
+                if is_neon {
+                    ide_neon += turns;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let pct = |num: u64, den: u64| -> f64 {
+        if den == 0 {
+            0.0
+        } else {
+            round1(100.0 * num as f64 / den as f64)
+        }
+    };
+
+    Neon24hStats {
+        neon_share_24h_pct: pct(tot_neon, tot_turns),
+        ide_turns,
+        ide_neon_pct: pct(ide_neon, ide_turns),
+        cli_turns,
+        cli_neon_pct: pct(cli_neon, cli_turns),
+    }
+}
+
+fn load_neon_24h_stats(surface_cache: &Mutex<Option<SurfaceIndexCache>>) -> Neon24hStats {
+    let rows = read_jsonl_tail_bounded(&telemetry_path(), 524_288, 2000);
+    let (ide_ids, cli_ids) = get_surface_ids(surface_cache);
+    compute_neon_24h_stats(&rows, now_epoch_f64(), &ide_ids, &cli_ids)
+}
+
+fn find_crystal_path_for_conv(conv_id: &str) -> Value {
+    if conv_id.is_empty() {
+        return Value::Null;
+    }
+    let d = handoff_cache_dir();
+    let Ok(rd) = fs::read_dir(&d) else {
+        return Value::Null;
+    };
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Some(nm) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !(nm.starts_with("latest_") && nm.ends_with(".md") && p.is_file()) {
+            continue;
+        }
+        let cid = nm.trim_start_matches("latest_").trim_end_matches(".md");
+        if cid.len() < 6 {
+            continue;
+        }
+        if cid == conv_id || conv_id.starts_with(cid) || cid.starts_with(conv_id) {
+            let mt = ent.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+            if best.as_ref().map(|(bm, _)| mt > *bm).unwrap_or(true) {
+                best = Some((mt, p));
+            }
+        }
+    }
+    match best {
+        Some((_, p)) => Value::String(redact_home(&p.to_string_lossy())),
+        None => Value::Null,
+    }
+}
+
+fn maybe_write_vitals_file_at(path: &Path, vitals: &Value, write_lock: &Mutex<()>) {
+    let _g = write_lock.lock();
+    let stale = match fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(mt) => mt.elapsed().map(|d| d > Duration::from_secs(5)).unwrap_or(true),
+        Err(_) => true,
+    };
+    if !stale {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_file_name(format!(".vitals.json.tmp.{}", std::process::id()));
+    if let Ok(body) = serde_json::to_string_pretty(vitals) {
+        if fs::write(&tmp, format!("{body}\n")).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn build_vitals_payload(shared: &AppShared, conv_filter: Option<&str>) -> Value {
+    let now_ts = now_epoch_f64();
+    let cands = scan_brain_transcripts();
+    let chosen = if let Some(cf) = conv_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        cands.iter().find(|(_, tp, _)| {
+            tp.parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .map(|cid| cid == cf || cid.starts_with(cf))
+                .unwrap_or(false)
+        })
+    } else {
+        cands.first()
+    };
+
+    let neon_24h = load_neon_24h_stats(&shared.surface_index);
+    let budget_hard: u64 = env::var("WM_UNCACHED_BUDGET_HARD")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3_000_000);
+
+    let vitals = if let Some((_, tp, surf)) = chosen {
+        let act = parse_transcript_fast(tp, surf, &shared.tx_cache);
+        let is_neon = act.model.to_lowercase().contains("neon");
+        let warn_tok: u64 = if is_neon { 100_000 } else { 120_000 };
+        let cliff_tok: u64 = if is_neon { 120_000 } else { 200_000 };
+        let idle_sec = (now_ts - act.last_turn_epoch).max(0.0) as i64;
+        let ttl_remaining_sec = 300i64.saturating_sub(idle_sec).max(0) as u64;
+        let ttl_state = vitals_ttl_state(idle_sec);
+        let budget_pct = round1((100.0 * act.tot_uncached as f64 / budget_hard.max(1) as f64).min(100.0));
+        let (regime, recommended_action) = classify_regime(
+            is_neon,
+            act.last_ctx,
+            budget_pct,
+            act.flips,
+            neon_24h.neon_share_24h_pct,
+        );
+        let cache_hit_pct = if act.last_hit_pct > 0.0 {
+            act.last_hit_pct
+        } else {
+            act.avg_hit_pct
+        };
+        let crystal_path = match find_crystal_path_for_conv(&act.conv_id) {
+            Value::String(s) => Value::String(s),
+            _ => Value::String(String::new()),
+        };
+        json!({
+            "schema": "lakshmi-vitals/1.0",
+            "ts_epoch": now_ts as u64,
+            "surface": act.surface,
+            "conv_id": act.conv_id,
+            "model": if act.model.is_empty() { "unknown" } else { &act.model },
+            "regime": regime,
+            "ctx_tok": act.last_ctx,
+            "warn_tok": warn_tok,
+            "cliff_tok": cliff_tok,
+            "long_ctx_200k": act.last_ctx >= 200_000,
+            "cache_hit_pct": cache_hit_pct,
+            "ttl_remaining_sec": ttl_remaining_sec,
+            "ttl_state": ttl_state,
+            "model_flips": act.flips,
+            "flip_locked": act.last_ctx >= 80_000 || act.flips >= 2,
+            "uncached_session": act.tot_uncached,
+            "neon_share_24h_pct": neon_24h.neon_share_24h_pct,
+            "ide_vs_cli_24h": {
+                "ide_turns": neon_24h.ide_turns,
+                "ide_neon_pct": neon_24h.ide_neon_pct,
+                "cli_turns": neon_24h.cli_turns,
+                "cli_neon_pct": neon_24h.cli_neon_pct,
+            },
+            "recommended_action": recommended_action,
+            "crystal_path": crystal_path,
+        })
+    } else {
+        let (regime, recommended_action) = classify_regime(false, 0, 0.0, 0, neon_24h.neon_share_24h_pct);
+        json!({
+            "schema": "lakshmi-vitals/1.0",
+            "ts_epoch": now_ts as u64,
+            "surface": "app",
+            "conv_id": conv_filter.unwrap_or(""),
+            "model": "unknown",
+            "regime": regime,
+            "ctx_tok": 0,
+            "warn_tok": 120_000,
+            "cliff_tok": 200_000,
+            "long_ctx_200k": false,
+            "cache_hit_pct": 0.0,
+            "ttl_remaining_sec": 0,
+            "ttl_state": "cold",
+            "model_flips": 0,
+            "flip_locked": false,
+            "uncached_session": 0,
+            "neon_share_24h_pct": neon_24h.neon_share_24h_pct,
+            "ide_vs_cli_24h": {
+                "ide_turns": neon_24h.ide_turns,
+                "ide_neon_pct": neon_24h.ide_neon_pct,
+                "cli_turns": neon_24h.cli_turns,
+                "cli_neon_pct": neon_24h.cli_neon_pct,
+            },
+            "recommended_action": recommended_action,
+            "crystal_path": Value::Null,
+        })
+    };
+
+    if conv_filter.is_none() {
+        maybe_write_vitals_file_at(&vitals_cache_path(), &vitals, &shared.vitals_write_lock);
+    }
+    vitals
+}
+
+fn collect_live_cockpit(tx_cache: &Mutex<TxCache>) -> Value {
+    let now_ts = now_epoch_f64();
+    let cands = scan_brain_transcripts();
     if cands.is_empty() {
         return json!({"active": null, "workers": [], "spool": spool_status()});
     }
@@ -872,6 +1355,8 @@ struct AppShared {
     cua_cond: Condvar,
     ledger_lock: Mutex<()>,
     tx_cache: Mutex<TxCache>,
+    surface_index: Mutex<Option<SurfaceIndexCache>>,
+    vitals_write_lock: Mutex<()>,
 }
 
 fn canonical_json(v: &Value) -> String {
@@ -1031,6 +1516,8 @@ fn build_status_payload(shared: &AppShared) -> Value {
     let fast_ms: u64 = fast_rows.iter().map(|r| r.get("wall_ms").and_then(|x| x.as_u64()).unwrap_or(0)).sum();
 
     let live_data = collect_live_cockpit(&shared.tx_cache);
+    let vitals_data = build_vitals_payload(shared, None);
+    let gas_beacons = load_gas_beacons(20);
     let cua_snap = shared.cua.lock().map(|g| g.snapshot()).unwrap_or(json!({"ok": true}));
 
     json!({
@@ -1041,6 +1528,8 @@ fn build_status_payload(shared: &AppShared) -> Value {
         "hosts_detected": hosts_detected,
         "grimoire": load_grimoire_summary(),
         "live": live_data,
+        "vitals": vitals_data,
+        "gas_beacons": gas_beacons,
         "spool": live_data.get("spool").cloned().unwrap_or_else(spool_status),
         "telemetry": {
             "sample_stops": stops.len(),
@@ -1081,6 +1570,7 @@ fn webmcp_manifest() -> Value {
         "tools": [
             {"name": "wm_sidecar_status", "method": "GET", "path": "/api/status", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
             {"name": "wm_sidecar_live", "method": "GET", "path": "/api/live", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
+            {"name": "wm_sidecar_vitals", "method": "GET", "path": "/api/vitals", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
             {"name": "wm_sidecar_crystals", "method": "GET", "path": "/api/crystals", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
             {"name": "wm_sidecar_receipts", "method": "GET", "path": "/api/receipts", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
             {"name": "wm_sidecar_verify_receipt", "method": "POST", "path": "/api/receipt", "annotations": {"readOnlyHint": false, "destructiveHint": false}},
@@ -1272,10 +1762,26 @@ fn handle_client(mut stream: TcpStream, shared: Arc<AppShared>) {
             "/api/status" => send_json(&mut stream, 200, &build_status_payload(&shared)),
             "/api/live" => {
                 let mut live = collect_live_cockpit(&shared.tx_cache);
+                let vitals = build_vitals_payload(&shared, None);
+                let gas_beacons = load_gas_beacons(20);
                 if let Some(o) = live.as_object_mut() {
                     o.insert("ok".into(), json!(true));
+                    o.insert("vitals".into(), vitals);
+                    o.insert("gas_beacons".into(), json!(gas_beacons));
                 }
                 send_json(&mut stream, 200, &live);
+            }
+            "/api/vitals" => {
+                let mut conv: Option<String> = None;
+                for kv in query.split('&') {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        if k == "conv" && !v.is_empty() {
+                            conv = Some(v.to_string());
+                        }
+                    }
+                }
+                let vitals = build_vitals_payload(&shared, conv.as_deref());
+                send_json(&mut stream, 200, &vitals);
             }
             "/api/crystals" => send_json(&mut stream, 200, &json!({"ok": true, "crystals": list_crystals(30)})),
             "/api/receipts" => {
@@ -1614,6 +2120,8 @@ fn main() {
         cua_cond: Condvar::new(),
         ledger_lock: Mutex::new(()),
         tx_cache: Mutex::new(HashMap::new()),
+        surface_index: Mutex::new(None),
+        vitals_write_lock: Mutex::new(()),
     });
 
     for conn in listener.incoming() {
@@ -1624,5 +2132,115 @@ fn main() {
             let sh = Arc::clone(&shared);
             thread::spawn(move || handle_client(stream, sh));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_regime_boundaries() {
+        assert_eq!(classify_regime(true, 80_000, 10.0, 0, 40.0), ("nominal", "CONTINUE"));
+        assert_eq!(classify_regime(false, 110_000, 10.0, 0, 64.9), ("nominal", "CONTINUE"));
+
+        // Conserving triggers
+        assert_eq!(classify_regime(true, 100_000, 10.0, 0, 10.0), ("conserving", "BATCH_AND_PIN"));
+        assert_eq!(classify_regime(false, 120_000, 10.0, 0, 10.0), ("conserving", "BATCH_AND_PIN"));
+        assert_eq!(classify_regime(false, 50_000, 10.0, 1, 10.0), ("conserving", "BATCH_AND_PIN"));
+        assert_eq!(classify_regime(false, 50_000, 10.0, 0, 65.0), ("conserving", "BATCH_AND_PIN"));
+
+        // Stressed triggers
+        assert_eq!(classify_regime(true, 120_000, 10.0, 0, 10.0), ("stressed", "WRAP_AND_HANDOFF"));
+        assert_eq!(classify_regime(false, 180_000, 10.0, 0, 10.0), ("stressed", "WRAP_AND_HANDOFF"));
+        assert_eq!(classify_regime(false, 40_000, 10.0, 2, 10.0), ("stressed", "WRAP_AND_HANDOFF"));
+
+        // Critical triggers
+        assert_eq!(classify_regime(true, 200_000, 10.0, 0, 10.0), ("critical", "STOP_AND_RESET"));
+        assert_eq!(classify_regime(false, 200_000, 10.0, 0, 10.0), ("critical", "STOP_AND_RESET"));
+        assert_eq!(classify_regime(false, 50_000, 100.0, 0, 10.0), ("critical", "STOP_AND_RESET"));
+    }
+
+    #[test]
+    fn test_compute_neon_24h_ide_vs_cli() {
+        let now = 1_800_000_000.0;
+        let ide_ids = vec!["ideconv-1111-2222".to_string()];
+        let cli_ids = vec!["cliconv-aaaa-bbbb".to_string()];
+        let rows = vec![
+            // Explicit surface: ide, Neon, 6 turns
+            json!({"ts_epoch": now - 1000.0, "conv_id": "explicit-1", "surface": "ide", "model": "gemini-4-neon-xhigh", "sampled_turns": 6}),
+            // Fallback prefix match: ide, Hydrogen, 4 turns
+            json!({"ts_epoch": now - 2000.0, "conv_id": "ideconv-1111", "model": "gemini-4-hydrogen-high", "sampled_turns": 4}),
+            // Fallback prefix match: cli, Neon, 2 turns
+            json!({"ts_epoch": now - 3000.0, "conv_id": "cliconv-aaaa", "model": "gemini-4-neon-high", "sampled_turns": 2}),
+            // Explicit surface: cli, Hydrogen, 8 turns
+            json!({"ts_epoch": now - 4000.0, "conv_id": "explicit-2", "surface": "cli", "model": "gemini-4-hydrogen-high", "sampled_turns": 8}),
+            // Expired (>24h ago), must be ignored
+            json!({"ts_epoch": now - 90_000.0, "conv_id": "cliconv-aaaa", "surface": "cli", "model": "gemini-4-neon-xhigh", "sampled_turns": 100}),
+        ];
+        let stats = compute_neon_24h_stats(&rows, now, &ide_ids, &cli_ids);
+        // Total 24h: 6+4+2+8 = 20 turns, 8 Neon => 40.0%
+        assert_eq!(stats.neon_share_24h_pct, 40.0);
+        // IDE: 6+4 = 10 turns, 6 Neon => 60.0%
+        assert_eq!(stats.ide_turns, 10);
+        assert_eq!(stats.ide_neon_pct, 60.0);
+        // CLI: 2+8 = 10 turns, 2 Neon => 20.0%
+        assert_eq!(stats.cli_turns, 10);
+        assert_eq!(stats.cli_neon_pct, 20.0);
+    }
+
+    #[test]
+    fn test_parse_gas_beacons_and_tail() {
+        let rows = vec![
+            json!({"schema": "other/1.0", "lane": "ignored", "state": "PASS"}),
+            json!({"schema": "gas-beacon/1.0", "ts": "2026-12-01T14:00:00Z", "lane": "lane-a", "tier": "hydrogen", "model": "gemini-4-hydrogen-high", "state": "running", "uncached_tok": 12500, "wall_sec": 18.44, "merit_score": 0.9123}),
+            json!({"schema": "gas-beacon/1.0", "ts": "2026-12-01T14:01:00Z", "lane": "lane-b", "tier": "local", "model": "tricameral", "state": "PASS", "uncached_tokens": 0, "elapsed_sec": 2.1, "merit": 0.985}),
+            json!({"schema": "gas-beacon/1.0", "ts": "2026-12-01T14:02:00Z", "lane": "lane-c", "tier": "neon", "model": "gemini-4-neon-high", "state": "fail", "uncached_tok": 95000, "wall_sec": 42.0, "merit_score": 0.12}),
+        ];
+        let parsed = parse_gas_beacons(rows);
+        assert_eq!(parsed.len(), 3);
+        // Newest first
+        assert_eq!(parsed[0]["lane"], "lane-c");
+        assert_eq!(parsed[0]["state"], "FAIL");
+        assert_eq!(parsed[0]["uncached_tok"], 95000);
+        assert_eq!(parsed[1]["lane"], "lane-b");
+        assert_eq!(parsed[1]["state"], "PASS");
+        assert_eq!(parsed[1]["wall_sec"], 2.1);
+        assert_eq!(parsed[1]["merit_score"], 0.985);
+        assert_eq!(parsed[2]["lane"], "lane-a");
+        assert_eq!(parsed[2]["state"], "RUNNING");
+        assert_eq!(parsed[2]["merit_score"], 0.912);
+    }
+
+    #[test]
+    fn test_surface_detection_and_ttl_and_atomic_vitals() {
+        assert_eq!(detect_surface_from_path(Path::new("/home/lucas/.gemini/antigravity-cli/brain/abc/t.jsonl"), "app"), "cli");
+        assert_eq!(detect_surface_from_path(Path::new("/home/lucas/.gemini/antigravity-ide/brain/abc/t.jsonl"), "app"), "ide");
+        assert_eq!(detect_surface_from_path(Path::new("/home/lucas/.gemini/antigravity/brain/abc/t.jsonl"), "app"), "ide");
+        assert_eq!(detect_surface_from_path(Path::new("/tmp/custom/brain/abc/t.jsonl"), "app"), "app");
+
+        assert_eq!(vitals_ttl_state(0), "warm");
+        assert_eq!(vitals_ttl_state(60), "warm");
+        assert_eq!(vitals_ttl_state(61), "cooling");
+        assert_eq!(vitals_ttl_state(240), "cooling");
+        assert_eq!(vitals_ttl_state(241), "expiring");
+        assert_eq!(vitals_ttl_state(300), "cold");
+
+        let tmp_dir = env::temp_dir().join(format!("wm_sidecar_test_{}", std::process::id()));
+        let vp = tmp_dir.join("vitals.json");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let lock = Mutex::new(());
+        let sample = json!({"schema": "lakshmi-vitals/1.0", "regime": "nominal", "ctx_tok": 42000});
+        maybe_write_vitals_file_at(&vp, &sample, &lock);
+        let raw = fs::read_to_string(&vp).expect("vitals.json written");
+        let parsed: Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(parsed["schema"], "lakshmi-vitals/1.0");
+        assert_eq!(parsed["ctx_tok"], 42000);
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        // Verify webmcp manifest registers wm_sidecar_vitals
+        let wm = webmcp_manifest();
+        let tools = wm["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "wm_sidecar_vitals" && t["path"] == "/api/vitals"));
     }
 }

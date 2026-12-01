@@ -29,6 +29,94 @@ HANDOFF_CACHE_DIR = Path(
 _CONV_ID_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_-]")
 
 
+def _detect_surface(transcript_path: str) -> str:
+    s = str(transcript_path or "").replace("\\", "/")
+    if "antigravity-cli" in s:
+        return "cli"
+    if "antigravity-ide" in s or ".gemini/antigravity/" in s:
+        return "ide"
+    return "unknown"
+
+
+def _classify_regime(
+    last_ctx: int,
+    is_neon: bool,
+    model_flips: int,
+    session_uncached: int,
+    budget_warn: int,
+) -> tuple[str, str]:
+    budget_hit = budget_warn > 0 and session_uncached >= budget_warn
+    if last_ctx >= 200_000 or budget_hit:
+        return "critical", "STOP_AND_RESET"
+    if (is_neon and last_ctx >= 120_000) or (not is_neon and last_ctx >= 180_000) or model_flips >= 2:
+        return "stressed", "WRAP_AND_HANDOFF"
+    if (is_neon and last_ctx >= 100_000) or (not is_neon and last_ctx >= 120_000) or model_flips == 1:
+        return "conserving", "BATCH_AND_PIN"
+    return "nominal", "CONTINUE"
+
+
+def _write_json_atomic(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(obj, fh)
+    os.replace(tmp, path)
+
+
+def _write_vitals(
+    payload: dict,
+    stats: dict,
+    surface: str,
+    regime: str,
+    recommended_action: str,
+    now: float,
+    last_ts_epoch: float | None,
+) -> None:
+    raw_conv = str(payload.get("conversationId") or "default")
+    san = _CONV_ID_SANITIZE_RE.sub("", raw_conv)[:20] or "default"
+    cache_dir = Path(os.environ.get("WM_HANDOFF_CACHE_DIR") or str(HANDOFF_CACHE_DIR))
+    crystal_path = cache_dir / f"latest_{san}.md"
+    model = str(stats.get("model") or "")
+    is_neon = "neon" in model.lower()
+    last_ctx = int(stats.get("last_ctx") or 0)
+    flips = int(stats.get("model_flips") or 0)
+    now_epoch = int(now)
+    if last_ts_epoch is None:
+        ttl_rem = 300
+    else:
+        ttl_rem = max(0, 300 - max(0, now_epoch - int(last_ts_epoch)))
+    if ttl_rem >= 240:
+        ttl_state = "warm"
+    elif ttl_rem >= 60:
+        ttl_state = "cooling"
+    elif ttl_rem > 0:
+        ttl_state = "expiring"
+    else:
+        ttl_state = "cold"
+    vitals = {
+        "schema": "lakshmi-vitals/1.0",
+        "ts_epoch": now_epoch,
+        "surface": "cli" if surface == "cli" else "ide",
+        "conv_id": raw_conv,
+        "model": model,
+        "regime": regime,
+        "ctx_tok": last_ctx,
+        "warn_tok": 100_000 if is_neon else 120_000,
+        "cliff_tok": 120_000 if is_neon else 200_000,
+        "long_ctx_200k": last_ctx >= 200_000,
+        "cache_hit_pct": round(float(stats.get("last_hit_pct") or 0.0), 1),
+        "ttl_remaining_sec": ttl_rem,
+        "ttl_state": ttl_state,
+        "model_flips": flips,
+        "flip_locked": flips >= 2,
+        "uncached_session": int(stats.get("session_uncached") or 0),
+        "recommended_action": recommended_action,
+        "crystal_path": str(crystal_path) if crystal_path.is_file() else "",
+    }
+    _write_json_atomic(cache_dir / f"vitals_{san}.json", vitals)
+    _write_json_atomic(cache_dir / "vitals.json", vitals)
+
+
 def summarize_tail(transcript_path):
     p = Path(transcript_path)
     if not p.is_file():
@@ -114,6 +202,7 @@ def summarize_tail(transcript_path):
         "gaps_30s": gaps_30s,
         "compactions": compactions,
         "spills": spills,
+        "_last_ts_epoch": prev_ts.timestamp() if prev_ts is not None else None,
     }
 
 
@@ -273,12 +362,24 @@ def main():
         stats = summarize_tail(tp) if tp else None
         if stats:
             now = time.time()
+            last_ts_epoch = stats.pop("_last_ts_epoch", None)
+            surface = _detect_surface(tp)
             is_neon = "neon" in str(stats.get("model") or "").lower()
             last_ctx = int(stats.get("last_ctx") or 0)
+            flips = int(stats.get("model_flips") or 0)
+            try:
+                budget_warn = int(os.environ.get("WM_UNCACHED_BUDGET_WARN") or "0")
+            except Exception:
+                budget_warn = 0
+            regime, recommended_action = _classify_regime(
+                last_ctx, is_neon, flips, int(stats.get("session_uncached") or 0), budget_warn
+            )
             rec = {
                 "ts": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
                 "ts_epoch": int(now),
                 "conv_id": str(payload.get("conversationId") or "")[:16],
+                "surface": surface,
+                "regime": regime,
                 "reason": str(payload.get("terminationReason") or ""),
                 "cwd": str(payload.get("cwd") or ""),
                 **stats,
@@ -291,6 +392,10 @@ def main():
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             try:
                 _maybe_auto_crystal(payload, stats, now)
+            except Exception:
+                pass
+            try:
+                _write_vitals(payload, stats, surface, regime, recommended_action, now, last_ts_epoch)
             except Exception:
                 pass
     except Exception:

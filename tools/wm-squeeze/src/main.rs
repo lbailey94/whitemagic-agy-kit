@@ -1138,10 +1138,16 @@ struct HudState {
     last_cold_inv: i64,
     flip_count: u64,
     flip_unc_total: u64,
+    last_regime: String,
+    pulsed_regimes: String,
 }
 
 fn load_hud_state(sf: &Path) -> HudState {
-    let mut st = HudState { last_cold_inv: -99, ..Default::default() };
+    let mut st = HudState {
+        last_cold_inv: -99,
+        last_regime: "nominal".to_string(),
+        ..Default::default()
+    };
     let Ok(txt) = fs::read_to_string(sf) else { return st };
     let fields = extract_top_level_fields(
         &txt,
@@ -1157,6 +1163,8 @@ fn load_hud_state(sf: &Path) -> HudState {
             "last_cold_inv",
             "flip_count",
             "flip_unc_total",
+            "last_regime",
+            "pulsed_regimes",
         ],
     );
     if let Some(v) = fields.get("path") { st.path = v.clone(); }
@@ -1170,12 +1178,33 @@ fn load_hud_state(sf: &Path) -> HudState {
     if let Some(v) = fields.get("last_cold_inv") { st.last_cold_inv = v.parse().unwrap_or(-99); }
     if let Some(v) = fields.get("flip_count") { st.flip_count = v.parse().unwrap_or(0); }
     if let Some(v) = fields.get("flip_unc_total") { st.flip_unc_total = v.parse().unwrap_or(0); }
+    if let Some(v) = fields.get("last_regime") {
+        if !v.is_empty() {
+            st.last_regime = v.clone();
+        }
+    }
+    if let Some(v) = fields.get("pulsed_regimes") { st.pulsed_regimes = v.clone(); }
     st
+}
+
+fn write_atomic_str(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file.json");
+    let tmp = path.with_file_name(format!(".{}.tmp.{}", name, std::process::id()));
+    if fs::write(&tmp, body.as_bytes()).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 fn save_hud_state(sf: &Path, st: &HudState) {
     let body = format!(
-        "{{\"path\":\"{}\",\"sz\":{},\"mtime_ns\":{},\"epoch\":{},\"warned_120k\":{},\"warned_200k\":{},\"warned_budget\":{},\"last_flip_step\":\"{}\",\"last_cold_inv\":{},\"flip_count\":{},\"flip_unc_total\":{}}}",
+        "{{\"path\":\"{}\",\"sz\":{},\"mtime_ns\":{},\"epoch\":{},\"warned_120k\":{},\"warned_200k\":{},\"warned_budget\":{},\"last_flip_step\":\"{}\",\"last_cold_inv\":{},\"flip_count\":{},\"flip_unc_total\":{},\"last_regime\":\"{}\",\"pulsed_regimes\":\"{}\"}}",
         json_escape(&st.path),
         st.sz,
         st.mtime_ns,
@@ -1186,20 +1215,82 @@ fn save_hud_state(sf: &Path, st: &HudState) {
         json_escape(&st.last_flip_step),
         st.last_cold_inv,
         st.flip_count,
-        st.flip_unc_total
+        st.flip_unc_total,
+        json_escape(&st.last_regime),
+        json_escape(&st.pulsed_regimes)
     );
-    if let Some(parent) = sf.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let name = sf.file_name().and_then(|s| s.to_str()).unwrap_or("hud.json");
-    let tmp = sf.with_file_name(format!(".{}.tmp.{}", name, std::process::id()));
-    if fs::write(&tmp, body.as_bytes()).is_ok() {
-        if fs::rename(&tmp, sf).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+    write_atomic_str(sf, &body);
+}
+
+fn classify_regime(
+    cur_ctx: u64,
+    is_neon: bool,
+    flip_count: u64,
+    tail_uncached: u64,
+    budget_warn: u64,
+) -> (&'static str, &'static str) {
+    let budget_hit = budget_warn > 0 && tail_uncached >= budget_warn;
+    if cur_ctx >= 200_000 || budget_hit {
+        ("critical", "STOP_AND_RESET")
+    } else if (is_neon && cur_ctx >= 120_000) || (!is_neon && cur_ctx >= 180_000) || flip_count >= 2 {
+        ("stressed", "WRAP_AND_HANDOFF")
+    } else if (is_neon && cur_ctx >= 100_000) || (!is_neon && cur_ctx >= 120_000) || flip_count == 1 {
+        ("conserving", "BATCH_AND_PIN")
     } else {
-        let _ = fs::remove_file(&tmp);
+        ("nominal", "CONTINUE")
     }
+}
+
+fn compute_ttl(t_last: Option<i64>, now_epoch: i64) -> (i64, &'static str) {
+    let rem = match t_last {
+        None => 300,
+        Some(ts) => {
+            let age = (now_epoch - ts).max(0);
+            (300 - age).max(0)
+        }
+    };
+    let state = if rem >= 240 {
+        "warm"
+    } else if rem >= 60 {
+        "cooling"
+    } else if rem > 0 {
+        "expiring"
+    } else {
+        "cold"
+    };
+    (rem, state)
+}
+
+fn format_mini_bar(
+    cur_ctx: u64,
+    cliff_thresh: u64,
+    hit_pct: f64,
+    ttl_rem: i64,
+    flip_count: u64,
+    regime: &str,
+    is_cli: bool,
+) -> String {
+    let denom = cliff_thresh.max(1);
+    let filled = (((cur_ctx as u128) * 10 + (denom as u128) / 2) / (denom as u128)).min(10) as usize;
+    let mut bar = String::with_capacity(30);
+    for _ in 0..filled {
+        bar.push('▓');
+    }
+    for _ in 0..(10 - filled) {
+        bar.push('░');
+    }
+    let ctx_k = (cur_ctx + 500) / 1000;
+    let cliff_k = (cliff_thresh + 500) / 1000;
+    let hit_i = (hit_pct + 0.5).floor() as u64;
+    let cockpit = if is_cli {
+        ""
+    } else {
+        " · [Open Cockpit](sidecar://whitemagic-agy-kit/wm-sidecar/)"
+    };
+    format!(
+        "Lakshmi `{}` `[{}]` `{}k/{}k` | `hit {}%` | `ttl {}s` | `flips {}`{}",
+        regime, bar, ctx_k, cliff_k, hit_i, ttl_rem, flip_count, cockpit
+    )
 }
 
 struct PlannerTail {
@@ -1358,9 +1449,12 @@ fn run_hud() {
         state.warned_budget = false;
         state.flip_count = 0;
         state.flip_unc_total = 0;
+        state.last_regime = "nominal".to_string();
+        state.pulsed_regimes.clear();
     } else if cur_ctx < reset_thresh {
         state.warned_120k = false;
         state.warned_200k = false;
+        state.pulsed_regimes.clear();
     }
     state.epoch = state.epoch.max(checkpoints);
 
@@ -1487,16 +1581,104 @@ fn run_hud() {
         state.warned_budget = true;
     }
 
+    // 4. Lakshmi homeostatic regime classification + atomic vitals write
+    let now_epoch = now_secs() as i64;
+    let flip_count_cur = state.flip_count;
+    let (regime, recommended_action) = classify_regime(
+        cur_ctx,
+        is_neon,
+        flip_count_cur,
+        tail_uncached,
+        budget_warn,
+    );
+    let (ttl_rem, ttl_state) = compute_ttl(last_pr.ts_secs, now_epoch);
+    let surface = if is_cli { "cli" } else { "ide" };
+    let crystal_str = if crystal_path.is_file() {
+        crystal_path.to_string_lossy().into_owned()
+    } else {
+        String::new()
+    };
+    let vitals_json = format!(
+        "{{\"schema\":\"lakshmi-vitals/1.0\",\"ts_epoch\":{},\"surface\":\"{}\",\"conv_id\":\"{}\",\"model\":\"{}\",\"regime\":\"{}\",\"ctx_tok\":{},\"warn_tok\":{},\"cliff_tok\":{},\"long_ctx_200k\":{},\"cache_hit_pct\":{:.1},\"ttl_remaining_sec\":{},\"ttl_state\":\"{}\",\"model_flips\":{},\"flip_locked\":{},\"uncached_session\":{},\"recommended_action\":\"{}\",\"crystal_path\":\"{}\"}}",
+        now_epoch,
+        surface,
+        json_escape(conv_id),
+        json_escape(cur_model),
+        regime,
+        cur_ctx,
+        warn_thresh,
+        cliff_thresh,
+        if cur_ctx >= 200_000 { "true" } else { "false" },
+        hit_pct,
+        ttl_rem,
+        ttl_state,
+        flip_count_cur,
+        if flip_count_cur >= 2 { "true" } else { "false" },
+        tail_uncached,
+        recommended_action,
+        json_escape(&crystal_str)
+    );
+    write_atomic_str(&handoff_dir.join(format!("vitals_{}.json", san)), &vitals_json);
+    write_atomic_str(&handoff_dir.join("vitals.json"), &vitals_json);
+
+    // 5. Cache-safe AI interoception pulse (only on regime transition, once per regime per epoch, never on nominal)
+    let prev_regime = if state.last_regime.is_empty() {
+        "nominal".to_string()
+    } else {
+        state.last_regime.clone()
+    };
+    let mut pulsed_list: Vec<String> = state
+        .pulsed_regimes
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    let pulse_env = env::var("WM_LAKSHMI_AI_PULSE").ok();
+    let pulse_eligible = match pulse_env.as_deref() {
+        Some("0") => false,
+        Some("1") => matches!(regime, "conserving" | "stressed" | "critical"),
+        _ => matches!(regime, "stressed" | "critical"),
+    };
+    let mut ai_pulse = String::new();
+    if pulse_eligible && regime != prev_regime && !pulsed_list.iter().any(|r| r == regime) {
+        let ctx_k = (cur_ctx + 500) / 1000;
+        let hit_i = (hit_pct + 0.5).floor() as u64;
+        ai_pulse = format!(
+            "[lakshmi:{} ctx={}k hit={}% ttl={}s action={}]",
+            regime, ctx_k, hit_i, ttl_rem, recommended_action
+        );
+        pulsed_list.push(regime.to_string());
+        pulsed_list.sort();
+        pulsed_list.dedup();
+        state.pulsed_regimes = pulsed_list.join(",");
+    }
+    state.last_regime = regime.to_string();
+
     save_hud_state(&sf, &state);
 
-    if alerts.is_empty() {
-        println!("{{}}");
-    } else {
+    if !alerts.is_empty() {
+        alerts.push(format_mini_bar(
+            cur_ctx,
+            cliff_thresh,
+            hit_pct,
+            ttl_rem,
+            flip_count_cur,
+            regime,
+            is_cli,
+        ));
         let md = format!("> {}", alerts.join("\n> "));
         println!(
-            "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"\",\"metadata\":{{\"user_markdown\":\"{}\"}}}}}}],\"terminationBehavior\":\"\"}}",
+            "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"{}\",\"metadata\":{{\"user_markdown\":\"{}\"}}}}}}],\"terminationBehavior\":\"\"}}",
+            json_escape(&ai_pulse),
             json_escape(&md)
         );
+    } else if !ai_pulse.is_empty() {
+        println!(
+            "{{\"injectSteps\":[{{\"systemMessage\":{{\"systemMessage\":\"{}\",\"metadata\":{{}}}}}}],\"terminationBehavior\":\"\"}}",
+            json_escape(&ai_pulse)
+        );
+    } else {
+        println!("{{}}");
     }
 }
 
@@ -3042,7 +3224,7 @@ fn handle_read_file_rs(args: &HashMap<String, String>, transcript: &str, conv_id
         } else {
             None
         };
-        let mut compact_lim = if wide_lines { 50i64 } else { 150i64 };
+        let mut compact_lim = if wide_lines { 50i64 } else { 80i64 };
         if let Some((_, g_clamp, g_wide)) = g_limits {
             compact_lim = compact_lim.min(if wide_lines { g_wide as i64 } else { g_clamp as i64 });
         }
@@ -3050,7 +3232,9 @@ fn handle_read_file_rs(args: &HashMap<String, String>, transcript: &str, conv_id
 
         if !already_compact {
             cur_ctx = pretool_latest_model_and_ctx(transcript).1;
-            let (mut max_span, mut clamp_trigger) = if cur_ctx >= 160_000 {
+            let (mut max_span, mut clamp_trigger) = if cur_ctx >= 200_000 {
+                (80i64, 120i64)
+            } else if cur_ctx >= 160_000 {
                 (100i64, 150i64)
             } else if cur_ctx >= 120_000 {
                 (150i64, 200i64)
@@ -4500,7 +4684,7 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
         extract_top_level_fields(
             args_raw,
             &[
-                "CommandLine", "command", "verify", "commands",
+                "CommandLine", "command", "verify", "commands", "WaitMsBeforeAsync",
                 "Path", "path", "StartLine", "EndLine", "ByteOffset",
                 "edits", "Action", "TaskId", "token_budget", "limit",
                 "max_content_bytes", "markdown_only", "format",
@@ -4592,6 +4776,24 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
     // 2. run_command compression or compound delegation
     if tool_name == "run_command" {
         if let Some(cmd_line) = args.get("CommandLine").filter(|s| !s.is_empty()) {
+            let wait_ms = args
+                .get("WaitMsBeforeAsync")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            if wait_ms >= 8000 {
+                let low_cmd = cmd_line.to_ascii_lowercase();
+                let is_long_wait = low_cmd.contains("sleep ")
+                    || low_cmd.contains("cargo build --release")
+                    || low_cmd.contains("pytest")
+                    || low_cmd.contains("npm run build")
+                    || low_cmd.contains("watch ")
+                    || low_cmd.contains("tail -f")
+                    || low_cmd.contains("colab");
+                if is_long_wait && pretool_latest_model_and_ctx(transcript).1 >= 120_000 {
+                    run_py_fallback(fallback_py, &stdin_buf);
+                    return;
+                }
+            }
             match classify_run_command_rs(cmd_line) {
                 SimpleCmdOutcome::Rewrite(rewritten) => {
                     println!("{{\"decision\":\"allow\",\"overwrite\":{{\"CommandLine\":\"{}\"}}}}", json_escape(&rewritten));
@@ -4640,6 +4842,10 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
             | "mcp_firecrawl_firecrawl_scrape"
     ) {
         handle_whitemagic_mcp_rs(tool_name, &args);
+        return;
+    }
+    if matches!(tool_name, "webview_browser" | "update_steps") {
+        run_py_fallback(fallback_py, &stdin_buf);
         return;
     }
 
@@ -4842,4 +5048,42 @@ fn main() {
         println!("{}", squeezed);
     }
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lakshmi_classify_regime() {
+        assert_eq!(classify_regime(80_000, false, 0, 10_000, 0), ("nominal", "CONTINUE"));
+        assert_eq!(classify_regime(125_000, false, 0, 10_000, 0), ("conserving", "BATCH_AND_PIN"));
+        assert_eq!(classify_regime(105_000, true, 0, 10_000, 0), ("conserving", "BATCH_AND_PIN"));
+        assert_eq!(classify_regime(90_000, false, 1, 10_000, 0), ("conserving", "BATCH_AND_PIN"));
+        assert_eq!(classify_regime(125_000, true, 0, 10_000, 0), ("stressed", "WRAP_AND_HANDOFF"));
+        assert_eq!(classify_regime(185_000, false, 0, 10_000, 0), ("stressed", "WRAP_AND_HANDOFF"));
+        assert_eq!(classify_regime(90_000, false, 2, 10_000, 0), ("stressed", "WRAP_AND_HANDOFF"));
+        assert_eq!(classify_regime(200_000, false, 0, 10_000, 0), ("critical", "STOP_AND_RESET"));
+        assert_eq!(classify_regime(50_000, false, 0, 200_000, 200_000), ("critical", "STOP_AND_RESET"));
+    }
+
+    #[test]
+    fn test_lakshmi_compute_ttl_and_mini_bar() {
+        assert_eq!(compute_ttl(None, 1000), (300, "warm"));
+        assert_eq!(compute_ttl(Some(970), 1000), (270, "warm"));
+        assert_eq!(compute_ttl(Some(895), 1000), (195, "cooling"));
+        assert_eq!(compute_ttl(Some(720), 1000), (20, "expiring"));
+        assert_eq!(compute_ttl(Some(500), 1000), (0, "cold"));
+
+        let bar_ide = format_mini_bar(125_000, 200_000, 92.4, 195, 0, "conserving", false);
+        assert!(bar_ide.contains("[▓▓▓▓▓▓░░░░]"));
+        assert!(bar_ide.contains("125k/200k"));
+        assert!(bar_ide.contains("hit 92%"));
+        assert!(bar_ide.contains("ttl 195s"));
+        assert!(bar_ide.contains("sidecar://whitemagic-agy-kit/wm-sidecar/"));
+
+        let bar_cli = format_mini_bar(125_000, 120_000, 93.0, 300, 2, "stressed", true);
+        assert!(bar_cli.contains("[▓▓▓▓▓▓▓▓▓▓]"));
+        assert!(!bar_cli.contains("sidecar://"));
+    }
 }

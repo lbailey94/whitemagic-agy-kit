@@ -451,7 +451,7 @@ fi
 fi # end HAS_AGY plugin install
 
 echo "=== 5. Installing portable CLI tools & model manifest ==="
-for tool in wm-sim agy-bench agy-mode agy-token-audit wm-local-digest wm-dream wm-handoff wm-reset wm-cpr-bridge wm-models wm-huginn wm-muninn wm-tricameral wm-tricameral-mcp wm-grok-swarm wm-grok-fleet wm-grok-mcp wm-vps wm-triage; do
+for tool in wm-sim agy-bench agy-mode agy-token-audit wm-local-digest wm-dream wm-handoff wm-reset wm-cpr-bridge wm-models wm-huginn wm-muninn wm-tricameral wm-tricameral-mcp wm-grok-swarm wm-grok-fleet wm-grok-mcp wm-vps wm-triage wm-page-to-spec; do
     if [ "$tool" = "wm-sim" ] && [ "${BUILT_RUST_SIM:-0}" -eq 1 ]; then
         continue
     fi

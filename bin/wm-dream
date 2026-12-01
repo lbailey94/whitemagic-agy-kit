@@ -126,6 +126,47 @@ def main():
     hits = [float(r["last_hit_pct"]) for r in stop_rows if r.get("last_hit_pct") is not None]
     avg_hit = (sum(hits) / len(hits)) if hits else None
 
+    def _surf_seg(rows):
+        n = len(rows)
+        if n == 0:
+            return "0"
+        h_vals = [float(r["last_hit_pct"]) for r in rows if r.get("last_hit_pct") is not None]
+        h_s = f"{sum(h_vals)/len(h_vals):.0f}%h" if h_vals else "n/a"
+        neon_n = sum(1 for r in rows if "neon" in str(r.get("model") or "").lower())
+        return f"{n}({h_s}/{100.0 * neon_n / n:.0f}%N)"
+
+    def _load_brain_prefixes(subdir):
+        bdir = HOME / ".gemini" / subdir / "brain"
+        if not bdir.is_dir():
+            return set()
+        try:
+            return {p.name[:16] for p in bdir.iterdir() if p.is_dir()}
+        except Exception:
+            return set()
+
+    def _infer_surface(row, ide_pref, cli_pref):
+        s = str(row.get("surface") or "").lower()
+        if s in ("ide", "app"):
+            return "ide"
+        if s == "cli":
+            return "cli"
+        cid = str(row.get("conv_id") or "")[:16]
+        if cid:
+            if cid in ide_pref:
+                return "ide"
+            if cid in cli_pref:
+                return "cli"
+        return ""
+
+    need_fallback = any(not r.get("surface") for r in stop_rows)
+    ide_pref = _load_brain_prefixes("antigravity") | _load_brain_prefixes("antigravity-ide") if need_fallback else set()
+    cli_pref = _load_brain_prefixes("antigravity-cli") if need_fallback else set()
+
+    ide_rows = [r for r in stop_rows if _infer_surface(r, ide_pref, cli_pref) == "ide"]
+    cli_rows = [r for r in stop_rows if _infer_surface(r, ide_pref, cli_pref) == "cli"]
+    all_neon_n = sum(1 for r in stop_rows if "neon" in str(r.get("model") or "").lower())
+    all_neon_pct = (100.0 * all_neon_n / len(stop_rows)) if stop_rows else 0.0
+
     spill_counts = Counter(str(r.get("kind") or "spill") for r in spill_rows)
 
     # 3. wm-squeeze savings
@@ -146,9 +187,14 @@ def main():
     ]
     if stop_rows:
         hit_s = f"{avg_hit:.1f}%" if avg_hit is not None else "n/a"
-        lines.append(
-            f"  - AGY: {len(stop_rows)} stops | hit {hit_s} | unc {tot_unc/1e6:.2f}M / cac {tot_cac/1e6:.1f}M"
-        )
+        if ide_rows or cli_rows:
+            lines.append(
+                f"  - AGY: {len(stop_rows)} stops | IDE {_surf_seg(ide_rows)} · CLI {_surf_seg(cli_rows)} | hit {hit_s}"
+            )
+        else:
+            lines.append(
+                f"  - AGY: {len(stop_rows)} stops | IDE 0 · CLI 0 | hit {hit_s} | {all_neon_pct:.0f}%N | unc {tot_unc/1e6:.2f}M"
+            )
     if sq_rows:
         pct = 100.0 * sq_saved / max(sq_raw, 1)
         lines.append(

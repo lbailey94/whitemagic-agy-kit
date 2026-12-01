@@ -15,6 +15,7 @@ import os
 import re
 import stat as stat_mod
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -28,10 +29,67 @@ def emit(obj):
 
 
 def _write_json_atomic(path: Path, payload_obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     with tmp.open("w", encoding="utf-8") as fh:
         json.dump(payload_obj, fh)
     os.replace(tmp, path)
+
+
+def classify_regime(
+    cur_ctx: int,
+    is_neon: bool,
+    flip_count: int,
+    tail_uncached: int,
+    budget_warn: int,
+) -> tuple[str, str]:
+    budget_hit = budget_warn > 0 and tail_uncached >= budget_warn
+    if cur_ctx >= 200_000 or budget_hit:
+        return "critical", "STOP_AND_RESET"
+    if (is_neon and cur_ctx >= 120_000) or (not is_neon and cur_ctx >= 180_000) or flip_count >= 2:
+        return "stressed", "WRAP_AND_HANDOFF"
+    if (is_neon and cur_ctx >= 100_000) or (not is_neon and cur_ctx >= 120_000) or flip_count == 1:
+        return "conserving", "BATCH_AND_PIN"
+    return "nominal", "CONTINUE"
+
+
+def compute_ttl(t_last: float | None, now_epoch: int) -> tuple[int, str]:
+    if t_last is None:
+        rem = 300
+    else:
+        age = max(0, now_epoch - int(t_last))
+        rem = max(0, 300 - age)
+    if rem >= 240:
+        state = "warm"
+    elif rem >= 60:
+        state = "cooling"
+    elif rem > 0:
+        state = "expiring"
+    else:
+        state = "cold"
+    return rem, state
+
+
+def format_mini_bar(
+    cur_ctx: int,
+    cliff_thresh: int,
+    hit_pct: float,
+    ttl_rem: int,
+    flip_count: int,
+    regime: str,
+    is_cli: bool,
+) -> str:
+    denom = max(cliff_thresh, 1)
+    filled = min(10, (cur_ctx * 10 + denom // 2) // denom)
+    bar = ("▓" * filled) + ("░" * (10 - filled))
+    ctx_k = (cur_ctx + 500) // 1000
+    cliff_k = (cliff_thresh + 500) // 1000
+    hit_i = int(hit_pct + 0.5)
+    cockpit = "" if is_cli else " · [Open Cockpit](sidecar://whitemagic-agy-kit/wm-sidecar/)"
+    return (
+        f"Lakshmi `{regime}` `[{bar}]` `{ctx_k}k/{cliff_k}k` | "
+        f"`hit {hit_i}%` | `ttl {ttl_rem}s` | `flips {flip_count}`{cockpit}"
+    )
 
 
 def analyze_tail(transcript_path: str):
@@ -169,9 +227,12 @@ def main():
             state["warned_budget"] = False
             state["flip_count"] = 0
             state["flip_unc_total"] = 0
+            state["last_regime"] = "nominal"
+            state["pulsed_regimes"] = ""
         elif cur_ctx < reset_thresh:
             state["warned_120k"] = False
             state["warned_200k"] = False
+            state["pulsed_regimes"] = ""
         state["epoch"] = max(prev_epoch, checkpoints)
 
         is_cli = "antigravity-cli" in tp
@@ -265,18 +326,91 @@ def main():
             )
             state["warned_budget"] = True
 
+        # 4. Lakshmi homeostatic regime classification + atomic vitals write
+        now_epoch = int(time.time())
+        flip_count_cur = int(state.get("flip_count") or 0)
+        regime, recommended_action = classify_regime(
+            cur_ctx, is_neon, flip_count_cur, tail_uncached, budget_warn
+        )
+        ttl_rem, ttl_state = compute_ttl(t_last, now_epoch)
+        vitals = {
+            "schema": "lakshmi-vitals/1.0",
+            "ts_epoch": now_epoch,
+            "surface": "cli" if is_cli else "ide",
+            "conv_id": conv_id,
+            "model": cur_model,
+            "regime": regime,
+            "ctx_tok": cur_ctx,
+            "warn_tok": warn_thresh,
+            "cliff_tok": cliff_thresh,
+            "long_ctx_200k": cur_ctx >= 200_000,
+            "cache_hit_pct": round(hit_pct, 1),
+            "ttl_remaining_sec": ttl_rem,
+            "ttl_state": ttl_state,
+            "model_flips": flip_count_cur,
+            "flip_locked": flip_count_cur >= 2,
+            "uncached_session": tail_uncached,
+            "recommended_action": recommended_action,
+            "crystal_path": str(crystal_path) if has_crystal else "",
+        }
+        try:
+            _write_json_atomic(handoff_dir / f"vitals_{san_id}.json", vitals)
+            _write_json_atomic(handoff_dir / "vitals.json", vitals)
+        except Exception:
+            pass
+
+        # 5. Cache-safe AI interoception pulse (only on regime transition, once per regime per epoch, never on nominal)
+        prev_regime = str(state.get("last_regime") or "nominal")
+        pulsed_set = {x for x in str(state.get("pulsed_regimes") or "").split(",") if x}
+        pulse_env = os.environ.get("WM_LAKSHMI_AI_PULSE")
+        if pulse_env == "0":
+            pulse_eligible = False
+        elif pulse_env == "1":
+            pulse_eligible = regime in ("conserving", "stressed", "critical")
+        else:
+            pulse_eligible = regime in ("stressed", "critical")
+
+        ai_pulse = ""
+        if pulse_eligible and regime != prev_regime and regime not in pulsed_set:
+            ctx_k = (cur_ctx + 500) // 1000
+            hit_i = int(hit_pct + 0.5)
+            ai_pulse = (
+                f"[lakshmi:{regime} ctx={ctx_k}k hit={hit_i}% ttl={ttl_rem}s action={recommended_action}]"
+            )
+            pulsed_set.add(regime)
+            state["pulsed_regimes"] = ",".join(sorted(pulsed_set))
+        state["last_regime"] = regime
+
         _write_json_atomic(sf, state)
 
         if alerts:
+            alerts.append(
+                format_mini_bar(cur_ctx, cliff_thresh, hit_pct, ttl_rem, flip_count_cur, regime, is_cli)
+            )
             emit(
                 {
                     "injectSteps": [
                         {
                             "systemMessage": {
-                                "systemMessage": "",
+                                "systemMessage": ai_pulse,
                                 "metadata": {
                                     "user_markdown": "> " + "\n> ".join(alerts),
                                 },
+                            }
+                        }
+                    ],
+                    "terminationBehavior": "",
+                }
+            )
+            return
+        if ai_pulse:
+            emit(
+                {
+                    "injectSteps": [
+                        {
+                            "systemMessage": {
+                                "systemMessage": ai_pulse,
+                                "metadata": {},
                             }
                         }
                     ],

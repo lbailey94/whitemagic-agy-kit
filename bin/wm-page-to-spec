@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""
+wm-page-to-spec — Zero-Token Deterministic HTML Page-to-Spec & Edict CLI.
+Extracts title, headings, cleaned body sections, code blocks, and links from
+a URL, local HTML file, or --stdin at 0 LLM tokens, stripping nav/script/style
+boilerplate and writing specs/<slug>.md (or --stdout) plus optional edict.yaml.
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import os
+import re
+import sys
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+SKIP_TAGS = {
+    "script", "style", "noscript", "template", "svg", "iframe",
+    "nav", "footer", "aside",
+}
+HEADING_TAGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+BLOCK_TAGS = {"p", "li", "blockquote", "dd", "dt", "td", "th"}
+
+
+def _norm_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", html.unescape(text or "")).strip()
+
+
+def _slugify(raw: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", (raw or "").lower()).strip("-")
+    return (s[:64].rstrip("-")) or "page"
+
+
+def _yaml_quote(text: str) -> str:
+    cleaned = (text or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").strip()
+    return f'"{cleaned}"'
+
+
+class _SpecHTMLParser(HTMLParser):
+    def __init__(self, base_url: str = "") -> None:
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.skip_depth = 0
+        self.in_title = False
+        self.title_parts: List[str] = []
+
+        self.heading_level: Optional[int] = None
+        self.heading_parts: List[str] = []
+        self.headings: List[Tuple[int, str]] = []
+
+        self.in_pre = False
+        self.code_lang = ""
+        self.code_parts: List[str] = []
+        self.code_blocks: List[Tuple[str, str]] = []
+
+        self.block_tag: Optional[str] = None
+        self.block_parts: List[str] = []
+        self.sections: List[Tuple[str, List[str]]] = [("", [])]
+
+        self.in_link = False
+        self.link_href = ""
+        self.link_parts: List[str] = []
+        self.links: List[Tuple[str, str]] = []
+        self._seen_links = set()
+
+    def _current_section_list(self) -> List[str]:
+        return self.sections[-1][1]
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        attr_map: Dict[str, str] = {k.lower(): (v or "") for k, v in attrs}
+
+        if t in SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth > 0:
+            return
+
+        if t == "title":
+            self.in_title = True
+            return
+
+        if t in HEADING_TAGS:
+            self.heading_level = int(t[1])
+            self.heading_parts = []
+            return
+
+        if t == "pre":
+            self.in_pre = True
+            self.code_lang = ""
+            self.code_parts = []
+            return
+
+        if t == "code" and self.in_pre:
+            cls = attr_map.get("class", "")
+            m = re.search(r"(?:language|lang)-([a-zA-Z0-9_+#.-]+)", cls)
+            if m:
+                self.code_lang = m.group(1).lower()
+            return
+
+        if t == "a" and not self.in_pre:
+            href = (attr_map.get("href") or "").strip()
+            if href and not href.startswith(("#", "javascript:", "data:")):
+                if self.base_url:
+                    href = urllib.parse.urljoin(self.base_url, href)
+                self.in_link = True
+                self.link_href = href
+                self.link_parts = []
+            return
+
+        if t in BLOCK_TAGS and not self.in_pre and self.block_tag is None:
+            self.block_tag = t
+            self.block_parts = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in SKIP_TAGS:
+            if self.skip_depth > 0:
+                self.skip_depth -= 1
+            return
+        if self.skip_depth > 0:
+            return
+
+        if t == "title" and self.in_title:
+            self.in_title = False
+            return
+
+        if t in HEADING_TAGS and self.heading_level is not None:
+            txt = _norm_ws("".join(self.heading_parts))
+            if txt:
+                self.headings.append((self.heading_level, txt))
+                self.sections.append((txt, []))
+            self.heading_level = None
+            self.heading_parts = []
+            return
+
+        if t == "pre" and self.in_pre:
+            code = "".join(self.code_parts).strip("\n")
+            if code.strip():
+                self.code_blocks.append((self.code_lang, code))
+            self.in_pre = False
+            self.code_lang = ""
+            self.code_parts = []
+            return
+
+        if t == "a" and self.in_link:
+            label = _norm_ws("".join(self.link_parts)) or self.link_href
+            key = (self.link_href, label)
+            if self.link_href and key not in self._seen_links:
+                self._seen_links.add(key)
+                self.links.append((label, self.link_href))
+            self.in_link = False
+            self.link_href = ""
+            self.link_parts = []
+            return
+
+        if t == self.block_tag:
+            txt = _norm_ws("".join(self.block_parts))
+            if txt and len(txt) >= 3:
+                prefix = "- " if t == "li" else ""
+                items = self._current_section_list()
+                if not items or items[-1] != f"{prefix}{txt}":
+                    items.append(f"{prefix}{txt}")
+            self.block_tag = None
+            self.block_parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth > 0 or not data:
+            return
+        if self.in_title:
+            self.title_parts.append(data)
+            return
+        if self.in_pre:
+            self.code_parts.append(data)
+            return
+        if self.heading_level is not None:
+            self.heading_parts.append(data)
+        if self.in_link:
+            self.link_parts.append(data)
+        if self.block_tag is not None:
+            self.block_parts.append(data)
+
+
+def _load_source(args: argparse.Namespace) -> Tuple[str, str, str]:
+    """Return (raw_html, source_label, base_url)."""
+    if args.stdin:
+        return sys.stdin.read(), "stdin", args.base_url or ""
+    if not args.source:
+        raise SystemExit("error: provide a URL/HTML path or pass --stdin")
+    src = args.source.strip()
+    if src.startswith(("http://", "https://")):
+        req = urllib.request.Request(
+            src,
+            headers={"User-Agent": "wm-page-to-spec/1.0 (+whitemagic-agy-kit)"},
+        )
+        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
+            charset = resp.headers.get_content_charset() or "utf-8"
+            raw = resp.read().decode(charset, errors="replace")
+        return raw, src, args.base_url or src
+    p = Path(src).expanduser()
+    if not p.is_file():
+        raise SystemExit(f"error: file not found: {p}")
+    return p.read_text(encoding="utf-8", errors="replace"), str(p), args.base_url or ""
+
+
+def _render_spec(
+    title: str,
+    slug: str,
+    source: str,
+    generated_utc: str,
+    parser: _SpecHTMLParser,
+    max_links: int,
+    max_code: int,
+) -> str:
+    lines: List[str] = [
+        f"# {title}",
+        "",
+        f"- **Slug:** `{slug}`",
+        f"- **Source:** `{source}`",
+        f"- **Generated (UTC):** `{generated_utc}`",
+        "- **Extraction Cost:** `0 LLM tokens` (`wm-page-to-spec`)",
+        "",
+    ]
+
+    if parser.headings:
+        lines.append("## Outline")
+        lines.append("")
+        for lvl, text in parser.headings[:60]:
+            indent = "  " * max(0, lvl - 1)
+            lines.append(f"{indent}- {text}")
+        lines.append("")
+
+    body_sections = [(h, items) for h, items in parser.sections if items]
+    if body_sections:
+        lines.append("## Extracted Content")
+        lines.append("")
+        emitted = 0
+        for heading, items in body_sections:
+            if heading:
+                lines.append(f"### {heading}")
+                lines.append("")
+            for item in items[:25]:
+                lines.append(item)
+                emitted += 1
+                if emitted >= 120:
+                    break
+            lines.append("")
+            if emitted >= 120:
+                break
+
+    if parser.code_blocks:
+        lines.append("## Code Blocks")
+        lines.append("")
+        for idx, (lang, code) in enumerate(parser.code_blocks[:max_code], 1):
+            lines.append(f"### Snippet {idx}" + (f" (`{lang}`)" if lang else ""))
+            lines.append("")
+            fence = "````" if "```" in code else "```"
+            lines.append(f"{fence}{lang}")
+            lines.append(code)
+            lines.append(fence)
+            lines.append("")
+
+    if parser.links:
+        lines.append("## Reference Links")
+        lines.append("")
+        for label, href in parser.links[:max_links]:
+            safe_label = label.replace("[", "\\[").replace("]", "\\]")
+            lines.append(f"- [{safe_label}]({href})")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _render_edict(
+    title: str,
+    slug: str,
+    source: str,
+    spec_rel: str,
+    generated_utc: str,
+    parser: _SpecHTMLParser,
+) -> str:
+    objectives = [h for _, h in parser.headings[:5]] or [title]
+    out = [
+        "version: 1",
+        f"slug: {_yaml_quote(slug)}",
+        f"title: {_yaml_quote(title)}",
+        f"source: {_yaml_quote(source)}",
+        f"spec: {_yaml_quote(spec_rel)}",
+        f"generated_utc: {_yaml_quote(generated_utc)}",
+        "llm_tokens: 0",
+        "objectives:",
+    ]
+    for obj in objectives:
+        out.append(f"  - {_yaml_quote(obj)}")
+    out.extend([
+        "constraints:",
+        '  - "Zero-token deterministic extraction via wm-page-to-spec"',
+        "verification:",
+        f'  - "Verify {slug}.md headings ({len(parser.headings)}), code blocks ({len(parser.code_blocks)}), and links ({len(parser.links)})"',
+    ])
+    return "\n".join(out) + "\n"
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="wm-page-to-spec",
+        description="Zero-token HTML page-to-spec Markdown + optional edict.yaml generator.",
+    )
+    ap.add_argument("source", nargs="?", help="URL (http/https) or local HTML file path")
+    ap.add_argument("--stdin", action="store_true", help="Read raw HTML from stdin")
+    ap.add_argument("--slug", default="", help="Override output slug")
+    ap.add_argument("--out-dir", default="specs", help="Output directory for <slug>.md (default: specs)")
+    ap.add_argument("--stdout", action="store_true", help="Print output to stdout instead of writing files")
+    ap.add_argument("--edict", action="store_true", help="Also emit an edict.yaml stub")
+    ap.add_argument("--base-url", default="", help="Base URL for resolving relative links")
+    ap.add_argument("--timeout", type=float, default=15.0, help="HTTP fetch timeout in seconds (default: 15)")
+    ap.add_argument("--max-links", type=int, default=50, help="Max reference links to include (default: 50)")
+    ap.add_argument("--max-code", type=int, default=30, help="Max code blocks to include (default: 30)")
+    args = ap.parse_args(argv)
+
+    raw_html, source_label, base_url = _load_source(args)
+    parser = _SpecHTMLParser(base_url=base_url)
+    parser.feed(raw_html)
+    parser.close()
+
+    title = _norm_ws("".join(parser.title_parts))
+    if not title and parser.headings:
+        title = parser.headings[0][1]
+    if not title:
+        title = Path(source_label).stem if source_label != "stdin" else "Untitled Page"
+
+    if args.slug:
+        slug = _slugify(args.slug)
+    else:
+        slug_src = title
+        if source_label.startswith(("http://", "https://")) and slug_src == "Untitled Page":
+            slug_src = urllib.parse.urlparse(source_label).path.rstrip("/").split("/")[-1] or "page"
+        slug = _slugify(slug_src)
+
+    generated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    spec_rel = f"{args.out_dir.rstrip('/')}/{slug}.md"
+    spec_md = _render_spec(
+        title=title,
+        slug=slug,
+        source=source_label,
+        generated_utc=generated_utc,
+        parser=parser,
+        max_links=max(0, args.max_links),
+        max_code=max(0, args.max_code),
+    )
+    edict_yaml = (
+        _render_edict(title, slug, source_label, spec_rel, generated_utc, parser)
+        if args.edict
+        else ""
+    )
+
+    if args.stdout:
+        sys.stdout.write(spec_md)
+        if edict_yaml:
+            sys.stdout.write("\n---\n# edict.yaml\n")
+            sys.stdout.write(edict_yaml)
+        return 0
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    spec_path = out_dir / f"{slug}.md"
+    spec_path.write_text(spec_md, encoding="utf-8")
+    written = [str(spec_path)]
+    if edict_yaml:
+        edict_path = out_dir / "edict.yaml"
+        edict_path.write_text(edict_yaml, encoding="utf-8")
+        written.append(str(edict_path))
+    sys.stdout.write(
+        f"wm-page-to-spec: wrote {', '.join(written)} "
+        f"(headings={len(parser.headings)}, code={len(parser.code_blocks)}, links={len(parser.links)}, llm_tokens=0)\n"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
