@@ -341,6 +341,26 @@ print(json.dumps({"ok": True, "id": msg.get("id")}))
     );
 }
 
+fn sangha_latest_message_id() -> u64 {
+    if !sangha_bus_available() {
+        return 0;
+    }
+    let code = r#"
+import json, sys
+sys.path.insert(0, '/home/lucas/SharedWorkspace')
+import sangha_ide_bus as bus
+con = bus.open_db()
+try:
+    row = con.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()
+    print(json.dumps({"max_id": int(row[0]) if row else 0}))
+finally:
+    con.close()
+"#;
+    run_sangha_py(code, &[])
+        .and_then(|v| v.get("max_id").and_then(|x| x.as_u64()))
+        .unwrap_or(0)
+}
+
 fn sangha_fetch_war_room_messages(since_id: u64) -> Vec<Value> {
     if !sangha_bus_available() {
         return Vec::new();
@@ -654,6 +674,7 @@ fn update_army_state(
     edicts: &[Value],
     control: &Value,
     pivots_completed: u64,
+    sangha_cursor: u64,
     last_receipt: Value,
     alerts: Value,
 ) {
@@ -666,6 +687,7 @@ fn update_army_state(
         "status": daemon_status,
         "directive": control.get("directive").and_then(|v| v.as_str()).unwrap_or("RUN"),
         "control_seq": control.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+        "sangha_cursor": sangha_cursor,
         "active_mission": active_mission,
         "queue": compute_queue_counts(edicts),
         "pivots_completed": pivots_completed,
@@ -869,6 +891,7 @@ fn execute_one_tick(
             &edicts,
             &control,
             *pivots_completed,
+            *sangha_cursor,
             Value::Null,
             alerts,
         );
@@ -923,6 +946,7 @@ fn execute_one_tick(
             &edicts,
             &control,
             *pivots_completed,
+            *sangha_cursor,
             Value::Null,
             alerts,
         );
@@ -997,6 +1021,7 @@ fn execute_one_tick(
         &edicts,
         &control,
         *pivots_completed,
+        *sangha_cursor,
         Value::Null,
         alerts.clone(),
     );
@@ -1267,6 +1292,7 @@ fn execute_one_tick(
         &edicts,
         &final_ctrl,
         *pivots_completed,
+        *sangha_cursor,
         receipt_val.clone(),
         alerts,
     );
@@ -1718,9 +1744,24 @@ pub fn run_army(args: &[String]) -> i32 {
                     }
                 }
             }
-            let mut cur = 0u64;
-            let mut mt = None;
-            let mut pivots = 0u64;
+            let prev_state = read_json_or_default(&paths.state_file, Value::Null);
+            let mut cur = prev_state
+                .get("sangha_cursor")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if use_sangha && cur == 0 {
+                // First boot: start from current Sangha head so historical chat logs are never replayed
+                cur = sangha_latest_message_id();
+            }
+            let mut mt = if use_sangha && cur > 0 {
+                file_mtime(&paths.sangha_db)
+            } else {
+                None
+            };
+            let mut pivots = prev_state
+                .get("pivots_completed")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             let mut tick_count = 0u64;
             let mut last_res = json!({"ok": true, "action": "init"});
             loop {

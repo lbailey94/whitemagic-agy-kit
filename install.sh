@@ -169,9 +169,12 @@ elif command -v cargo >/dev/null 2>&1; then
     if [ -f "${KIT_DIR}/tools/wm-fleet/Cargo.toml" ]; then
         if cargo build --release --manifest-path "${KIT_DIR}/tools/wm-fleet/Cargo.toml"; then
             install_bin "${FLT_TARGET}/release/wm-fleet" "${LOCAL_BIN}/wm-fleet"
+            if [ -f "${FLT_TARGET}/release/wm-army-daemon" ]; then
+                install_bin "${FLT_TARGET}/release/wm-army-daemon" "${LOCAL_BIN}/wm-army-daemon"
+            fi
         fi
     fi
-    echo "Installed ${LOCAL_BIN}/wm-squeeze, wm-codegraph, wm-sim, wm-sidecar, wm-ocria, wm-turbo-mcp & wm-fleet"
+    echo "Installed ${LOCAL_BIN}/wm-squeeze, wm-codegraph, wm-sim, wm-sidecar, wm-ocria, wm-turbo-mcp, wm-fleet & wm-army-daemon"
     if [ "$SKIP_TRICAMERAL_ENGINE" -eq 0 ] && [ -f "${KIT_DIR}/tools/wm-tricameral-engine/Cargo.toml" ]; then
         if cargo build --release --manifest-path "${KIT_DIR}/tools/wm-tricameral-engine/Cargo.toml"; then
             install_bin "${TRI_TARGET}/release/muninn-engine" "${LOCAL_BIN}/muninn-engine"

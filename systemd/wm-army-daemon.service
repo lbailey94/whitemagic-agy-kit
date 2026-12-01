@@ -1,0 +1,18 @@
+[Unit]
+Description=WhiteMagic Sangha War Room Army Daemon (wm-army-daemon, <5MB RSS, $0 idle)
+Documentation=https://github.com/whitemagic-ai/whitemagic-agy-kit
+After=network.target sangha-bridge.service
+Wants=sangha-bridge.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/wm-army-daemon daemon --poll-ms 2000
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=3
+Nice=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
