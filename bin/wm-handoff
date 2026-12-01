@@ -288,6 +288,10 @@ def flush_pending_crystals(dry_run: bool = False, store_override: str | None = N
                     flushed += 1
                     flushed_shas.add(sha)
                     newly_flushed.append(sha)
+                elif "duplicate_exact" in f"{proc.stderr or ''}\n{proc.stdout or ''}".lower():
+                    skipped_dup += 1
+                    flushed_shas.add(sha)
+                    newly_flushed.append(sha)
                 else:
                     failed += 1
                     remaining_lines.append(ln)

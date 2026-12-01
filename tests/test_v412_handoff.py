@@ -316,6 +316,35 @@ class WmHandoffV412Tests(unittest.TestCase):
             self.assertEqual(calls[2][calls[2].index("--kind") + 1], "reported")
             self.assertEqual(calls[2][calls[2].index("--source") + 1], "tool:wm-handoff")
 
+    def test_flush_pending_crystals_treats_duplicate_exact_as_idempotent_skip(self) -> None:
+        mod = _load_handoff_module()
+        with tempfile.TemporaryDirectory(prefix="wm-ho-dup-") as tmp:
+            td = Path(tmp)
+            spool_file = td / "pending_crystals.jsonl"
+            store_dir = td / "store"
+            store_dir.mkdir()
+            dup_wm3 = td / "fake_dup_wm3"
+            dup_wm3.write_text(
+                "#!/usr/bin/env python3\nimport sys\nsys.stderr.write('Remember refused: duplicate_exact\\n')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+            dup_wm3.chmod(0o755)
+            spool_file.write_text(
+                json.dumps({"crystal_sha256": "dup123456789", "source": "stop_telemetry", "content": "# Already saved\n\n`crystal_sha256=dup123456789`\n"}) + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {"WM3_BIN": str(dup_wm3), "WM3_STORE": str(store_dir), "WM_PENDING_CRYSTALS": str(spool_file)},
+            ):
+                res = mod.flush_pending_crystals(dry_run=False, store_override=str(store_dir))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["flushed"], 0)
+            self.assertEqual(res["skipped_dup"], 1)
+            self.assertEqual(res["failed"], 0)
+            self.assertEqual(res["remaining"], 0)
+            self.assertEqual(spool_file.read_text(encoding="utf-8"), "")
+
 
 if __name__ == "__main__":
     unittest.main()
