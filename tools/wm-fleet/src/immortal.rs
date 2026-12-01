@@ -12,9 +12,71 @@ use std::time::{Duration, Instant};
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
+pub(crate) const EXIT_PREEMPTED: i32 = 4;
+
 const PROMPT_FILE_NAME: &str = ".wm_immortal_prompt.txt";
 const MAX_PROMPT_BYTES: usize = 4096;
 const MAX_ERROR_TAIL_CHARS: usize = 1200;
+
+#[derive(Clone, Debug)]
+struct PreemptSignal {
+    directive: String,
+    seq: u64,
+    target_mission_id: String,
+    reason: String,
+}
+
+fn read_control_signal(path: &Path) -> Option<PreemptSignal> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let directive = val
+        .get("directive")
+        .and_then(|v| v.as_str())
+        .unwrap_or("RUN")
+        .trim()
+        .to_ascii_uppercase();
+    let seq = val.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+    let target_mission_id = val
+        .get("target_mission_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let reason = val
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some(PreemptSignal {
+        directive,
+        seq,
+        target_mission_id,
+        reason,
+    })
+}
+
+fn check_preemption(
+    signal_file: Option<&Path>,
+    initial_seq: u64,
+    mission_id: Option<&str>,
+) -> Option<PreemptSignal> {
+    let sig = read_control_signal(signal_file?)?;
+    match sig.directive.as_str() {
+        "PAUSE" => Some(sig),
+        "PIVOT" => {
+            let is_target_self = mission_id
+                .map(|mid| !mid.is_empty() && !sig.target_mission_id.is_empty() && mid == sig.target_mission_id)
+                .unwrap_or(false);
+            if !is_target_self && (sig.seq > initial_seq || !sig.target_mission_id.is_empty()) {
+                Some(sig)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
 
 struct WorktreeGuard {
     repo: PathBuf,
@@ -62,6 +124,10 @@ fn print_immortal_help() {
            --in-place             Operate directly in --repo instead of a temp git worktree\n\
            --runner-cmd <CMD>     Custom worker command run via /bin/bash -c\n\
            --out-patch <FILE>     Write winning git diff patch to FILE\n\
+           --signal-file <FILE>   Control JSON watched between attempts for PIVOT/PAUSE preemption\n\
+           --stash-dir <DIR>      Directory to save partial patch + CPR stash on preemption\n\
+           --mission-id <ID>      Optional Sangha/Army Edict ID for stash/beacon tagging\n\
+           --resume-patch <FILE>  Pre-apply a stashed partial patch into worktree before Attempt 1\n\
            --dry-run              Emit dry-run escalation plan without running worker/verify\n\
            --json                 Emit JSON receipt to stdout\n\
            -h, --help             Show this help"
@@ -436,6 +502,13 @@ pub fn run_immortal(args: &[String]) -> i32 {
     let mut in_place = false;
     let mut runner_cmd: Option<String> = None;
     let mut out_patch: Option<PathBuf> = None;
+    let mut signal_file: Option<PathBuf> = std::env::var("WM_ARMY_CONTROL_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut stash_dir: Option<PathBuf> = None;
+    let mut mission_id: Option<String> = None;
+    let mut resume_patch: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut as_json = false;
 
@@ -485,6 +558,22 @@ pub fn run_immortal(args: &[String]) -> i32 {
             }
             "--out-patch" if i + 1 < args.len() => {
                 out_patch = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--signal-file" if i + 1 < args.len() => {
+                signal_file = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--stash-dir" if i + 1 < args.len() => {
+                stash_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--mission-id" if i + 1 < args.len() => {
+                mission_id = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--resume-patch" if i + 1 < args.len() => {
+                resume_patch = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             "--conv" if i + 1 < args.len() => {
@@ -618,11 +707,35 @@ pub fn run_immortal(args: &[String]) -> i32 {
     }
 
     let total_t0 = Instant::now();
+    let initial_signal_seq = signal_file
+        .as_deref()
+        .and_then(read_control_signal)
+        .map(|s| s.seq)
+        .unwrap_or(0);
+
+    // Optional resume from a previously stashed partial patch (zero lost work after PIVOT)
     let mut history: Vec<String> = Vec::new();
+    if let Some(ref rp) = resume_patch {
+        if rp.is_file() {
+            match crate::apply_harvested_patch_to_worktree(&worktree_dir, rp) {
+                Ok((lines, msg)) if lines > 0 => {
+                    history.push(format!("resumed from stashed patch ({msg})"));
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    history.push(format!("resume patch skipped: {e}"));
+                }
+            }
+        }
+    }
+
     let mut last_error = String::new();
     let mut attempt_records: Vec<Value> = Vec::new();
 
     let mut ok = false;
+    let mut preempted_sig: Option<PreemptSignal> = None;
+    let mut stashed_patch_path: Option<String> = None;
+    let mut stashed_receipt_path: Option<String> = None;
     let mut attempts_used: usize = 0;
     let mut winning_tier: Option<crate::Tier> = None;
     let mut winning_diff = String::new();
@@ -634,6 +747,14 @@ pub fn run_immortal(args: &[String]) -> i32 {
     let prompt_path_str = prompt_path.to_string_lossy().into_owned();
 
     for attempt in 1..=max_attempts {
+        if let Some(sig) = check_preemption(
+            signal_file.as_deref(),
+            initial_signal_seq,
+            mission_id.as_deref(),
+        ) {
+            preempted_sig = Some(sig);
+            break;
+        }
         attempts_used = attempt;
         let tier = escalate[(attempt - 1).min(escalate.len() - 1)];
         let prompt = build_stateless_prompt(
@@ -788,6 +909,84 @@ pub fn run_immortal(args: &[String]) -> i32 {
             "diff_sha256": "",
             "error_tail": err_tail,
         }));
+
+        // Check preemption right after a failed attempt so we pivot cleanly in <5ms
+        if let Some(sig) = check_preemption(
+            signal_file.as_deref(),
+            initial_signal_seq,
+            mission_id.as_deref(),
+        ) {
+            preempted_sig = Some(sig);
+            break;
+        }
+    }
+
+    if let Some(ref sig) = preempted_sig {
+        let partial_diff = if git_ready {
+            capture_worktree_diff(&worktree_dir)
+        } else {
+            String::new()
+        };
+        let partial_sha = if partial_diff.is_empty() {
+            String::new()
+        } else {
+            crate::sha256_hex(partial_diff.as_bytes())
+        };
+        let partial_lines = partial_diff.lines().count();
+        let sdir = stash_dir
+            .clone()
+            .unwrap_or_else(|| crate::handoff_cache_dir().join("army_stashes"));
+        let _ = fs::create_dir_all(&sdir);
+        let tag = mission_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                s.chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect::<String>()
+            })
+            .unwrap_or_else(|| run_id.clone());
+        let patch_f = sdir.join(format!("{tag}_{run_id}.patch"));
+        let rcpt_f = sdir.join(format!("{tag}_{run_id}.stash.json"));
+        if !partial_diff.is_empty() && fs::write(&patch_f, &partial_diff).is_ok() {
+            stashed_patch_path = Some(patch_f.to_string_lossy().into_owned());
+        }
+        let stash_doc = json!({
+            "schema": "wm-army-stash/1.0",
+            "ts": crate::utc_iso_now(),
+            "ts_epoch": crate::epoch_secs(),
+            "mission_id": mission_id,
+            "run_id": run_id,
+            "directive": sig.directive,
+            "signal_seq": sig.seq,
+            "target_mission_id": sig.target_mission_id,
+            "reason": sig.reason,
+            "attempts_used": attempts_used,
+            "max_attempts": max_attempts,
+            "diff_lines": partial_lines,
+            "diff_sha256": partial_sha,
+            "patch_path": stashed_patch_path,
+            "history": history,
+            "last_error": squeeze_tail(&last_error, MAX_ERROR_TAIL_CHARS),
+        });
+        if let Ok(s) = serde_json::to_string_pretty(&stash_doc) {
+            if fs::write(&rcpt_f, format!("{s}\n")).is_ok() {
+                stashed_receipt_path = Some(rcpt_f.to_string_lossy().into_owned());
+            }
+        }
+        let active_tier = escalate[attempts_used.saturating_sub(1).min(escalate.len() - 1)];
+        emit_immortal_beacon(
+            &run_id,
+            attempts_used,
+            max_attempts,
+            &active_tier,
+            "PREEMPTED",
+            total_t0.elapsed().as_millis() as u64,
+            None,
+            &partial_sha,
+        );
+        winning_diff_lines = partial_lines;
+        winning_diff_sha256 = partial_sha;
     }
 
     let mut written_patch: Option<String> = None;
@@ -813,9 +1012,39 @@ pub fn run_immortal(args: &[String]) -> i32 {
     drop(guard);
 
     let total_wall_ms = total_t0.elapsed().as_millis() as u64;
+    let preempted = preempted_sig.is_some();
     let mut core = Map::new();
     core.insert("schema".into(), json!("wm-immortal-receipt/1.0"));
     core.insert("ok".into(), json!(ok));
+    core.insert("preempted".into(), json!(preempted));
+    core.insert(
+        "preempt_directive".into(),
+        preempted_sig
+            .as_ref()
+            .map(|s| json!(s.directive))
+            .unwrap_or(Value::Null),
+    );
+    core.insert(
+        "preempt_reason".into(),
+        preempted_sig
+            .as_ref()
+            .map(|s| json!(s.reason))
+            .unwrap_or(Value::Null),
+    );
+    core.insert(
+        "stash_patch".into(),
+        stashed_patch_path
+            .as_ref()
+            .map(|p| json!(p))
+            .unwrap_or(Value::Null),
+    );
+    core.insert(
+        "stash_receipt".into(),
+        stashed_receipt_path
+            .as_ref()
+            .map(|p| json!(p))
+            .unwrap_or(Value::Null),
+    );
     core.insert("dry_run".into(), json!(false));
     core.insert("run_id".into(), json!(run_id));
     core.insert("ts".into(), json!(ts_iso));
@@ -844,10 +1073,23 @@ pub fn run_immortal(args: &[String]) -> i32 {
     core.insert("attempts".into(), Value::Array(attempt_records));
 
     let win_s = winning_tier.map(|t| t.as_str()).unwrap_or("none");
-    let cpr = format!(
-        "immortal ok={ok} run_id={run_id} attempts={attempts_used}/{max_attempts} winner={win_s} diff_lines={winning_diff_lines} wall_ms={total_wall_ms}"
-    );
+    let cpr = if preempted {
+        let dir_s = preempted_sig.as_ref().map(|s| s.directive.as_str()).unwrap_or("PIVOT");
+        format!(
+            "immortal preempted={dir_s} run_id={run_id} attempts={attempts_used}/{max_attempts} stashed_lines={winning_diff_lines} wall_ms={total_wall_ms}"
+        )
+    } else {
+        format!(
+            "immortal ok={ok} run_id={run_id} attempts={attempts_used}/{max_attempts} winner={win_s} diff_lines={winning_diff_lines} wall_ms={total_wall_ms}"
+        )
+    };
     sign_and_print_receipt(core, &cpr, as_json);
 
-    if ok { 0 } else { 1 }
+    if ok {
+        0
+    } else if preempted {
+        EXIT_PREEMPTED
+    } else {
+        1
+    }
 }

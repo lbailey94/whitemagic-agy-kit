@@ -11,6 +11,7 @@
 //!   - tier2-hydrogen   (paid) : agy Gemini 4 Hydrogen
 //!   - tier3-neon       (paid) : agy Gemini 4 Neon (explicit --allow-tier3 required, <80k only)
 
+mod army;
 mod duel;
 mod immortal;
 mod scouts;
@@ -30,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "4.13.0";
+const VERSION: &str = "4.14.0";
 const DEFAULT_MAX_USD: f64 = 5.0;
 const DEFAULT_MAX_UNCACHED_TOK: u64 = 250_000;
 const DEFAULT_MAX_CTX_TOK: u64 = 80_000;
@@ -44,14 +45,14 @@ const QIN_RANKS: [&str; 20] = [
     "Da Liangzao", "Siche Shuzhang", "Da Shuzhang", "Guanneihou", "Chehou",
 ];
 
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     env::var("HOME")
         .or_else(|_| env::var("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
-fn handoff_cache_dir() -> PathBuf {
+pub(crate) fn handoff_cache_dir() -> PathBuf {
     env::var("WM_HANDOFF_CACHE_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -84,7 +85,7 @@ fn vitals_path_in(cache_dir: &Path, conv: Option<&str>) -> PathBuf {
     cache_dir.join("vitals.json")
 }
 
-fn vitals_path_for(conv: Option<&str>) -> PathBuf {
+pub(crate) fn vitals_path_for(conv: Option<&str>) -> PathBuf {
     vitals_path_in(&handoff_cache_dir(), conv)
 }
 
@@ -101,7 +102,7 @@ fn fleet_ledger_path() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".local/share/whitemagic/fleet_ledger.jsonl"))
 }
 
-fn sim_ledger_path() -> PathBuf {
+pub(crate) fn sim_ledger_path() -> PathBuf {
     env::var("WM_SIM_LEDGER")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -109,7 +110,7 @@ fn sim_ledger_path() -> PathBuf {
         .unwrap_or_else(|| home_dir().join(".local/share/whitemagic/sim_ledger.jsonl"))
 }
 
-fn agy_telemetry_path() -> PathBuf {
+pub(crate) fn agy_telemetry_path() -> PathBuf {
     env::var("WM_AGY_TELEMETRY")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -190,7 +191,7 @@ pub(crate) fn canonical_json(v: &Value) -> String {
     }
 }
 
-fn probe_tricameral_socks() -> (bool, bool, bool) {
+pub(crate) fn probe_tricameral_socks() -> (bool, bool, bool) {
     let sock_dir = env::var("WM_TRICAMERAL_SOCK_DIR")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -1025,13 +1026,13 @@ fn validate_disjoint_scopes(lanes: &[EdictLane]) -> Result<(), Vec<String>> {
 // ---------- GAS-v2: Lakshmi Interoception (vitals.json) & Qin 20-Rank Merit Router ----------
 
 #[derive(Clone, Debug)]
-struct VitalsSnapshot {
-    present: bool,
-    regime: String,
-    ctx_tok: u64,
-    current_model: Option<String>,
-    model_flips: u64,
-    source: String,
+pub(crate) struct VitalsSnapshot {
+    pub(crate) present: bool,
+    pub(crate) regime: String,
+    pub(crate) ctx_tok: u64,
+    pub(crate) current_model: Option<String>,
+    pub(crate) model_flips: u64,
+    pub(crate) source: String,
 }
 
 impl Default for VitalsSnapshot {
@@ -1053,7 +1054,7 @@ impl VitalsSnapshot {
     }
 }
 
-fn read_vitals_from_path(path: &Path) -> VitalsSnapshot {
+pub(crate) fn read_vitals_from_path(path: &Path) -> VitalsSnapshot {
     let Ok(raw) = fs::read_to_string(path) else {
         return VitalsSnapshot::default();
     };
@@ -1292,7 +1293,7 @@ fn ingest_merit_sources(
     map
 }
 
-fn compute_merit_table_from_paths(
+pub(crate) fn compute_merit_table_from_paths(
     archetype: &str,
     sim_path: &Path,
     telemetry_path: &Path,
@@ -1423,7 +1424,7 @@ fn eligible_tiers_for_archetype(archetype: &str, task: &str, tri_live: bool) -> 
     }
 }
 
-fn route_with_merit(
+pub(crate) fn route_with_merit(
     task: &str,
     archetype: &str,
     preferred_tier: &str,
@@ -1797,6 +1798,8 @@ pub(crate) fn run_cmd_timeout(bin: &str, args: &[String], cwd: &Path, timeout_se
     (exit_code, timed_out, t0.elapsed().as_millis() as u64, preview)
 }
 
+static GROK_PATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn normalize_grok_fleet_preset(raw: &str) -> &str {
     match raw.trim() {
         "" => "synthesis",
@@ -1805,11 +1808,13 @@ fn normalize_grok_fleet_preset(raw: &str) -> &str {
     }
 }
 
-fn select_tier2_grok_command(
+fn select_tier2_grok_command_with_out(
     lane: &LaneSpec,
     cwd: &Path,
     fleet_bin: Option<PathBuf>,
     swarm_bin: Option<PathBuf>,
+    out_json: Option<&Path>,
+    campaign_id: Option<&str>,
 ) -> Result<(PathBuf, Vec<String>), String> {
     let preset = normalize_grok_fleet_preset(&lane.preset);
     if let Some(bin) = fleet_bin {
@@ -1821,6 +1826,20 @@ fn select_tier2_grok_command(
             cwd.to_string_lossy().into_owned(),
             "--quiet".to_string(),
         ];
+        if let Some(cid) = campaign_id {
+            if !cid.trim().is_empty() {
+                args.push("--campaign".to_string());
+                args.push(cid.trim().to_string());
+            }
+        }
+        if let Some(out_p) = out_json {
+            args.push("--out".to_string());
+            args.push(out_p.to_string_lossy().into_owned());
+            if lane.timeout_sec > 0 {
+                args.push("--wall-timeout".to_string());
+                args.push(lane.timeout_sec.to_string());
+            }
+        }
         if lane.confined {
             args.push("--confined".to_string());
         }
@@ -1870,13 +1889,131 @@ fn select_tier2_grok_command(
     Err("neither wm-grok-fleet nor wm-grok-swarm found in PATH or ~/.local/bin".into())
 }
 
+#[cfg(test)]
+fn select_tier2_grok_command(
+    lane: &LaneSpec,
+    cwd: &Path,
+    fleet_bin: Option<PathBuf>,
+    swarm_bin: Option<PathBuf>,
+) -> Result<(PathBuf, Vec<String>), String> {
+    select_tier2_grok_command_with_out(lane, cwd, fleet_bin, swarm_bin, None, None)
+}
+
+fn extract_patch_paths_from_grok_envelope(raw_json: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    let val: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(_) => return out,
+    };
+    let mut push_path = |s: &str| {
+        let p = s.trim();
+        if !p.is_empty() {
+            let pb = PathBuf::from(p);
+            if !out.contains(&pb) {
+                out.push(pb);
+            }
+        }
+    };
+    if let Some(p) = val.get("patch_path").and_then(|v| v.as_str()) {
+        push_path(p);
+    }
+    for key in ["results", "workers", "jobs"] {
+        if let Some(arr) = val.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(p) = item.get("patch_path").and_then(|v| v.as_str()) {
+                    push_path(p);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_harvested_patch_to_worktree(cwd: &Path, patch_path: &Path) -> Result<(usize, String), String> {
+    if !patch_path.is_file() {
+        return Err(format!("patch file not found: {}", patch_path.display()));
+    }
+    let patch_text = fs::read_to_string(patch_path)
+        .map_err(|e| format!("failed to read patch {}: {e}", patch_path.display()))?;
+    if patch_text.trim().is_empty() {
+        return Ok((0, "empty patch".into()));
+    }
+    let line_count = patch_text.lines().count();
+    let cwd_s = cwd.to_string_lossy().into_owned();
+    let patch_s = patch_path.to_string_lossy().into_owned();
+    let fname = patch_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| patch_s.clone());
+
+    let run_git = |args: &[&str]| -> Result<(), String> {
+        let out = Command::new("git")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("git spawn failed: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Err(if !stderr.is_empty() { stderr } else { stdout })
+        }
+    };
+
+    // 1. Clean check + apply (read-only check first so nothing is partially written)
+    if run_git(&["-C", &cwd_s, "apply", "--check", "--whitespace=nowarn", &patch_s]).is_ok() {
+        run_git(&["-C", &cwd_s, "apply", "--whitespace=nowarn", &patch_s])?;
+        return Ok((line_count, format!("applied {line_count} lines from {fname}")));
+    }
+
+    // 2. Three-way merge fallback
+    if run_git(&["-C", &cwd_s, "apply", "--3way", "--whitespace=nowarn", &patch_s]).is_ok() {
+        return Ok((line_count, format!("applied {line_count} lines (3way) from {fname}")));
+    }
+
+    // 3. Reset dirty tracked edits & conflicting new-file targets from prior failed attempt
+    //    (harvested Grok patch is always a full diff against HEAD)
+    let _ = run_git(&["-C", &cwd_s, "checkout", "--", "."]);
+    let mut prev_dev_null = false;
+    for line in patch_text.lines() {
+        if line.trim() == "--- /dev/null" {
+            prev_dev_null = true;
+            continue;
+        }
+        if prev_dev_null {
+            if let Some(rel) = line.strip_prefix("+++ b/") {
+                let rel = rel.trim();
+                if !rel.is_empty() && !rel.starts_with('/') && !rel.contains("..") {
+                    let target = cwd.join(rel);
+                    if target.is_file() {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
+            }
+            prev_dev_null = false;
+        }
+    }
+    run_git(&["-C", &cwd_s, "apply", "--whitespace=nowarn", &patch_s])
+        .map(|()| (line_count, format!("applied {line_count} lines (clean-head) from {fname}")))
+}
+
 fn tier2_grok_is_live() -> bool {
     find_exec("wm-grok-fleet").is_some()
         || find_exec("wm-grok-swarm").is_some()
         || find_exec("cursor-agent").is_some()
 }
 
-fn execute_lane_once(lane: &LaneSpec, tier: &Tier, dry_run: bool) -> (i32, bool, u64, String) {
+fn execute_lane_once(
+    lane: &LaneSpec,
+    tier: &Tier,
+    dry_run: bool,
+    apply_patch_to_cwd: bool,
+) -> (i32, bool, u64, String) {
     if dry_run {
         return (
             0,
@@ -1940,9 +2077,63 @@ fn execute_lane_once(lane: &LaneSpec, tier: &Tier, dry_run: bool) -> (i32, bool,
             } else {
                 None
             };
-            match select_tier2_grok_command(lane, &cwd, fleet_bin, swarm_bin) {
+            let is_patch = normalize_grok_fleet_preset(&lane.preset) == "patch";
+            let want_apply = apply_patch_to_cwd && is_patch;
+            let (out_json_path, campaign_id) = if want_apply {
+                let seq = GROK_PATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+                let pid = std::process::id();
+                let ts = unix_now_secs();
+                (
+                    Some(env::temp_dir().join(format!("wm-fleet-grok-out-{pid}-{ts}-{seq}.json"))),
+                    Some(format!("wmf-{pid}-{ts}-{seq}")),
+                )
+            } else {
+                (None, None)
+            };
+            match select_tier2_grok_command_with_out(
+                lane,
+                &cwd,
+                fleet_bin,
+                swarm_bin,
+                out_json_path.as_deref(),
+                campaign_id.as_deref(),
+            ) {
                 Ok((bin, args)) => {
-                    run_cmd_timeout(&bin.to_string_lossy(), &args, &cwd, lane.timeout_sec)
+                    let (mut ec, to, dur_ms, mut preview) =
+                        run_cmd_timeout(&bin.to_string_lossy(), &args, &cwd, lane.timeout_sec);
+                    if want_apply {
+                        let envelope_txt = out_json_path
+                            .as_ref()
+                            .and_then(|p| {
+                                let txt = fs::read_to_string(p).ok();
+                                let _ = fs::remove_file(p);
+                                txt
+                            })
+                            .unwrap_or_else(|| preview.clone());
+                        if !to {
+                            let patch_paths = extract_patch_paths_from_grok_envelope(&envelope_txt);
+                            if patch_paths.is_empty() {
+                                if ec == 0 {
+                                    preview.push_str("\n[grok-patch: no patch_path in output]");
+                                }
+                            } else {
+                                for pp in &patch_paths {
+                                    match apply_harvested_patch_to_worktree(&cwd, pp) {
+                                        Ok((_, msg)) => {
+                                            preview.push_str(&format!("\n[grok-patch: {msg}]"));
+                                        }
+                                        Err(err) => {
+                                            preview.push_str(&format!("\n[grok-patch-err: {err}]"));
+                                            if ec == 0 {
+                                                ec = 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (ec, to, dur_ms, preview)
                 }
                 Err(msg) => (127, false, 0, msg),
             }
@@ -1987,7 +2178,7 @@ pub(crate) fn run_worker_for_tier(
         merit_score: 0.0,
         model: tier.default_model().to_string(),
     };
-    execute_lane_once(&lane, tier, false)
+    execute_lane_once(&lane, tier, false, true)
 }
 
 fn write_state_atomic(state: &Value) {
@@ -2088,8 +2279,9 @@ fn print_help() {
     println!("  wm-fleet plan     [--conv ID] [--edict FILE] [--manifest FILE] [--lane NAME:TIER:SPEC ...] [--max-usd N] [--max-uncached-tok N] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--json]");
     println!("  wm-fleet run      [--conv ID] [--edict FILE] [--manifest FILE] [--lane NAME:TIER:SPEC ...] [--concurrency N] [--timeout N] [--retries N] [--max-usd N] [--max-uncached-tok N] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--confined] [--dry-run] [--json]");
     println!("  wm-fleet scouts   [--repo DIR] [--focus PATTERN] [--out FILE] [--max-files N] [--json]");
-    println!("  wm-fleet immortal --task TEXT --verify-cmd CMD [--repo DIR] [--max-attempts N] [--escalate CSV] [--timeout SEC] [--confined] [--in-place] [--runner-cmd CMD] [--out-patch FILE] [--dry-run] [--json]");
+    println!("  wm-fleet immortal --task TEXT --verify-cmd CMD [--repo DIR] [--max-attempts N] [--escalate CSV] [--timeout SEC] [--confined] [--in-place] [--runner-cmd CMD] [--out-patch FILE] [--signal-file FILE] [--stash-dir DIR] [--resume-patch FILE] [--dry-run] [--json]");
     println!("  wm-fleet duel     --task TEXT --verify-cmd CMD [--repo DIR] [--clones CSV] [--timeout SEC] [--confined] [--runner-cmd CMD] [--out-patch FILE] [--dry-run] [--json]");
+    println!("  wm-fleet army     <status|list|stashes|enqueue|pivot|pause|resume|escalate|tick|daemon> [OPTIONS]");
     println!();
     println!("Global flags: --conv <ID> (or WM_CONVERSATION_ID / AGY_CONVERSATION_ID for vitals_<conv>.json isolation)");
     println!("Tiers: auto | tier0-tricameral ($0) | tier1-local ($0) | tier2-grok | tier2-hydrogen | tier3-neon (--allow-tier3, <80k)");
@@ -2231,6 +2423,7 @@ fn main() {
         "scouts" => std::process::exit(scouts::run_scouts(&args[1..])),
         "immortal" => std::process::exit(immortal::run_immortal(&args[1..])),
         "duel" => std::process::exit(duel::run_duel(&args[1..])),
+        "army" => std::process::exit(army::run_army(&args[1..])),
         _ => {}
     }
 
@@ -3068,7 +3261,7 @@ fn main() {
 
                 for attempt in 0..=retries {
                     attempts = attempt + 1;
-                    let (ec, to, dm, out) = execute_lane_once(lane, &active_tier, dry_run);
+                    let (ec, to, dm, out) = execute_lane_once(lane, &active_tier, dry_run, false);
                     exit_code = ec;
                     timed_out = to;
                     dur_ms += dm;
@@ -3739,6 +3932,115 @@ lanes:
         assert_eq!(vitals_path_in(&td, Some("other_missing_conv")), global_p);
         let global_vitals = read_vitals_from_path(&vitals_path_in(&td, Some("other_missing_conv")));
         assert!(global_vitals.is_critical());
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_grok_patch_envelope_and_worktree_apply() {
+        // 1. select_tier2_grok_command_with_out wires --campaign, --out, and --wall-timeout
+        let lane = LaneSpec {
+            name: "worker".into(),
+            tier: Tier::Tier2Grok,
+            spec: "Fix helper bug".into(),
+            preset: "patch".into(),
+            cwd: Some("/tmp/wt".into()),
+            timeout_sec: 95,
+            confined: false,
+            fallback: None,
+            est_usd: 0.04,
+            est_uncached_tok: 14_000,
+            archetype: "code".into(),
+            scope_paths: Vec::new(),
+            verify_cmd: None,
+            merit_score: 0.8,
+            model: "grok-4.7".into(),
+        };
+        let fleet_bin = PathBuf::from("/usr/local/bin/wm-grok-fleet");
+        let out_p = PathBuf::from("/tmp/wmf-out.json");
+        let (_, args) = select_tier2_grok_command_with_out(
+            &lane,
+            Path::new("/tmp/wt"),
+            Some(fleet_bin),
+            None,
+            Some(&out_p),
+            Some("wmf-camp-1"),
+        )
+        .unwrap();
+        assert!(args.windows(2).any(|w| w == ["--campaign", "wmf-camp-1"]));
+        assert!(args.windows(2).any(|w| w == ["--out", "/tmp/wmf-out.json"]));
+        assert!(args.windows(2).any(|w| w == ["--wall-timeout", "95"]));
+
+        // 2. extract_patch_paths_from_grok_envelope parses fleet results[] and swarm workers[]
+        let env_fleet = r#"{"ok":true,"results":[{"id":"ask-001","patch_path":"/tmp/p1.patch"},{"id":"ask-002","patch_path":null}]}"#;
+        assert_eq!(
+            extract_patch_paths_from_grok_envelope(env_fleet),
+            vec![PathBuf::from("/tmp/p1.patch")]
+        );
+        let env_swarm = r#"{"ok":true,"workers":[{"patch_path":"/tmp/p2.patch"}]}"#;
+        assert_eq!(
+            extract_patch_paths_from_grok_envelope(env_swarm),
+            vec![PathBuf::from("/tmp/p2.patch")]
+        );
+        assert!(extract_patch_paths_from_grok_envelope("not json").is_empty());
+
+        // 3. apply_harvested_patch_to_worktree applies modified + new file diff cleanly,
+        //    and recovers if tracked files were dirtied by a prior failed attempt.
+        let td = temp_test_dir("grok_patch_apply");
+        let repo = td.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git = |a: &[&str]| {
+            let st = Command::new("git")
+                .args(a)
+                .current_dir(&repo)
+                .status()
+                .expect("git");
+            assert!(st.success(), "git {:?} failed", a);
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@whitemagic.local"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(repo.join("calc.py"), "def add(a, b):\n    return a - b\n").unwrap();
+        git(&["add", "calc.py"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Create a real patch fixing calc.py and adding helper.py
+        fs::write(repo.join("calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        fs::write(repo.join("helper.py"), "VALUE = 42\n").unwrap();
+        git(&["add", "-N", "helper.py"]);
+        let diff_out = Command::new("git")
+            .args(["diff", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let patch_file = td.join("harvested.patch");
+        fs::write(&patch_file, &diff_out.stdout).unwrap();
+
+        // Reset repo back to clean HEAD (including clearing intent-to-add index entry)
+        git(&["reset", "--hard", "-q", "HEAD"]);
+        let _ = fs::remove_file(repo.join("helper.py"));
+
+        // Clean apply
+        let (lines, msg) = apply_harvested_patch_to_worktree(&repo, &patch_file).unwrap();
+        assert!(lines > 0);
+        assert!(msg.contains("applied"));
+        assert!(fs::read_to_string(repo.join("calc.py")).unwrap().contains("return a + b"));
+        assert_eq!(fs::read_to_string(repo.join("helper.py")).unwrap(), "VALUE = 42\n");
+
+        // Dirty tracked file conflict -> clean-head fallback still applies cleanly
+        let _ = fs::remove_file(repo.join("helper.py"));
+        fs::write(repo.join("calc.py"), "def add(a, b):\n    return a * 999\n").unwrap();
+        let (lines2, msg2) = apply_harvested_patch_to_worktree(&repo, &patch_file).unwrap();
+        assert!(lines2 > 0);
+        assert!(msg2.contains("applied"));
+        assert!(fs::read_to_string(repo.join("calc.py")).unwrap().contains("return a + b"));
+
+        // Empty patch -> Ok((0, "empty patch"))
+        let empty_p = td.join("empty.patch");
+        fs::write(&empty_p, "   \n").unwrap();
+        let (lines3, msg3) = apply_harvested_patch_to_worktree(&repo, &empty_p).unwrap();
+        assert_eq!(lines3, 0);
+        assert_eq!(msg3, "empty patch");
 
         let _ = fs::remove_dir_all(&td);
     }

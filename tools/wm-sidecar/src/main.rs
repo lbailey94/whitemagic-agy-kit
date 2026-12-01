@@ -175,6 +175,59 @@ fn load_fleet_summary() -> Value {
     })
 }
 
+fn load_army_summary() -> Value {
+    let dir = handoff_cache_dir();
+    let state: Value = fs::read_to_string(dir.join("army_state.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let control: Value = fs::read_to_string(dir.join("army_control.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let queue_doc: Value = fs::read_to_string(dir.join("army_queue.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+    let present = !state.is_null() || !control.is_null() || !queue_doc.is_null();
+    let edicts = queue_doc
+        .get("edicts")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut queued = 0usize;
+    let mut stashed = 0usize;
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    for e in &edicts {
+        match e.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+            "queued" => queued += 1,
+            "stashed" => stashed += 1,
+            "done" => done += 1,
+            "failed" => failed += 1,
+            _ => {}
+        }
+    }
+    json!({
+        "present": present,
+        "status": state.get("status").and_then(|v| v.as_str()).unwrap_or("stopped"),
+        "directive": control.get("directive").and_then(|v| v.as_str()).unwrap_or("RUN"),
+        "control_seq": control.get("seq").and_then(|v| v.as_u64()).unwrap_or(0),
+        "rss_kb": state.get("rss_kb").and_then(|v| v.as_u64()).unwrap_or(0),
+        "pivots_completed": state.get("pivots_completed").and_then(|v| v.as_u64()).unwrap_or(0),
+        "active_mission": state.get("active_mission").cloned().unwrap_or(Value::Null),
+        "last_receipt": state.get("last_receipt").cloned().unwrap_or(Value::Null),
+        "queue": {
+            "total": edicts.len(),
+            "queued": queued,
+            "stashed": stashed,
+            "done": done,
+            "failed": failed,
+        },
+        "updated_at": state.get("ts").cloned().unwrap_or(Value::Null),
+    })
+}
+
 fn sim_ledger_path() -> PathBuf {
     env::var("WM_SIM_LEDGER")
         .ok()
@@ -1579,6 +1632,7 @@ fn build_status_payload(shared: &AppShared) -> Value {
         "tab_bridge": probe_tab_bridge_status(),
         "sim": load_sim_summary(5),
         "fleet": load_fleet_summary(),
+        "army": load_army_summary(),
     })
 }
 
@@ -1592,6 +1646,7 @@ fn webmcp_manifest() -> Value {
             {"name": "wm_sidecar_status", "method": "GET", "path": "/api/status", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
             {"name": "wm_sidecar_live", "method": "GET", "path": "/api/live", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
             {"name": "wm_sidecar_vitals", "method": "GET", "path": "/api/vitals", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
+            {"name": "wm_sidecar_army_status", "method": "GET", "path": "/api/army", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
             {"name": "wm_sidecar_crystals", "method": "GET", "path": "/api/crystals", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
             {"name": "wm_sidecar_receipts", "method": "GET", "path": "/api/receipts", "annotations": {"readOnlyHint": true, "idempotentHint": true}},
             {"name": "wm_sidecar_verify_receipt", "method": "POST", "path": "/api/receipt", "annotations": {"readOnlyHint": false, "destructiveHint": false}},
@@ -1804,6 +1859,7 @@ fn handle_client(mut stream: TcpStream, shared: Arc<AppShared>) {
                 let vitals = build_vitals_payload(&shared, conv.as_deref());
                 send_json(&mut stream, 200, &vitals);
             }
+            "/api/army" => send_json(&mut stream, 200, &json!({"ok": true, "army": load_army_summary()})),
             "/api/crystals" => send_json(&mut stream, 200, &json!({"ok": true, "crystals": list_crystals(30)})),
             "/api/receipts" => {
                 let mut rows = read_jsonl_tail(&bridge_ledger_path(), 30);
@@ -2286,9 +2342,10 @@ mod tests {
         assert_eq!(parsed["ctx_tok"], 42000);
         let _ = fs::remove_dir_all(&tmp_dir);
 
-        // Verify webmcp manifest registers wm_sidecar_vitals
+        // Verify webmcp manifest registers wm_sidecar_vitals and wm_sidecar_army_status
         let wm = webmcp_manifest();
         let tools = wm["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "wm_sidecar_vitals" && t["path"] == "/api/vitals"));
+        assert!(tools.iter().any(|t| t["name"] == "wm_sidecar_army_status" && t["path"] == "/api/army"));
     }
 }
