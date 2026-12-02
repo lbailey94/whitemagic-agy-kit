@@ -513,6 +513,181 @@ elif cmd == "export":
             recomputed = mod.sha256_canonical(r1["hashes"])
             self.assertEqual(r1["receipt_sha256"], recomputed)
 
+    def test_07_local_repo_suffix_resolution(self) -> None:
+        mod = _load_duel_module()
+        with tempfile.TemporaryDirectory(prefix="v4161-local-suffix-") as tmp:
+            td = Path(tmp)
+            repo = td / "repo"
+            _make_git_repo(repo)
+            # Create multiple candidates to verify src + shortest preference
+            app_cookies = repo / "packages" / "app" / "src" / "cookies" / "index.ts"
+            app_cookies.parent.mkdir(parents=True, exist_ok=True)
+            app_cookies.write_text(
+                "\n".join(f"export const line_{i} = {i};" for i in range(1, 30)) + "\n",
+                encoding="utf-8",
+            )
+            dist_cookies = repo / "packages" / "app" / "dist" / "cookies" / "index.ts"
+            dist_cookies.parent.mkdir(parents=True, exist_ok=True)
+            dist_cookies.write_text("// compiled dist\n", encoding="utf-8")
+            deep_cookies = repo / "packages" / "app" / "src" / "client" / "cookies" / "index.ts"
+            deep_cookies.parent.mkdir(parents=True, exist_ok=True)
+            deep_cookies.write_text("// deeper client copy\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "add cookies"], check=True, capture_output=True)
+
+            adv_text = "## Claims\n1. **C1:** Read `dontRememberToken` in `cookies/index.ts:10-14`.\n"
+            repo_meta = {"mode": "local_dir", "local_path": str(repo), "is_git": True}
+            citations = mod.parse_citations(adv_text, repo_meta)
+            self.assertIn("cookies/index.ts", citations)
+
+            slices, files_by_path = mod.extract_source_slices(
+                citations, repo_meta, cache_dir=td / "cache", context_lines=2
+            )
+            self.assertEqual(len(slices), 1)
+            sl = slices[0]
+            self.assertTrue(sl["ok"])
+            self.assertEqual(sl["path"], "packages/app/src/cookies/index.ts")
+            self.assertEqual(sl["resolved_from"], "cookies/index.ts")
+            self.assertEqual(sl["slice_start"], 8)
+            self.assertEqual(sl["slice_end"], 16)
+            self.assertIn("packages/app/src/cookies/index.ts", files_by_path)
+            self.assertEqual(files_by_path["packages/app/src/cookies/index.ts"]["resolved_from"], "cookies/index.ts")
+
+            metrics = mod.compute_slice_metrics(slices)
+            self.assertEqual(metrics["missing_slices_count"], 0)
+            self.assertEqual(metrics["resolved_shorthand_count"], 1)
+
+    def test_08_github_tree_api_suffix_resolution_and_range_dedup(self) -> None:
+        mod = _load_duel_module()
+        import urllib.error
+
+        with tempfile.TemporaryDirectory(prefix="v4161-gh-suffix-") as tmp:
+            td = Path(tmp)
+            sha = "8c5c68010b1b4d0d820f16b4b67917258bcec858"
+            repo_meta = {
+                "mode": "github_sha",
+                "repo_spec": f"better-auth/better-auth@{sha}",
+                "local_path": None,
+                "github_repo": "better-auth/better-auth",
+                "commit_sha": sha,
+                "is_git": False,
+                "scout": {"ok": True, "source": "github_pinned_sha", "map_sha256": "abc"},
+            }
+            adv_text = (
+                "## Claims\n"
+                "1. **C1:** See `packages/better-auth/src/cookies/index.ts:358-364` and "
+                "`cookies/index.ts:365-371`.\n"
+            )
+            citations = mod.parse_citations(adv_text, repo_meta)
+            self.assertIn("cookies/index.ts", citations)
+            self.assertIn("packages/better-auth/src/cookies/index.ts", citations)
+
+            cookies_src = "\n".join(f"export const c_{i} = {i};" for i in range(1, 385)) + "\n"
+            tree_json = json.dumps(
+                {
+                    "sha": sha,
+                    "truncated": False,
+                    "tree": [
+                        {"path": "packages/better-auth/src/cookies", "type": "tree"},
+                        {"path": "packages/better-auth/src/cookies/index.ts", "type": "blob"},
+                        {"path": "packages/better-auth/src/index.ts", "type": "blob"},
+                    ],
+                }
+            ).encode("utf-8")
+
+            class _FakeResp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            seen_urls: list[str] = []
+            seen_auth: list[str | None] = []
+
+            def _fake_urlopen(req, timeout=20):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                seen_urls.append(url)
+                seen_auth.append(req.headers.get("Authorization") if hasattr(req, "headers") else None)
+                if f"raw.githubusercontent.com/better-auth/better-auth/{sha}/cookies/index.ts" in url:
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+                if f"api.github.com/repos/better-auth/better-auth/git/trees/{sha}?recursive=1" in url:
+                    return _FakeResp(tree_json)
+                if f"raw.githubusercontent.com/better-auth/better-auth/{sha}/packages/better-auth/src/cookies/index.ts" in url:
+                    return _FakeResp(cookies_src.encode("utf-8"))
+                raise AssertionError(f"Unexpected URL: {url}")
+
+            cache_dir = td / "cache"
+            with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test_token"}, clear=False):
+                with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                    slices, files_by_path = mod.extract_source_slices(
+                        citations, repo_meta, cache_dir=cache_dir, context_lines=5
+                    )
+
+            # Deduplicated into one merged slice covering L353..L376!
+            self.assertEqual(len(slices), 1)
+            sl = slices[0]
+            self.assertTrue(sl["ok"])
+            self.assertEqual(sl["path"], "packages/better-auth/src/cookies/index.ts")
+            self.assertEqual(sl["resolved_from"], "cookies/index.ts")
+            self.assertEqual(sl["slice_start"], 353)
+            self.assertEqual(sl["slice_end"], 376)
+            self.assertEqual(sl["cited_ranges"], [[358, 364], [365, 371]])
+            self.assertIn("0365: export const c_365 = 365;", sl["numbered_text"])
+            self.assertEqual(len(files_by_path), 1)
+
+            # Tree API was called once with Bearer header and cached on disk
+            tree_calls = [i for i, u in enumerate(seen_urls) if "/git/trees/" in u]
+            self.assertEqual(len(tree_calls), 1)
+            self.assertEqual(seen_auth[tree_calls[0]], "Bearer ghp_test_token")
+            tree_cache_files = list((cache_dir / "_trees").glob("*.json"))
+            self.assertEqual(len(tree_cache_files), 1)
+
+    def test_09_missing_slices_count_surfacing_and_warning_banner(self) -> None:
+        mod = _load_duel_module()
+        with tempfile.TemporaryDirectory(prefix="v4161-missing-") as tmp:
+            td = Path(tmp)
+            repo = td / "repo"
+            _make_git_repo(repo)
+            adv = td / "adv.md"
+            adv.write_text(
+                "## Claims\n"
+                "1. **C1:** `src/routes.ts:9-14` calls `createSession` and references `missing/does-not-exist.ts:10-20`.\n",
+                encoding="utf-8",
+            )
+            out_dir = td / "out"
+            stdout_buf = io.StringIO()
+            with mock.patch("sys.stdout", stdout_buf):
+                rc = mod.main(
+                    [
+                        "--advisory",
+                        str(adv),
+                        "--repo",
+                        str(repo),
+                        "--output-dir",
+                        str(out_dir),
+                        "--dry-run",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+
+            summary = json.loads(stdout_buf.getvalue())
+            self.assertEqual(summary["missing_slices_count"], 1)
+            self.assertEqual(summary["missing_paths"], ["missing/does-not-exist.ts"])
+            self.assertEqual(summary["resolved_shorthand_count"], 0)
+
+            report_txt = (out_dir / "VIOLET_DUEL_REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("missing_slices_count=1", report_txt)
+            self.assertIn("> [!WARNING]", report_txt)
+            self.assertIn("missing/does-not-exist.ts", report_txt)
+
+            receipt = json.loads((out_dir / "violet_duel_receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["missing_slices_count"], 1)
+            self.assertEqual(receipt["hashes"]["missing_slices_count"], 1)
+            self.assertEqual(receipt["missing_paths"], ["missing/does-not-exist.ts"])
+            self.assertEqual(receipt["receipt_sha256"], mod.sha256_canonical(receipt["hashes"]))
+
 
 if __name__ == "__main__":
     unittest.main()

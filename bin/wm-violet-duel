@@ -752,6 +752,160 @@ def fetch_source_file(
     return {"path": safe, "ok": False, "error": "no source backend could resolve file"}
 
 
+def list_repo_paths(
+    repo_meta: dict[str, Any],
+    *,
+    cache_dir: Path,
+    timeout: int = 20,
+) -> list[str]:
+    """Lazily list and cache relative file paths in the target repo or pinned GitHub tree."""
+    cached_paths = repo_meta.get("_tree_paths")
+    if isinstance(cached_paths, list):
+        return cached_paths
+
+    mode = repo_meta.get("mode")
+    sha = repo_meta.get("commit_sha")
+    local_root = Path(repo_meta["local_path"]) if repo_meta.get("local_path") else None
+    paths: list[str] = []
+
+    if mode == "local_dir" and local_root is not None:
+        if repo_meta.get("is_git"):
+            p_ls = _git_run(local_root, ["ls-files", "--cached", "--others", "--exclude-standard"])
+            if p_ls.returncode == 0:
+                paths = [ln.strip() for ln in p_ls.stdout.splitlines() if ln.strip()]
+        if not paths:
+            walked: list[str] = []
+            for root_dir, dirs, files in os.walk(local_root):
+                dirs[:] = sorted(d for d in dirs if d != ".git")
+                rel_base = Path(root_dir).relative_to(local_root)
+                for fn in sorted(files):
+                    rel = (rel_base / fn).as_posix()
+                    if rel.startswith("./"):
+                        rel = rel[2:]
+                    walked.append(rel)
+            paths = walked
+        paths = list(dict.fromkeys(paths))
+        repo_meta["_tree_paths"] = paths
+        return paths
+
+    if mode == "local_git_sha" and local_root is not None and sha:
+        p_tree = _git_run(local_root, ["ls-tree", "-r", "--name-only", sha])
+        if p_tree.returncode == 0:
+            paths = [ln.strip() for ln in p_tree.stdout.splitlines() if ln.strip()]
+            paths = list(dict.fromkeys(paths))
+            repo_meta["_tree_paths"] = paths
+            return paths
+
+    gh_repo = repo_meta.get("github_repo")
+    if gh_repo and sha:
+        tree_cache = cache_dir / "_trees" / f"{sanitize_id(gh_repo.replace('/', '__'), 64)}_{sha}.json"
+        if tree_cache.is_file():
+            try:
+                cached_obj = json.loads(tree_cache.read_text(encoding="utf-8"))
+                if isinstance(cached_obj, dict) and isinstance(cached_obj.get("paths"), list):
+                    paths = [str(p) for p in cached_obj["paths"] if str(p).strip()]
+                    repo_meta["_tree_paths"] = paths
+                    return paths
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        api_url = f"https://api.github.com/repos/{gh_repo}/git/trees/{sha}?recursive=1"
+        headers: dict[str, str] = {
+            "User-Agent": "wm-violet-duel",
+            "Accept": "application/vnd.github+json",
+        }
+        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        tree_payload: dict[str, Any] | None = None
+        req = urllib.request.Request(api_url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                tree_payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        except (urllib.error.URLError, OSError, TimeoutError, json.JSONDecodeError):
+            gh_bin = shutil.which("gh")
+            if gh_bin:
+                try:
+                    p_gh = subprocess.run(
+                        [gh_bin, "api", f"repos/{gh_repo}/git/trees/{sha}?recursive=1"],
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                    if p_gh.returncode == 0 and p_gh.stdout.strip():
+                        tree_payload = json.loads(p_gh.stdout)
+                except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+                    tree_payload = None
+
+        if isinstance(tree_payload, dict) and isinstance(tree_payload.get("tree"), list):
+            paths = [
+                str(item["path"])
+                for item in tree_payload["tree"]
+                if isinstance(item, dict) and item.get("path") and item.get("type", "blob") == "blob"
+            ]
+            paths = list(dict.fromkeys(paths))
+            try:
+                tree_cache.parent.mkdir(parents=True, exist_ok=True)
+                tree_cache.write_text(
+                    json.dumps(
+                        {
+                            "github_repo": gh_repo,
+                            "commit_sha": sha,
+                            "truncated": bool(tree_payload.get("truncated")),
+                            "paths": paths,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+    repo_meta["_tree_paths"] = paths
+    return paths
+
+
+def resolve_shorthand_path(
+    raw_path: str,
+    repo_meta: dict[str, Any],
+    *,
+    cache_dir: Path,
+    timeout: int = 20,
+) -> str | None:
+    """Resolve a shorthand cited path (e.g. `cookies/index.ts`) via suffix matching against repo tree."""
+    safe = _safe_rel_path(raw_path)
+    if not safe:
+        return None
+    tree_paths = list_repo_paths(repo_meta, cache_dir=cache_dir, timeout=timeout)
+    if not tree_paths:
+        return None
+
+    matches = [p for p in tree_paths if p == safe or p.endswith("/" + safe)]
+    if not matches:
+        return None
+
+    shorthand_lower = safe.lower()
+    shorthand_has_non_prod = any(
+        k in shorthand_lower for k in ("test", "spec", "dist", "build", "docs", "example", "fixture")
+    )
+
+    def _rank(path_str: str) -> tuple[int, int, int, int, str]:
+        parts = path_str.split("/")
+        dir_parts = [seg.lower() for seg in parts[:-1]]
+        is_non_prod = 0
+        if not shorthand_has_non_prod and any(
+            seg in ("test", "tests", "__tests__", "dist", "build", "docs", "examples", "example", "fixtures")
+            for seg in dir_parts
+        ):
+            is_non_prod = 1
+        has_src = 0 if "src" in dir_parts else 1
+        return (is_non_prod, has_src, len(parts), len(path_str), path_str)
+
+    matches.sort(key=_rank)
+    return matches[0]
+
+
 def merge_ranges(ranges: list[tuple[int, int]], *, context: int, total_lines: int) -> list[dict[str, Any]]:
     """Expand cited (start, end) ranges by +/-context lines and merge overlaps."""
     if total_lines <= 0:
@@ -767,11 +921,13 @@ def merge_ranges(ranges: list[tuple[int, int]], *, context: int, total_lines: in
 
     merged: list[dict[str, Any]] = []
     for ss, se, raw_r in expanded:
+        raw_pair = list(raw_r)
         if merged and ss <= merged[-1]["slice_end"] + 1:
             merged[-1]["slice_end"] = max(merged[-1]["slice_end"], se)
-            merged[-1]["cited_ranges"].append(list(raw_r))
+            if raw_pair not in merged[-1]["cited_ranges"]:
+                merged[-1]["cited_ranges"].append(raw_pair)
         else:
-            merged.append({"slice_start": ss, "slice_end": se, "cited_ranges": [list(raw_r)]})
+            merged.append({"slice_start": ss, "slice_end": se, "cited_ranges": [raw_pair]})
     return merged
 
 
@@ -782,36 +938,69 @@ def extract_source_slices(
     cache_dir: Path,
     context_lines: int = DEFAULT_CONTEXT_LINES,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Fetch cited files and build numbered source slices with per-slice SHA-256 hashes."""
+    """Fetch cited files (with suffix-tree shorthand resolution) and build numbered SHA-256 slices."""
+    resolved_entries: dict[str, dict[str, Any]] = {}
+    missing_entries: dict[str, dict[str, Any]] = {}
+
+    for raw_path in sorted(citations.keys()):
+        raw_ranges = list(citations[raw_path])
+        if raw_path in resolved_entries:
+            resolved_entries[raw_path]["ranges"].extend(raw_ranges)
+            continue
+
+        fmeta = fetch_source_file(raw_path, repo_meta, cache_dir=cache_dir)
+        if fmeta.get("ok"):
+            canon = fmeta["path"]
+            entry = resolved_entries.setdefault(
+                canon,
+                {"fmeta": fmeta, "ranges": [], "resolved_from": []},
+            )
+            entry["ranges"].extend(raw_ranges)
+            continue
+
+        cand_path = resolve_shorthand_path(raw_path, repo_meta, cache_dir=cache_dir)
+        if cand_path:
+            if cand_path in resolved_entries:
+                entry = resolved_entries[cand_path]
+                entry["ranges"].extend(raw_ranges)
+                if raw_path != cand_path and raw_path not in entry["resolved_from"]:
+                    entry["resolved_from"].append(raw_path)
+                continue
+            fmeta2 = fetch_source_file(cand_path, repo_meta, cache_dir=cache_dir)
+            if fmeta2.get("ok"):
+                canon = fmeta2["path"]
+                entry = resolved_entries.setdefault(
+                    canon,
+                    {"fmeta": fmeta2, "ranges": [], "resolved_from": []},
+                )
+                entry["ranges"].extend(raw_ranges)
+                if raw_path != canon and raw_path not in entry["resolved_from"]:
+                    entry["resolved_from"].append(raw_path)
+                continue
+            missing_entries[raw_path] = {"fmeta": fmeta2, "ranges": raw_ranges}
+            continue
+
+        missing_entries[raw_path] = {"fmeta": fmeta, "ranges": raw_ranges}
+
     slices: list[dict[str, Any]] = []
     files_by_path: dict[str, dict[str, Any]] = {}
     slice_idx = 0
 
-    for rel_path in sorted(citations.keys()):
-        raw_ranges = citations[rel_path]
-        fmeta = fetch_source_file(rel_path, repo_meta, cache_dir=cache_dir)
-        files_by_path[rel_path] = fmeta
-        if not fmeta.get("ok"):
-            slice_idx += 1
-            slices.append(
-                {
-                    "slice_id": f"S{slice_idx}",
-                    "path": rel_path,
-                    "ok": False,
-                    "error": fmeta.get("error", "missing"),
-                    "cited_ranges": [list(r) for r in raw_ranges],
-                    "slice_start": 0,
-                    "slice_end": 0,
-                    "total_lines": 0,
-                    "numbered_text": "",
-                    "sha256": sha256_text(f"MISSING:{rel_path}:{fmeta.get('error', '')}"),
-                }
-            )
-            continue
+    for canon in sorted(resolved_entries.keys()):
+        entry = resolved_entries[canon]
+        fmeta = dict(entry["fmeta"])
+        aliases: list[str] = entry["resolved_from"]
+        if aliases:
+            fmeta["resolved_from"] = aliases[0] if len(aliases) == 1 else ", ".join(aliases)
+            fmeta["resolved_from_list"] = list(aliases)
+        else:
+            fmeta["resolved_from"] = None
+            fmeta["resolved_from_list"] = []
+        files_by_path[canon] = fmeta
 
         all_lines = fmeta["text"].splitlines()
         total_lines = len(all_lines)
-        merged = merge_ranges(raw_ranges, context=context_lines, total_lines=total_lines)
+        merged = merge_ranges(entry["ranges"], context=context_lines, total_lines=total_lines)
         for blk in merged:
             slice_idx += 1
             ss, se = blk["slice_start"], blk["slice_end"]
@@ -823,7 +1012,9 @@ def extract_source_slices(
             slices.append(
                 {
                     "slice_id": f"S{slice_idx}",
-                    "path": rel_path,
+                    "path": canon,
+                    "resolved_from": fmeta["resolved_from"],
+                    "resolved_aliases": list(aliases),
                     "ok": True,
                     "origin": fmeta.get("origin"),
                     "cited_ranges": blk["cited_ranges"],
@@ -835,7 +1026,54 @@ def extract_source_slices(
                 }
             )
 
+    for miss_path in sorted(missing_entries.keys()):
+        miss = missing_entries[miss_path]
+        fmeta = dict(miss["fmeta"])
+        fmeta["resolved_from"] = None
+        fmeta["resolved_from_list"] = []
+        files_by_path[miss_path] = fmeta
+        slice_idx += 1
+        slices.append(
+            {
+                "slice_id": f"S{slice_idx}",
+                "path": miss_path,
+                "resolved_from": None,
+                "resolved_aliases": [],
+                "ok": False,
+                "origin": fmeta.get("origin"),
+                "error": fmeta.get("error", "missing"),
+                "cited_ranges": [list(r) for r in miss["ranges"]],
+                "slice_start": 0,
+                "slice_end": 0,
+                "total_lines": 0,
+                "numbered_text": "",
+                "sha256": sha256_text(f"MISSING:{miss_path}:{fmeta.get('error', '')}"),
+            }
+        )
+
     return slices, files_by_path
+
+
+def compute_slice_metrics(slices: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute missing_slices_count, missing_paths, and resolved_shorthand_count."""
+    missing = [sl for sl in slices if not sl.get("ok")]
+    missing_paths = sorted({str(sl.get("path")) for sl in missing if sl.get("path")})
+    resolved_aliases: set[str] = set()
+    for sl in slices:
+        if not sl.get("ok"):
+            continue
+        aliases = sl.get("resolved_aliases")
+        if isinstance(aliases, list) and aliases:
+            resolved_aliases.update(str(a) for a in aliases if a)
+        elif sl.get("resolved_from"):
+            resolved_aliases.add(str(sl["resolved_from"]))
+    return {
+        "slices_count": len(slices),
+        "missing_slices_count": len(missing),
+        "missing_paths": missing_paths,
+        "resolved_shorthand_count": len(resolved_aliases),
+        "resolved_shorthand_paths": sorted(resolved_aliases),
+    }
 
 
 def _format_duel_context(
@@ -854,9 +1092,10 @@ def _format_duel_context(
             )
             continue
         cited_desc = ", ".join(f"L{a}-L{b}" for a, b in sl["cited_ranges"]) or "preview"
+        resolved_note = f" | resolved_from={sl['resolved_from']}" if sl.get("resolved_from") else ""
         slice_blocks.append(
             f"### [{sl['slice_id']}] `{sl['path']}:{sl['slice_start']}-{sl['slice_end']}` "
-            f"(cited: {cited_desc} | total_lines={sl['total_lines']} | sha256={sl['sha256'][:12]})\n"
+            f"(cited: {cited_desc}{resolved_note} | total_lines={sl['total_lines']} | sha256={sl['sha256'][:12]})\n"
             f"```\n{sl['numbered_text']}\n```"
         )
     slices_md = "\n\n".join(slice_blocks) if slice_blocks else "_(No source slices extracted.)_"
@@ -1257,6 +1496,9 @@ def _resolve_cited_file(raw_ref: str, files_by_path: dict[str, dict[str, Any]]) 
     cleaned = raw_ref.strip().strip("`'\"").lstrip("./")
     if cleaned in files_by_path:
         return cleaned
+    for fpath, fmeta in files_by_path.items():
+        if cleaned in (fmeta.get("resolved_from_list") or []) or fmeta.get("resolved_from") == cleaned:
+            return fpath
     matches = [p for p in files_by_path if p.endswith("/" + cleaned) or p.endswith(cleaned)]
     if len(matches) == 1:
         return matches[0]
@@ -1565,6 +1807,9 @@ def render_duel_report(
     scout = repo_meta.get("scout") or {}
     verdict = judge["overall_verdict"]
     vc = judge["verdict_counts"]
+    smetrics = compute_slice_metrics(slices)
+    missing_count = smetrics["missing_slices_count"]
+    resolved_count = smetrics["resolved_shorthand_count"]
     sha_short = (repo_meta.get("commit_sha") or "working-tree")[:12]
     target_label = repo_meta.get("github_repo") or repo_meta.get("local_path") or repo_meta["repo_spec"]
 
@@ -1575,21 +1820,36 @@ def render_duel_report(
         f"- **Advisory Audited:** [{advisory_path.name}](file://{advisory_path.resolve()})",
         f"- **Scout / Map Ref:** `map_sha256={str(scout.get('map_sha256') or '')[:12]}` (`source={scout.get('source', 'unknown')}`)",
         f"- **Duel Mode:** `{duel['mode']}` | **Preset:** `{duel['preset']}` | **Judge Mode:** `{judge['judge_mode']}` | **empty_cwd:** `{duel['empty_cwd']}`",
+        f"- **Source Grounding:** `slices={smetrics['slices_count']}` | `missing_slices_count={missing_count}` | `resolved_shorthand_count={resolved_count}`",
         f"- **Duel Verdict:** **`{verdict}`** *(Claims: `SURVIVED={vc['SURVIVED']}`, `WEAKENED={vc['WEAKENED']}`, `FALSIFIED={vc['FALSIFIED']}` | Discrepancies: `{len(judge['discrepancies'])}`)*",
         "",
-        "---",
-        "",
-        "## 1. Scout & Ground Truth Telemetry",
-        "",
-        "### 1.1 Scout / Source Backend",
-        "",
-        (scout.get("battlefield_map") or "_(no battlefield map)_").strip(),
-        "",
-        "### 1.2 Extracted Source Slices (SHA-256 Grounded)",
-        "",
-        "| Slice | File | Cited Lines | Extracted Window | Total Lines | Slice SHA-256 |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
+    if missing_count > 0:
+        missing_list = ", ".join(f"`{p}`" for p in smetrics["missing_paths"])
+        lines.extend(
+            [
+                "> [!WARNING]",
+                f"> **Ungrounded Source Slices (`missing_slices_count={missing_count}`):** The following cited path(s) could not be resolved or fetched and were absent from the duel context: {missing_list}. Do not treat this verdict as fully source-grounded until missing citations are resolved.",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "---",
+            "",
+            "## 1. Scout & Ground Truth Telemetry",
+            "",
+            "### 1.1 Scout / Source Backend",
+            "",
+            (scout.get("battlefield_map") or "_(no battlefield map)_").strip(),
+            "",
+            "### 1.2 Extracted Source Slices (SHA-256 Grounded)",
+            "",
+            "| Slice | File | Cited Lines | Extracted Window | Total Lines | Slice SHA-256 |",
+            "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        ]
+    )
     for sl in slices:
         if sl.get("ok"):
             cited_str = ", ".join(f"L{a}-L{b}" for a, b in sl["cited_ranges"]) or "preview"
@@ -1599,8 +1859,11 @@ def render_duel_report(
             cited_str = ", ".join(f"L{a}-L{b}" for a, b in sl["cited_ranges"]) or "-"
             win = f"MISSING ({_md_cell(str(sl.get('error', '')), 60)})"
             tot = "0"
+        file_cell = f"`{sl['path']}`"
+        if sl.get("resolved_from"):
+            file_cell = f"`{sl['path']}` *(from `{sl['resolved_from']}`)*"
         lines.append(
-            f"| **{sl['slice_id']}** | `{sl['path']}` | `{cited_str}` | `{win}` | `{tot}` | `{sl['sha256'][:12]}` |"
+            f"| **{sl['slice_id']}** | {file_cell} | `{cited_str}` | `{win}` | `{tot}` | `{sl['sha256'][:12]}` |"
         )
     if not slices:
         lines.append("| - | _(none cited)_ | - | - | - | - |")
@@ -1677,6 +1940,7 @@ def build_receipt(
     """Build deterministic canonical SHA-256 receipt `violet_duel_receipt.json`."""
     advisory_sha = sha256_text(advisory_text)
     scout_sha = sha256_canonical(repo_meta.get("scout") or {})
+    smetrics = compute_slice_metrics(slices)
     slice_hashes = [
         {
             "slice_id": sl["slice_id"],
@@ -1692,6 +1956,8 @@ def build_receipt(
         "advisory_sha256": advisory_sha,
         "scout_sha256": scout_sha,
         "slice_hashes": slice_hashes,
+        "missing_slices_count": smetrics["missing_slices_count"],
+        "resolved_shorthand_count": smetrics["resolved_shorthand_count"],
         "skeptic_sha256": duel["skeptic"]["sha256"],
         "red_sha256": duel["red"]["sha256"],
         "judge_sha256": judge["sha256"],
@@ -1703,6 +1969,11 @@ def build_receipt(
         "created_at": utc_now_iso(),
         "verdict": judge["overall_verdict"],
         "verdict_counts": judge["verdict_counts"],
+        "slices_count": smetrics["slices_count"],
+        "missing_slices_count": smetrics["missing_slices_count"],
+        "missing_paths": smetrics["missing_paths"],
+        "resolved_shorthand_count": smetrics["resolved_shorthand_count"],
+        "resolved_shorthand_paths": smetrics["resolved_shorthand_paths"],
         "discrepancies_count": len(judge["discrepancies"]),
         "advisory_path": str(advisory_path),
         "report_path": str(report_path),
@@ -1841,12 +2112,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
+    smetrics = compute_slice_metrics(slices)
     summary = {
         "ok": True,
         "verdict": judge["overall_verdict"],
         "verdict_counts": judge["verdict_counts"],
         "claims_count": len(claims),
-        "slices_count": len(slices),
+        "slices_count": smetrics["slices_count"],
+        "missing_slices_count": smetrics["missing_slices_count"],
+        "missing_paths": smetrics["missing_paths"],
+        "resolved_shorthand_count": smetrics["resolved_shorthand_count"],
+        "resolved_shorthand_paths": smetrics["resolved_shorthand_paths"],
         "discrepancies_count": len(judge["discrepancies"]),
         "scout_mode": repo_meta["mode"],
         "duel_mode": duel["mode"],
@@ -1859,7 +2135,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(
             f"wm-violet-duel: verdict={summary['verdict']} claims={summary['claims_count']} "
-            f"slices={summary['slices_count']} discrepancies={summary['discrepancies_count']}\n"
+            f"slices={summary['slices_count']} missing={summary['missing_slices_count']} "
+            f"resolved_shorthand={summary['resolved_shorthand_count']} discrepancies={summary['discrepancies_count']}\n"
             f"  report:  {report_path}\n"
             f"  receipt: {receipt_path} (sha256={receipt['receipt_sha256']})"
         )
