@@ -165,12 +165,18 @@ fn emit_ganying_best_effort(topic: &str, sutra: &str, msg: &str, cpr: &str) {
     if std::env::var("WM_GANYING_DISABLE").as_deref() == Ok("1") {
         return;
     }
-    let Some(gy_bin) = crate::find_exec("wm-ganying") else {
+    let (bin_path, use_subcmd) = if let Some(fast) = crate::find_exec("wm-ganying-emit") {
+        (fast, false)
+    } else if let Some(py) = crate::find_exec("wm-ganying") {
+        (py, true)
+    } else {
         return;
     };
-    let mut cmd = Command::new(gy_bin);
+    let mut cmd = Command::new(bin_path);
+    if use_subcmd {
+        cmd.arg("emit");
+    }
     cmd.args([
-        "emit",
         "--topic",
         topic,
         "--src",

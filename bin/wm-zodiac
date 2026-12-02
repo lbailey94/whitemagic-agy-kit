@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -S
 """wm-zodiac — Executable Alchemical Zodiacal Unification Primitives (Gen 1–4).
 
 Translates docs/ALCHEMICAL_ZODIACAL_UNIFICATION_BLUEPRINT.md into deterministic,
@@ -24,8 +24,11 @@ import json
 import math
 import os
 import re
+import signal
+import socket
 import sqlite3
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -664,14 +667,19 @@ class ZodiacStateStore:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path.expanduser()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn: sqlite3.Connection | None = None
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
         conn = sqlite3.connect(str(self.db_path), timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=4000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        self._conn = conn
         return conn
 
     def _init_db(self) -> None:
@@ -778,6 +786,73 @@ class ZodiacStateStore:
                     )
                     for r in p_rows
                 ]
+
+    def save_step_delta(
+        self,
+        pipe: "ZodiacalRoundPipeline",
+        *,
+        hit_prefix_hex: str | None = None,
+        touched_sector_idx: int | None = None,
+        new_sectors_from: int | None = None,
+        new_probe: "CuriosityProbe | None" = None,
+    ) -> None:
+        """Fast dirty-only WAL commit (avoids rewriting all 430+ Engram rows on every step)."""
+        now_ms = int(time.time() * 1000)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO agni_state(id, step_count, base_gana, recent_json, updated_ms) VALUES(1,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET step_count=excluded.step_count, base_gana=excluded.base_gana, "
+                "recent_json=excluded.recent_json, updated_ms=excluded.updated_ms",
+                (
+                    pipe.agni.step_count,
+                    pipe.agni.base_gana,
+                    json.dumps([[g, t] for g, t in pipe.agni._recent_keys[-16:]]),
+                    now_ms,
+                ),
+            )
+            if hit_prefix_hex:
+                conn.execute(
+                    "UPDATE engram_anchors SET hits = hits + 1 WHERE prefix_hex = ?",
+                    (hit_prefix_hex,),
+                )
+            if touched_sector_idx is not None and 0 <= touched_sector_idx < len(pipe.curiosity.sectors):
+                s = pipe.curiosity.sectors[touched_sector_idx]
+                conn.execute(
+                    "INSERT INTO curiosity_sectors(sector_id,address_json,poincare_radius,tension,subdivided,awakened_0star) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT(sector_id) DO UPDATE SET "
+                    "poincare_radius=excluded.poincare_radius, tension=excluded.tension, "
+                    "subdivided=excluded.subdivided, awakened_0star=excluded.awakened_0star",
+                    (s.sector_id, json.dumps(s.address_9adic), s.poincare_radius, s.tension, int(s.subdivided), s.awakened_0star),
+                )
+            if new_sectors_from is not None:
+                for s in pipe.curiosity.sectors[new_sectors_from:]:
+                    conn.execute(
+                        "INSERT INTO curiosity_sectors(sector_id,address_json,poincare_radius,tension,subdivided,awakened_0star) "
+                        "VALUES(?,?,?,?,?,?) ON CONFLICT(sector_id) DO UPDATE SET "
+                        "poincare_radius=excluded.poincare_radius, tension=excluded.tension, "
+                        "subdivided=excluded.subdivided, awakened_0star=excluded.awakened_0star",
+                        (s.sector_id, json.dumps(s.address_9adic), s.poincare_radius, s.tension, int(s.subdivided), s.awakened_0star),
+                    )
+            if new_probe is not None:
+                p = new_probe
+                conn.execute(
+                    "INSERT INTO curiosity_probes(probe_id,address_json,phase_shift_deg,epistemic_tension,unasked_question,"
+                    "suggested_gana_opcode,suggested_gate,provenance,write_authority,status,resolved_cpr) "
+                    "VALUES(?,?,?,?,?,?,?,?,0,?,?) ON CONFLICT(probe_id) DO UPDATE SET "
+                    "status=excluded.status, resolved_cpr=excluded.resolved_cpr",
+                    (
+                        p.probe_id,
+                        json.dumps(p.address_9adic),
+                        p.soliton_phase_shift_deg,
+                        p.epistemic_tension,
+                        p.unasked_question,
+                        p.suggested_gana_opcode,
+                        p.suggested_gate,
+                        p.provenance,
+                        p.status,
+                        p.resolved_cpr,
+                    ),
+                )
 
     def save_from(self, pipe: "ZodiacalRoundPipeline") -> None:
         now_ms = int(time.time() * 1000)
@@ -889,13 +964,22 @@ class ZodiacalRoundPipeline:
             if engram_res["hit"]
             else agni_step.gana_opcode
         )
+        prev_sec_len = len(self.curiosity.sectors)
+        prev_probe_len = len(self.curiosity.probes)
         ranked = satkona_rank(candidates or [], query=intent, recent_texts=recent_texts)
         curiosity_res = self.curiosity.stimulate(
             intent,
             gana_opcode=active_gana,
             tension_boost=tension_boost + (0.15 if not engram_res["hit"] else 0.0),
         )
-        self.save()
+        if self.store is not None:
+            self.store.save_step_delta(
+                self,
+                hit_prefix_hex=(engram_res["prefix_hex"] if engram_res["hit"] else None),
+                touched_sector_idx=int(curiosity_res["sector"]),
+                new_sectors_from=(prev_sec_len if len(self.curiosity.sectors) > prev_sec_len else None),
+                new_probe=(self.curiosity.probes[-1] if len(self.curiosity.probes) > prev_probe_len else None),
+            )
 
         return {
             "ok": True,
@@ -953,6 +1037,42 @@ class ZodiacalRoundPipeline:
             "version": self.engram.version,
         }
 
+    def _process_bus_event(
+        self,
+        bus: Any,
+        ev: dict[str, Any],
+        *,
+        emit_back: bool = True,
+        host_telem: AshbyTelemetry | None = None,
+    ) -> dict[str, Any] | None:
+        if str(ev.get("src") or "") == "wm-zodiac":
+            return None
+        hop = int(ev.get("hop") or 0)
+        if hop >= 3:
+            return None
+        topic = str(ev.get("topic") or "")
+        msg = str(ev.get("msg") or "")
+        intent = f"{topic} {msg}".strip()
+        low = intent.lower()
+        anomaly = any(k in low for k in ("fail", "veto", "error", "reverted", "drop", "pour_warn"))
+        boost = 0.35 if anomaly else 0.05
+        res = self.step(intent=intent, telemetry=host_telem or sample_host_ashby_telemetry(), tension_boost=boost)
+        probe = res["curiosity"].get("probe_emitted")
+        causal = None
+        if probe is not None and emit_back:
+            em = bus.emit(
+                topic="zodiac.probe",
+                src="wm-zodiac",
+                msg=f"{probe['probe_id']} gate={probe['suggested_gate']} q={probe['unasked_question'][:140]}",
+                sutra="生",
+                prov="recalled",
+                hop=hop + 1,
+                parent=int(ev["seq"]),
+                truncate=True,
+            )
+            causal = {"parent_seq": int(ev["seq"]), "hop": hop + 1, "emit": em}
+        return {"processed": True, "probe": probe, "causal": causal}
+
     def watch_ganying(
         self,
         *,
@@ -975,34 +1095,14 @@ class ZodiacalRoundPipeline:
         host_telem = sample_host_ashby_telemetry()
 
         for ev in events:
-            if str(ev.get("src") or "") == "wm-zodiac":
+            out = self._process_bus_event(bus, ev, emit_back=emit_back, host_telem=host_telem)
+            if out is None:
                 continue
-            hop = int(ev.get("hop") or 0)
-            if hop >= 3:
-                continue
-            topic = str(ev.get("topic") or "")
-            msg = str(ev.get("msg") or "")
-            intent = f"{topic} {msg}".strip()
-            low = intent.lower()
-            anomaly = any(k in low for k in ("fail", "veto", "error", "reverted", "drop", "pour_warn"))
-            boost = 0.35 if anomaly else 0.05
-            res = self.step(intent=intent, telemetry=host_telem, tension_boost=boost)
             processed += 1
-            probe = res["curiosity"].get("probe_emitted")
-            if probe is not None:
+            if out["probe"] is not None:
                 probes_emitted += 1
-                if emit_back:
-                    em = bus.emit(
-                        topic="zodiac.probe",
-                        src="wm-zodiac",
-                        msg=f"{probe['probe_id']} gate={probe['suggested_gate']} q={probe['unasked_question'][:140]}",
-                        sutra="生",
-                        prov="recalled",
-                        hop=hop + 1,
-                        parent=int(ev["seq"]),
-                        truncate=True,
-                    )
-                    causal_emits.append({"parent_seq": int(ev["seq"]), "hop": hop + 1, "emit": em})
+            if out["causal"] is not None:
+                causal_emits.append(out["causal"])
 
         bus.close()
         return {
@@ -1013,6 +1113,121 @@ class ZodiacalRoundPipeline:
             "processed": processed,
             "probes_emitted": probes_emitted,
             "causal_emits": causal_emits,
+        }
+
+    def serve_reactive(
+        self,
+        *,
+        bus_db: Path | None = None,
+        bus_sock: Path | None = None,
+        rpc_sock: Path | None = None,
+        consumer: str = "wm-zodiac",
+        stop_after_s: float | None = None,
+        emit_back: bool = True,
+    ) -> dict[str, Any]:
+        """Event-driven UDS subscriber (`SUB *`) + warm SQLite emit RPC server."""
+        gy = _load_ganying_module()
+        if gy is None:
+            return {"ok": False, "error": "wm_ganying_missing"}
+        sock_p = bus_sock or gy.default_sock_path()
+        rpc_p = rpc_sock if rpc_sock is not None else (
+            bus_sock.with_name(bus_sock.stem + "_rpc.sock") if bus_sock is not None else gy.default_rpc_sock_path()
+        )
+        bus = gy.GanYingBus(db_path=bus_db, sock_path=sock_p)
+
+        stop_flag = False
+        rpc_stop = threading.Event()
+        rpc_thread = threading.Thread(
+            target=gy.serve_rpc_emit,
+            args=(rpc_p,),
+            kwargs={"db_path": bus_db, "sock_path": sock_p, "stop_event": rpc_stop},
+            name="ganying-rpc-emit",
+            daemon=True,
+        )
+        rpc_thread.start()
+
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            nonlocal stop_flag
+            stop_flag = True
+            rpc_stop.set()
+
+        try:
+            signal.signal(signal.SIGTERM, _handle_sig)
+            signal.signal(signal.SIGINT, _handle_sig)
+        except ValueError:
+            pass  # Non-main thread in unit tests
+
+        # Catch up any missed frames from SQLite WAL ring first
+        catchup = self.watch_ganying(bus_db=bus_db, bus_sock=sock_p, consumer=consumer, limit=100, emit_back=emit_back)
+        last_seen_seq = int(catchup.get("last_seq") or 0)
+        live_processed = 0
+        live_probes = 0
+        t_end = (time.monotonic() + stop_after_s) if stop_after_s is not None else None
+
+        try:
+            while not stop_flag:
+                if t_end is not None and time.monotonic() >= t_end:
+                    break
+                if not sock_p.exists():
+                    time.sleep(0.2)
+                    continue
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    s.settimeout(2.0)
+                    s.connect(str(sock_p))
+                    s.sendall(b"SUB *\n")
+                    s.settimeout(0.5)
+                    buf = b""
+                    while not stop_flag:
+                        if t_end is not None and time.monotonic() >= t_end:
+                            break
+                        try:
+                            chunk = s.recv(4096)
+                        except socket.timeout:
+                            continue
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            line = line.strip()
+                            if not line:
+                                continue
+                            try:
+                                ev = json.loads(line.decode("utf-8"))
+                            except Exception:
+                                continue
+                            if not isinstance(ev, dict) or "seq" not in ev:
+                                continue
+                            seq = int(ev.get("seq") or 0)
+                            if seq <= last_seen_seq:
+                                continue
+                            out = self._process_bus_event(bus, ev, emit_back=emit_back)
+                            last_seen_seq = max(last_seen_seq, seq)
+                            bus.ack(consumer, last_seen_seq, topic="*")
+                            if out is not None:
+                                live_processed += 1
+                                if out["probe"] is not None:
+                                    live_probes += 1
+                except OSError:
+                    time.sleep(0.5)
+                finally:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+        finally:
+            rpc_stop.set()
+            rpc_thread.join(timeout=1.0)
+            bus.close()
+
+        return {
+            "ok": True,
+            "consumer": consumer,
+            "catchup_processed": catchup.get("processed", 0),
+            "live_processed": live_processed,
+            "live_probes": live_probes,
+            "last_seq": last_seen_seq,
         }
 
     def status(self) -> dict[str, Any]:
@@ -1060,6 +1275,11 @@ def main(argv: list[str] | None = None) -> int:
     p_watch.add_argument("--bus-db", default="", help="Optional ganying_v2.db override")
     p_watch.add_argument("--limit", type=int, default=25)
     p_watch.add_argument("--no-emit", action="store_true")
+    p_serve = sub.add_parser("serve", help="Run event-driven UDS subscriber reacting live to Gan Ying v2 frames")
+    p_serve.add_argument("--bus-db", default="", help="Optional ganying_v2.db override")
+    p_serve.add_argument("--sock", default="", help="Optional ganying.sock override")
+    p_serve.add_argument("--stop-after-s", type=float, default=None)
+    p_serve.add_argument("--no-emit", action="store_true")
     p_step = sub.add_parser("step", help="Execute one Alchemical Zodiacal Round pipeline step")
     p_step.add_argument("--intent", required=True)
     p_step.add_argument("--ctx-util", type=float, default=0.20)
@@ -1083,6 +1303,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "watch-ganying":
         bus_p = Path(args.bus_db) if args.bus_db else None
         res = pipe.watch_ganying(bus_db=bus_p, limit=args.limit, emit_back=not args.no_emit)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    if args.command == "serve":
+        bus_p = Path(args.bus_db) if args.bus_db else None
+        sock_p = Path(args.sock) if args.sock else None
+        res = pipe.serve_reactive(
+            bus_db=bus_p,
+            bus_sock=sock_p,
+            stop_after_s=args.stop_after_s,
+            emit_back=not args.no_emit,
+        )
         print(json.dumps(res, ensure_ascii=False))
         return 0 if res.get("ok") else 1
     if args.command == "step":

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -S
 """wm-ganying — Gan Ying v2 Dampened Local Resonance Bus (UDS + SQLite WAL).
 
 Restores Gen 1 cross-organ resonance while enforcing Gen 3 boundary physics:
@@ -78,6 +78,16 @@ def default_sock_path() -> Path:
     if xdg:
         return Path(xdg) / "whitemagic" / "ganying.sock"
     return Path("/tmp") / f"whitemagic-ganying-{os.getuid()}.sock"
+
+
+def default_rpc_sock_path() -> Path:
+    env = (os.environ.get("WM_GANYING_RPC_SOCK") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    xdg = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    if xdg:
+        return Path(xdg) / "whitemagic" / "ganying_rpc.sock"
+    return Path("/tmp") / f"whitemagic-ganying-rpc-{os.getuid()}.sock"
 
 
 def _read_host_lakshmi_regime() -> tuple[str, dict[str, Any]]:
@@ -749,6 +759,83 @@ class GanYingBus:
             "counters": counters,
             "top_topics": topics,
         }
+
+
+def serve_rpc_emit(
+    rpc_sock_path: Path,
+    *,
+    db_path: Path | None = None,
+    sock_path: Path | None = None,
+    vitals_path: Path | None = None,
+    stop_event: Any = None,
+) -> None:
+    """Warm synchronous SQLite-WAL + UDS emit RPC server (<2ms cold Rust CLI emits)."""
+    rpc_sock_path.parent.mkdir(parents=True, exist_ok=True)
+    if rpc_sock_path.exists():
+        try:
+            rpc_sock_path.unlink()
+        except OSError:
+            pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(rpc_sock_path))
+    os.chmod(rpc_sock_path, 0o600)
+    srv.listen(64)
+    srv.settimeout(0.5)
+    bus = GanYingBus(db_path=db_path, sock_path=sock_path, vitals_path=vitals_path)
+    try:
+        while stop_event is None or not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(1.0)
+                data = b""
+                while b"\n" not in data and len(data) < 4096:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                line = data.split(b"\n", 1)[0].strip()
+                if not line:
+                    continue
+                req = json.loads(line.decode("utf-8"))
+                res = bus.emit(
+                    topic=str(req.get("topic") or ""),
+                    src=str(req.get("src") or ""),
+                    msg=str(req.get("msg") or ""),
+                    sutra=str(req.get("sutra") or ""),
+                    prov=str(req.get("prov") or "computed"),
+                    cpr=str(req.get("cpr") or ""),
+                    hop=int(req.get("hop") or 0),
+                    parent=req.get("parent"),
+                    truncate=bool(req.get("truncate", False)),
+                )
+                conn.sendall((json.dumps(res, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
+            except Exception as exc:
+                try:
+                    err = json.dumps({"ok": False, "dropped": True, "reason": f"rpc_err:{exc}"}) + "\n"
+                    conn.sendall(err.encode("utf-8"))
+                except OSError:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+    finally:
+        bus.close()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        try:
+            if rpc_sock_path.exists():
+                rpc_sock_path.unlink()
+        except OSError:
+            pass
 
 
 def serve_uds(sock_path: Path, stop_after_s: float | None = None) -> int:

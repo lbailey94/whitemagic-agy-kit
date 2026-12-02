@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -S
 """wm-unify-mcp — 4-Tool Universal IDE/CLI-Portable MCP Server for WhiteMagic Unification Plane v1.
 
 Exposes EXACTLY 4 bounded tools (< 950 schema tokens total) over newline-delimited JSON-RPC 2.0

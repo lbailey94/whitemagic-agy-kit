@@ -1,0 +1,21 @@
+[Unit]
+Description=WhiteMagic Alchemical Zodiacal Reactive Gan Ying v2 Watcher (0% idle CPU)
+Documentation=https://github.com/whitemagic-ai/whitemagic-agy-kit
+After=wm-ganying.service
+Wants=wm-ganying.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/wm-zodiac serve
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=3
+Nice=5
+NoNewPrivileges=true
+MemoryHigh=48M
+MemoryMax=96M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
