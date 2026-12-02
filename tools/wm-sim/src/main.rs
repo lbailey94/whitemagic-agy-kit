@@ -321,6 +321,43 @@ fn cmd_log(args: &[String]) {
     }
     let extra = priority.map(|p| format!(" priority={p}")).unwrap_or_default();
     println!("Logged {id} [{domain}/{group}] status={status}{extra}");
+    if env::var("WM_GANYING_DISABLE").as_deref() != Ok("1") {
+        let gy_bin = home_dir().join(".local/bin/wm-ganying");
+        if gy_bin.is_file() {
+            let st_slug: String = status
+                .to_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(16)
+                .collect();
+            let topic = if st_slug.is_empty() {
+                "sim.log".to_string()
+            } else {
+                format!("sim.{st_slug}")
+            };
+            let target_snip: String = target.chars().take(90).collect();
+            let msg = format!("{id} [{domain}/{group}] {target_snip}");
+            let _ = Command::new(gy_bin)
+                .args([
+                    "emit",
+                    "--topic",
+                    &topic,
+                    "--src",
+                    "wm-sim",
+                    "--sutra",
+                    "鏡",
+                    "--prov",
+                    "computed",
+                    "--truncate",
+                    "--msg",
+                    &msg,
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
 }
 
 fn cmd_query(args: &[String]) {
