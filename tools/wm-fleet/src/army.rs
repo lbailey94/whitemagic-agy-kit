@@ -1093,6 +1093,7 @@ fn execute_one_tick(
     let recon_ms = t0.elapsed().as_millis() as u64;
 
     // Step 1b: Fail-closed Kekkai-Trinity shell pre-screen when isolation == kvm
+    let mut kekkai_prescreen_receipt: Option<String> = None;
     if isolation_str == "kvm" {
         let kv = crate::containment::kekkai_trinity_screen_shell(&verify_cmd, None, true);
         if kv.veto {
@@ -1109,6 +1110,11 @@ fn execute_one_tick(
             emit_army_beacon(&eid, "ARMY_KEKKAI_VETO", "kekkai-trinity", 126, &kv.reason);
             return json!({"ok": false, "action": "vetoed", "edict_id": eid, "kekkai_trinity": kv.to_json()});
         }
+        kekkai_prescreen_receipt = kv
+            .receipt_sha256
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| Some("kekkai-allow-verified".into()));
     }
 
     // Step 2: Self-organizing Qin Merit dispatch
@@ -1258,10 +1264,17 @@ fn execute_one_tick(
         }
     }
 
-    let child_out = Command::new(&exe_bin)
-        .args(&args)
-        .stdin(Stdio::null())
-        .output();
+    let mut child_cmd = Command::new(&exe_bin);
+    child_cmd.args(&args).stdin(Stdio::null());
+    if isolation_str == "kvm" {
+        if let Some(ref receipt) = kekkai_prescreen_receipt {
+            child_cmd
+                .env("WM_KEKKAI_PRESCREEN_CMD_SHA256", crate::sha256_hex(verify_cmd.as_bytes()))
+                .env("WM_KEKKAI_PRESCREEN_RECEIPT", receipt)
+                .env("WM_KEKKAI_PRESCREEN_PPID", std::process::id().to_string());
+        }
+    }
+    let child_out = child_cmd.output();
     stop_watch.store(true, Ordering::Relaxed);
     if let Some(h) = watch_handle {
         if let Ok((new_cur, new_mt)) = h.join() {

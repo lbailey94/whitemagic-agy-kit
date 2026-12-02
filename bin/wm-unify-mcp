@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""wm-unify-mcp — 4-Tool Universal IDE/CLI-Portable MCP Server for WhiteMagic Unification Plane v1.
+
+Exposes EXACTLY 4 bounded tools (< 950 schema tokens total) over newline-delimited JSON-RPC 2.0
+(protocol 2024-11-05) so any MCP host (Antigravity, Claude Code, Codex, Cursor, Opencode) shares
+one unified sovereign loop:
+  1. `wm_boot`     — Load Waterfall crystal, continuity, SIM query, Lakshmi regime, & Gan Ying tail
+  2. `wm_dispatch` — Route across local Tricameral / Grok / Army / Gen4 / CUA / Gan Ying v2
+  3. `wm_verify`   — Run Mandala KVM (`mandala-ctl kvm-exec`), CPR 0.5.3, Kekkai, or bounded checks
+  4. `wm_pour`     — Seal handoff checkpoint, SIM record, & Gan Ying v2 `pour` resonance frame
+
+Every response is hard-bounded to <= 4,096 UTF-8 bytes to preserve prompt-cache longevity.
+Zero external dependencies (Python 3 stdlib only).
+"""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+MAX_RESPONSE_BYTES = 4096
+LOCAL_BIN = Path.home() / ".local" / "bin"
+WATERFALL_ROOT = Path.home() / ".local" / "share" / "whitemagic" / "waterfall"
+
+
+def _load_ganying_module():
+    sib = Path(__file__).resolve().parent / "wm-ganying"
+    loader = importlib.machinery.SourceFileLoader("wm_ganying_mod", str(sib))
+    spec = importlib.util.spec_from_loader("wm_ganying_mod", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+_GY = _load_ganying_module()
+
+
+def _find_cli(name: str) -> str | None:
+    hit = shutil.which(name)
+    if hit:
+        return hit
+    cand = LOCAL_BIN / name
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    sib = Path(__file__).resolve().parent / name
+    if sib.is_file() and os.access(sib, os.X_OK):
+        return str(sib)
+    return None
+
+
+def _run_cmd(cmd: list[str], *, timeout_s: int = 45, cwd: str | None = None) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            cwd=cwd,
+        )
+        return {
+            "ok": proc.returncode == 0,
+            "rc": proc.returncode,
+            "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "stdout": (proc.stdout or "").strip(),
+            "stderr": (proc.stderr or "").strip(),
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "rc": 124, "ms": timeout_s * 1000.0, "stdout": "", "stderr": "timeout"}
+    except Exception as exc:
+        return {"ok": False, "rc": 127, "ms": 0.0, "stdout": "", "stderr": str(exc)}
+
+
+def _bound_json(payload: dict[str, Any], limit_bytes: int = MAX_RESPONSE_BYTES) -> str:
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if len(raw.encode("utf-8")) <= limit_bytes:
+        return raw
+    slim = dict(payload)
+    for k in ("stdout", "stderr", "crystal_excerpt", "sim_excerpt", "output", "detail"):
+        if isinstance(slim.get(k), str) and len(slim[k]) > 600:
+            slim[k] = slim[k][:580] + "...[truncated]"
+    if isinstance(slim.get("ganying_events"), list) and len(slim["ganying_events"]) > 5:
+        slim["ganying_events"] = slim["ganying_events"][-5:]
+    raw = json.dumps(slim, separators=(",", ":"), ensure_ascii=False)
+    if len(raw.encode("utf-8")) <= limit_bytes:
+        return raw
+    # Hard UTF-8 byte clamp
+    fallback = {
+        "ok": bool(payload.get("ok")),
+        "truncated": True,
+        "summary": raw[: max(200, limit_bytes - 256)],
+    }
+    return json.dumps(fallback, separators=(",", ":"), ensure_ascii=False)
+
+
+def _bus() -> Any:
+    return _GY.GanYingBus()
+
+
+def handle_wm_boot(args: dict[str, Any]) -> dict[str, Any]:
+    track = str(args.get("track") or "sangha_army_firecracker").strip()
+    query = str(args.get("query") or "").strip()
+    consumer = str(args.get("consumer") or "wm-unify").strip()
+    since_seq = args.get("since_seq")
+    include_sim = bool(args.get("include_sim", True))
+
+    regime, vitals = _GY.read_lakshmi_regime()
+    crystal_path = WATERFALL_ROOT / track / "LATEST_TURN0_CRYSTAL.md"
+    crystal_excerpt = ""
+    if crystal_path.is_file():
+        crystal_excerpt = crystal_path.read_text(encoding="utf-8", errors="replace")[:1100]
+
+    sim_excerpt = ""
+    if include_sim and query:
+        sim_bin = _find_cli("wm-sim")
+        if sim_bin:
+            r = _run_cmd([sim_bin, "query", query, "--include-failures"], timeout_s=10)
+            sim_excerpt = r["stdout"][:700]
+
+    bus = _bus()
+    tail = bus.tail(
+        topic="*",
+        since_seq=int(since_seq) if since_seq is not None else None,
+        consumer=consumer,
+        limit=10,
+        advance_cursor=False,
+    )
+    return {
+        "ok": True,
+        "verb": "wm_boot",
+        "sutra": "觀",
+        "track": track,
+        "lakshmi": {"regime": regime, **vitals},
+        "crystal_path": str(crystal_path) if crystal_path.is_file() else None,
+        "crystal_excerpt": crystal_excerpt,
+        "sim_excerpt": sim_excerpt,
+        "ganying_last_seq": tail["last_seq"],
+        "ganying_events": tail["events"][-5:],
+    }
+
+
+def handle_wm_dispatch(args: dict[str, Any]) -> dict[str, Any]:
+    lane = str(args.get("lane") or "ganying").strip().lower()
+    intent = str(args.get("intent") or "").strip()
+    sutra = str(args.get("sutra") or "行").strip()
+    prov = str(args.get("prov") or "computed").strip().lower()
+    payload = args.get("payload") if isinstance(args.get("payload"), dict) else {}
+
+    if not intent:
+        return {"ok": False, "verb": "wm_dispatch", "error": "intent_required"}
+
+    regime, _ = _GY.read_lakshmi_regime()
+    if lane == "ganying":
+        topic = str(payload.get("topic") or "dispatch.note")
+        src = str(payload.get("src") or "wm-unify")
+        res = _bus().emit(
+            topic=topic,
+            src=src,
+            msg=intent,
+            sutra=sutra,
+            prov=prov,
+            cpr=str(payload.get("cpr") or ""),
+            hop=int(payload.get("hop") or 0),
+            parent=payload.get("parent"),
+            truncate=True,
+        )
+        return {"ok": bool(res.get("ok")), "verb": "wm_dispatch", "lane": "ganying", "result": res}
+
+    if lane == "tricameral":
+        mode = str(payload.get("mode") or "recall-rank").strip()
+        cli = _find_cli("wm-huginn" if mode in ("route", "sutra", "kekkai", "squeeze", "recall-rank") else "wm-muninn")
+        if not cli:
+            return {"ok": False, "verb": "wm_dispatch", "lane": lane, "error": "tricameral_cli_missing"}
+        cmd = [cli, mode, intent]
+        if mode == "recall-rank" and isinstance(payload.get("candidates"), list):
+            cmd.append("--candidates")
+            cmd.extend(str(c) for c in payload["candidates"][:5])
+        r = _run_cmd(cmd, timeout_s=25)
+        return {"ok": r["ok"], "verb": "wm_dispatch", "lane": lane, "rc": r["rc"], "ms": r["ms"], "output": r["stdout"] or r["stderr"]}
+
+    if lane == "army":
+        cli = _find_cli("wm-fleet")
+        if not cli:
+            return {"ok": False, "verb": "wm_dispatch", "lane": lane, "error": "wm_fleet_missing"}
+        r = _run_cmd([cli, "army", "status", "--json"], timeout_s=15)
+        return {"ok": r["ok"], "verb": "wm_dispatch", "lane": lane, "rc": r["rc"], "ms": r["ms"], "output": r["stdout"] or r["stderr"]}
+
+    if lane in ("grok", "gen4", "cua"):
+        # Emit a traceable stimulus onto Gan Ying v2 and return structured route instructions
+        # so the host agent invokes the corresponding lane with zero recursive tool sprawl.
+        emit_res = _bus().emit(
+            topic=f"dispatch.{lane}",
+            src="wm-unify",
+            msg=intent[:160],
+            sutra=sutra,
+            prov=prov,
+            truncate=True,
+        )
+        return {
+            "ok": True,
+            "verb": "wm_dispatch",
+            "lane": lane,
+            "regime": regime,
+            "delegation": f"invoke_{lane}_lane",
+            "ganying_seq": emit_res.get("seq"),
+            "intent": intent[:240],
+        }
+
+    return {"ok": False, "verb": "wm_dispatch", "error": f"unsupported_lane:{lane}"}
+
+
+def handle_wm_verify(args: dict[str, Any]) -> dict[str, Any]:
+    mode = str(args.get("mode") or "checks").strip().lower()
+    workspace = str(args.get("workspace") or "").strip()
+    cmd_str = str(args.get("cmd") or "").strip()
+    egress_allow = args.get("egress_allow") if isinstance(args.get("egress_allow"), list) else []
+    receipt_path = str(args.get("receipt_path") or "").strip()
+    require_rust = bool(args.get("require_rust", False))
+    timeout_s = max(5, min(int(args.get("timeout_s") or 60), 160))
+
+    cpr_ref = ""
+    result: dict[str, Any]
+
+    if mode == "kekkai":
+        cli = _find_cli("wm-kekkai-trinity")
+        if not cli:
+            return {"ok": False, "verb": "wm_verify", "mode": mode, "error": "wm_kekkai_trinity_missing"}
+        r = _run_cmd([cli, "shell", cmd_str, "--json"], timeout_s=20)
+        result = {"ok": r["ok"], "rc": r["rc"], "ms": r["ms"], "output": r["stdout"] or r["stderr"]}
+    elif mode == "kvm":
+        cli = _find_cli("mandala-ctl")
+        if not cli:
+            return {"ok": False, "verb": "wm_verify", "mode": mode, "error": "mandala_ctl_missing"}
+        if not cmd_str:
+            return {"ok": False, "verb": "wm_verify", "mode": mode, "error": "cmd_required"}
+        cmd = [cli, "kvm-exec", "--cmd", cmd_str, "--timeout-s", str(timeout_s), "--json"]
+        if workspace:
+            cmd.extend(["--workspace", workspace])
+        for dest in egress_allow:
+            cmd.extend(["--egress-allow", str(dest)])
+        if receipt_path:
+            cmd.extend(["--receipt-out", receipt_path])
+        if require_rust:
+            cmd.append("--require-rust")
+        r = _run_cmd(cmd, timeout_s=timeout_s + 15)
+        parsed = None
+        try:
+            parsed = json.loads(r["stdout"])
+        except Exception:
+            pass
+        if isinstance(parsed, dict):
+            sha = str(parsed.get("receipt_sha256") or parsed.get("bundle_sha256") or "").replace("sha256:", "")[:16]
+            verdict = "pass" if parsed.get("ok") and parsed.get("cpr_dual_verified") else "fail"
+            if len(sha) == 16:
+                cpr_ref = f"{sha}:{verdict}"
+            result = {
+                "ok": bool(parsed.get("ok")),
+                "rc": parsed.get("exit_code", r["rc"]),
+                "ms": parsed.get("wall_ms", r["ms"]),
+                "cpr_dual_verified": bool(parsed.get("cpr_dual_verified")),
+                "cpr": cpr_ref,
+                "stdout": str(parsed.get("stdout") or "")[:800],
+                "stderr": str(parsed.get("stderr") or "")[:400],
+            }
+        else:
+            result = {"ok": r["ok"], "rc": r["rc"], "ms": r["ms"], "output": r["stdout"] or r["stderr"]}
+    elif mode == "cpr":
+        if not receipt_path or not Path(receipt_path).is_file():
+            return {"ok": False, "verb": "wm_verify", "mode": mode, "error": "receipt_path_missing"}
+        raw_bytes = Path(receipt_path).read_bytes()
+        sha16 = _GY.hashlib.sha256(raw_bytes).hexdigest()[:16]
+        cli = _find_cli("continuity-receipt-verify")
+        if cli:
+            r = _run_cmd([cli, receipt_path], timeout_s=15)
+            cpr_ref = f"{sha16}:{'pass' if r['ok'] else 'fail'}"
+            result = {"ok": r["ok"], "rc": r["rc"], "ms": r["ms"], "cpr": cpr_ref, "output": r["stdout"] or r["stderr"]}
+        else:
+            cpr_ref = f"{sha16}:skip"
+            result = {"ok": True, "rc": 0, "cpr": cpr_ref, "note": "rust_verifier_not_on_path"}
+    elif mode == "checks":
+        if not cmd_str:
+            return {"ok": False, "verb": "wm_verify", "mode": mode, "error": "cmd_required"}
+        r = _run_cmd(["bash", "-lc", cmd_str], timeout_s=timeout_s, cwd=workspace or None)
+        result = {"ok": r["ok"], "rc": r["rc"], "ms": r["ms"], "stdout": r["stdout"][:800], "stderr": r["stderr"][:400]}
+    else:
+        return {"ok": False, "verb": "wm_verify", "error": f"unsupported_mode:{mode}"}
+
+    gy = _bus().emit(
+        topic="verify",
+        src="wm-unify",
+        msg=f"mode={mode} ok={result.get('ok')} rc={result.get('rc')}",
+        sutra="證",
+        prov="computed",
+        cpr=cpr_ref,
+        truncate=True,
+    )
+    return {"ok": bool(result.get("ok")), "verb": "wm_verify", "mode": mode, "ganying_seq": gy.get("seq"), **result}
+
+
+def handle_wm_pour(args: dict[str, Any]) -> dict[str, Any]:
+    track = str(args.get("track") or "sangha_army_firecracker").strip()
+    summary = str(args.get("summary") or "").strip()
+    next_queue = args.get("next_queue") if isinstance(args.get("next_queue"), list) else []
+    dry_run = bool(args.get("dry_run", False))
+
+    if not summary:
+        return {"ok": False, "verb": "wm_pour", "error": "summary_required"}
+
+    gy = _bus().emit(
+        topic="pour",
+        src="wm-unify",
+        msg=f"track={track} dry={dry_run} {summary}",
+        sutra="息",
+        prov="computed",
+        truncate=True,
+    )
+    if dry_run:
+        return {
+            "ok": True,
+            "verb": "wm_pour",
+            "sutra": "息",
+            "dry_run": True,
+            "track": track,
+            "next_queue_count": len(next_queue),
+            "ganying_seq": gy.get("seq"),
+        }
+
+    wf_bin = _find_cli("wm-waterfall")
+    wf_res = None
+    if wf_bin:
+        wf_res = _run_cmd([wf_bin, "pulse", "--track", track], timeout_s=15)
+    return {
+        "ok": True,
+        "verb": "wm_pour",
+        "sutra": "息",
+        "dry_run": False,
+        "track": track,
+        "next_queue_count": len(next_queue),
+        "ganying_seq": gy.get("seq"),
+        "waterfall_pulse": (wf_res["stdout"][:500] if wf_res else None),
+    }
+
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "wm_boot",
+        "description": "Load Turn-0 Waterfall crystal, SIM recall, Lakshmi regime, and Gan Ying v2 unread tail (<=4KB).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "track": {"type": "string", "description": "Waterfall track slug"},
+                "query": {"type": "string", "description": "Optional SIM negative-knowledge query"},
+                "consumer": {"type": "string", "description": "Gan Ying v2 cursor consumer id"},
+                "since_seq": {"type": "integer", "description": "Optional explicit Gan Ying seq offset"},
+                "include_sim": {"type": "boolean", "description": "Query SIM ledger (default true)"},
+            },
+        },
+    },
+    {
+        "name": "wm_dispatch",
+        "description": "Route bounded intent to tricameral, grok, army, gen4, cua, or ganying resonance bus (<=4KB).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "lane": {"type": "string", "enum": ["tricameral", "grok", "army", "gen4", "cua", "ganying"]},
+                "intent": {"type": "string", "description": "Concise task or stimulus message"},
+                "sutra": {"type": "string", "description": "Optional Sutra glyph or codon"},
+                "prov": {"type": "string", "enum": ["computed", "fetched", "recalled", "testimony"]},
+                "payload": {"type": "object", "description": "Lane-specific options (topic, src, mode, cpr, hop, parent)"},
+            },
+            "required": ["lane", "intent"],
+        },
+    },
+    {
+        "name": "wm_verify",
+        "description": "Verify via Mandala Firecracker KVM+CPR 0.5.3, standalone CPR, Kekkai-Trinity, or bounded checks; emits Gan Ying verify frame.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["kvm", "cpr", "kekkai", "checks"]},
+                "workspace": {"type": "string", "description": "Optional workspace directory"},
+                "cmd": {"type": "string", "description": "Shell command to screen or execute"},
+                "egress_allow": {"type": "array", "items": {"type": "string"}, "description": "Allowlisted host:port egress for kvm"},
+                "receipt_path": {"type": "string", "description": "CPR 0.5.3 bundle output/input path"},
+                "require_rust": {"type": "boolean", "description": "Require independent Rust CPR verifier"},
+                "timeout_s": {"type": "integer", "description": "Execution timeout seconds"},
+            },
+            "required": ["mode"],
+        },
+    },
+    {
+        "name": "wm_pour",
+        "description": "Seal handoff continuity, emit Gan Ying v2 pour frame, and report Waterfall pulse (<=4KB).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "track": {"type": "string", "description": "Waterfall track slug"},
+                "summary": {"type": "string", "description": "Concise verified handoff summary"},
+                "next_queue": {"type": "array", "items": {"type": "string"}, "description": "Ordered next actions"},
+                "dry_run": {"type": "boolean", "description": "Emit Gan Ying dry-run only without mutating state"},
+            },
+            "required": ["track", "summary"],
+        },
+    },
+]
+
+
+def dispatch_tool(name: str, args: dict[str, Any]) -> tuple[bool, str]:
+    handlers = {
+        "wm_boot": handle_wm_boot,
+        "wm_dispatch": handle_wm_dispatch,
+        "wm_verify": handle_wm_verify,
+        "wm_pour": handle_wm_pour,
+    }
+    fn = handlers.get(name)
+    if fn is None:
+        return True, _bound_json({"ok": False, "error": f"unknown_tool:{name}"})
+    res = fn(args or {})
+    return (not bool(res.get("ok"))), _bound_json(res)
+
+
+def _write_msg(msg: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(msg, separators=(",", ":"), ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> int:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        req_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+
+        if method == "initialize":
+            _write_msg(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "whitemagic-unify", "version": "1.0.0"},
+                    },
+                }
+            )
+        elif method == "notifications/initialized":
+            continue
+        elif method == "ping":
+            _write_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif method == "tools/list":
+            _write_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        elif method == "tools/call":
+            name = str(params.get("name") or "")
+            args = params.get("arguments") or {}
+            is_err, text = dispatch_tool(name, args)
+            _write_msg(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": text}],
+                        "isError": is_err,
+                    },
+                }
+            )
+        elif req_id is not None:
+            _write_msg(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,801 @@
+#!/usr/bin/env python3
+"""wm-ganying — Gan Ying v2 Dampened Local Resonance Bus (UDS + SQLite WAL).
+
+Restores Gen 1 cross-organ resonance while enforcing Gen 3 boundary physics:
+  - Hard frame budget: <= 512 UTF-8 bytes compact JSON (no payload dumps)
+  - Dual transport: SQLite WAL durable ring (source of truth) + best-effort non-blocking UDS push
+  - Anti-storm physics: per-(src|topic) token bucket, hop <= 3, parent-chain cycle check,
+    1,024-row topic dedup window, and Lakshmi homeostasis (`vitals.json`) regime throttling
+  - Sovereignty Invariant: bus frames are stimuli/signals, NEVER write authority (`CommitCapability`)
+  - CPR 0.5.3 grounding: optional `cpr` digest pointer `<16hex>:<pass|fail|skip|absent>`
+
+Zero external dependencies (Python 3 stdlib only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import select
+import socket
+import sqlite3
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+MAX_FRAME_BYTES = 512
+MAX_HOPS = 3
+MAX_CLOCK_SKEW_MS = 30_000
+DEDUP_WINDOW_ROWS = 1024
+BUCKET_CAPACITY = 8.0
+BUCKET_BASE_REFILL_PER_S = 2.0
+RING_MAX_EVENTS = 8192
+RING_DEFAULT_TTL_MS = 24 * 3600 * 1000
+RING_PRIORITY_TTL_MS = 72 * 3600 * 1000
+POUR_WARN_MIN_INTERVAL_MS = 10_000
+
+VALID_PROV = frozenset({"computed", "fetched", "recalled", "testimony"})
+VALID_CPR_VERDICTS = frozenset({"pass", "fail", "skip", "absent"})
+STRESSED_TOPICS = frozenset({"critical", "verify", "safety", "pour_warn", "pour"})
+CRITICAL_TOPICS = frozenset({"safety", "pour_warn", "pour"})
+PRIORITY_RETENTION_TOPICS = frozenset({"safety", "verify", "pour_warn", "critical"})
+
+TOPIC_RE = re.compile(r"^[a-z0-9._:-]{1,32}$")
+SRC_RE = re.compile(r"^[a-z0-9._:-]{1,24}$")
+SUTRA_RE = re.compile(r"^[A-Za-z0-9._:·\u4e00-\u9fff-]{0,24}$")
+CPR_RE = re.compile(r"^[0-9a-f]{16}:(pass|fail|skip|absent)$")
+
+FORBIDDEN_MSG_PATTERNS = (
+    "-----BEGIN",
+    "ghp_",
+    "gho_",
+    "github_pat_",
+    "sk-",
+    "AKIA",
+    "CommitCapability",
+    "PRIVATE KEY",
+)
+
+
+def default_db_path() -> Path:
+    env = (os.environ.get("WM_GANYING_DB") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".local" / "share" / "whitemagic" / "ganying_v2.db"
+
+
+def default_sock_path() -> Path:
+    env = (os.environ.get("WM_GANYING_SOCK") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    xdg = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+    if xdg:
+        return Path(xdg) / "whitemagic" / "ganying.sock"
+    return Path("/tmp") / f"whitemagic-ganying-{os.getuid()}.sock"
+
+
+def default_vitals_path() -> Path | None:
+    explicit = (os.environ.get("WM_LAKSHMI_VITALS") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        return p if p.is_file() else None
+    cache_dir = Path.home() / ".cache" / "wm-handoff"
+    conv_id = (
+        os.environ.get("AGY_CONVERSATION_ID")
+        or os.environ.get("WM_CONVERSATION_ID")
+        or ""
+    ).strip()
+    if conv_id:
+        san = re.sub(r"[^A-Za-z0-9._-]", "_", conv_id)[:64]
+        cand = cache_dir / f"vitals_{san}.json"
+        if cand.is_file():
+            return cand
+    global_v = cache_dir / "vitals.json"
+    if global_v.is_file():
+        return global_v
+    return None
+
+
+def read_lakshmi_regime(vitals_path: Path | None = None) -> tuple[str, dict[str, Any]]:
+    """Read current Lakshmi homeostatic regime (`nominal|conserving|stressed|critical`)."""
+    p = vitals_path if vitals_path is not None else default_vitals_path()
+    if p is None or not p.is_file():
+        return "nominal", {"source": "default"}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return "nominal", {"source": str(p)}
+        # Stale vitals (>600s) fall back to nominal so an old file never permanently deadlocks bus.
+        ts = data.get("ts_epoch") or data.get("updated_at_epoch")
+        if isinstance(ts, (int, float)) and ts > 0 and (time.time() - float(ts)) > 600:
+            return "nominal", {"source": str(p), "stale": True}
+        regime = str(data.get("regime") or "nominal").strip().lower()
+        if regime not in ("nominal", "conserving", "stressed", "critical"):
+            ctx = int(data.get("ctx_tok") or 0)
+            if ctx >= 200_000:
+                regime = "critical"
+            elif ctx >= 130_000:
+                regime = "stressed"
+            elif ctx >= 80_000:
+                regime = "conserving"
+            else:
+                regime = "nominal"
+        return regime, {"source": str(p), "ctx_tok": data.get("ctx_tok")}
+    except Exception:
+        return "nominal", {"source": str(p), "parse_error": True}
+
+
+def _topic_allowed_in_regime(topic: str, regime: str) -> bool:
+    if regime in ("nominal", "conserving"):
+        return True
+    base = topic.split(".", 1)[0]
+    if regime == "stressed":
+        return topic in STRESSED_TOPICS or base in STRESSED_TOPICS
+    if regime == "critical":
+        return topic in CRITICAL_TOPICS or base in CRITICAL_TOPICS
+    return True
+
+
+def compute_dedup_sha(topic: str, src: str, parent: int | None, msg: str) -> str:
+    raw = f"{topic}|{src}|{'' if parent is None else parent}|{msg}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def encode_frame(frame: dict[str, Any]) -> bytes:
+    return json.dumps(frame, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _fit_msg_to_budget(frame: dict[str, Any], max_bytes: int = MAX_FRAME_BYTES) -> dict[str, Any]:
+    """Deterministically trim `msg` so final frame (including generous 10-digit seq) stays <= max_bytes."""
+    probe = dict(frame)
+    probe["seq"] = 9_999_999_999
+    if len(encode_frame(probe)) <= max_bytes:
+        return frame
+    msg = str(frame.get("msg") or "")
+    lo, hi = 0, len(msg)
+    best = ""
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = dict(probe)
+        cand["msg"] = msg[:mid]
+        cand["sha"] = compute_dedup_sha(
+            str(cand["topic"]), str(cand["src"]), cand.get("parent"), cand["msg"]
+        )
+        if len(encode_frame(cand)) <= max_bytes:
+            best = msg[:mid]
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    out = dict(frame)
+    out["msg"] = best
+    out["sha"] = compute_dedup_sha(
+        str(out["topic"]), str(out["src"]), out.get("parent"), best
+    )
+    return out
+
+
+class GanYingBus:
+    """Dampened local Gan Ying v2 bus backed by SQLite WAL + optional non-blocking UDS push."""
+
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        sock_path: Path | None = None,
+        vitals_path: Path | None = None,
+    ) -> None:
+        self.db_path = (db_path or default_db_path()).expanduser()
+        self.sock_path = (sock_path or default_sock_path()).expanduser()
+        self.vitals_path = vitals_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=3000")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS events (
+                  seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+                  ts_ms      INTEGER NOT NULL,
+                  topic      TEXT    NOT NULL,
+                  src        TEXT    NOT NULL,
+                  sutra      TEXT    NOT NULL DEFAULT '',
+                  prov       TEXT    NOT NULL CHECK (prov IN ('computed','fetched','recalled','testimony')),
+                  sha        TEXT    NOT NULL,
+                  cpr        TEXT    NOT NULL DEFAULT '',
+                  hop        INTEGER NOT NULL CHECK (hop BETWEEN 0 AND 3),
+                  parent     INTEGER REFERENCES events(seq),
+                  msg        TEXT    NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_events_topic_seq ON events(topic, seq);
+                CREATE INDEX IF NOT EXISTS ix_events_sha ON events(sha);
+                CREATE TABLE IF NOT EXISTS cursors (
+                  consumer   TEXT    NOT NULL,
+                  topic      TEXT    NOT NULL DEFAULT '*',
+                  last_seq   INTEGER NOT NULL DEFAULT 0,
+                  updated_ms INTEGER NOT NULL,
+                  PRIMARY KEY (consumer, topic)
+                );
+                CREATE TABLE IF NOT EXISTS rate_state (
+                  bucket_key TEXT PRIMARY KEY,
+                  tokens     REAL    NOT NULL,
+                  updated_ms INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS bus_stats (
+                  k TEXT PRIMARY KEY,
+                  v INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+
+    def _inc_stat(self, conn: sqlite3.Connection, key: str, delta: int = 1) -> None:
+        conn.execute(
+            "INSERT INTO bus_stats(k, v) VALUES(?, ?) "
+            "ON CONFLICT(k) DO UPDATE SET v = v + excluded.v",
+            (key, delta),
+        )
+
+    def _consume_token(
+        self,
+        conn: sqlite3.Connection,
+        bucket_key: str,
+        now_ms: int,
+        scale: float,
+    ) -> tuple[bool, float]:
+        row = conn.execute(
+            "SELECT tokens, updated_ms FROM rate_state WHERE bucket_key = ?",
+            (bucket_key,),
+        ).fetchone()
+        if row is None:
+            tokens = BUCKET_CAPACITY
+            last_ms = now_ms
+        else:
+            tokens = float(row["tokens"])
+            last_ms = int(row["updated_ms"])
+        elapsed_s = max(0.0, (now_ms - last_ms) / 1000.0)
+        refill = elapsed_s * BUCKET_BASE_REFILL_PER_S * max(scale, 0.0)
+        tokens = min(BUCKET_CAPACITY, tokens + refill)
+        if tokens < 1.0:
+            conn.execute(
+                "INSERT INTO rate_state(bucket_key, tokens, updated_ms) VALUES(?, ?, ?) "
+                "ON CONFLICT(bucket_key) DO UPDATE SET tokens=excluded.tokens, updated_ms=excluded.updated_ms",
+                (bucket_key, tokens, now_ms),
+            )
+            return False, tokens
+        tokens -= 1.0
+        conn.execute(
+            "INSERT INTO rate_state(bucket_key, tokens, updated_ms) VALUES(?, ?, ?) "
+            "ON CONFLICT(bucket_key) DO UPDATE SET tokens=excluded.tokens, updated_ms=excluded.updated_ms",
+            (bucket_key, tokens, now_ms),
+        )
+        return True, tokens
+
+    def _try_push_uds(self, payload_line: bytes) -> bool:
+        if not self.sock_path.exists():
+            return False
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.settimeout(0.05)
+            s.connect(str(self.sock_path))
+            s.sendall(b"PUB " + payload_line + b"\n")
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def emit(
+        self,
+        *,
+        topic: str,
+        src: str,
+        msg: str,
+        sutra: str = "",
+        prov: str = "computed",
+        cpr: str = "",
+        hop: int = 0,
+        parent: int | None = None,
+        ts_ms: int | None = None,
+        truncate: bool = False,
+        allow_skew: bool = False,
+        regime_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate, dampen, persist to SQLite WAL, and best-effort push via UDS."""
+        now_ms = int(time.time() * 1000)
+        ts = now_ms if ts_ms is None else int(ts_ms)
+        if not allow_skew and abs(now_ms - ts) > MAX_CLOCK_SKEW_MS:
+            return {"ok": False, "dropped": True, "reason": "clock_skew_exceeded"}
+
+        topic = str(topic).strip()
+        src = str(src).strip()
+        sutra = str(sutra or "").strip()
+        prov = str(prov or "computed").strip().lower()
+        cpr = str(cpr or "").strip()
+        msg = str(msg or "").replace("\r", " ").replace("\n", " ").strip()
+
+        if not TOPIC_RE.fullmatch(topic):
+            return {"ok": False, "dropped": True, "reason": "invalid_topic"}
+        if not SRC_RE.fullmatch(src):
+            return {"ok": False, "dropped": True, "reason": "invalid_src"}
+        if not SUTRA_RE.fullmatch(sutra):
+            return {"ok": False, "dropped": True, "reason": "invalid_sutra"}
+        if prov not in VALID_PROV:
+            return {"ok": False, "dropped": True, "reason": "invalid_provenance"}
+        if cpr and (len(cpr) > 80 or not CPR_RE.fullmatch(cpr)):
+            return {"ok": False, "dropped": True, "reason": "invalid_cpr_ref"}
+        if not isinstance(hop, int) or hop < 0 or hop > MAX_HOPS:
+            return {"ok": False, "dropped": True, "reason": "hop_limit_exceeded"}
+        if hop == 0 and parent is not None:
+            return {"ok": False, "dropped": True, "reason": "hop0_forbids_parent"}
+        if hop > 0 and (not isinstance(parent, int) or parent <= 0):
+            return {"ok": False, "dropped": True, "reason": "missing_parent_seq"}
+
+        for marker in FORBIDDEN_MSG_PATTERNS:
+            if marker in msg:
+                return {"ok": False, "dropped": True, "reason": "forbidden_secret_or_capability"}
+
+        # Lakshmi Homeostatic Throttle
+        if regime_override is not None:
+            regime = regime_override.strip().lower()
+        else:
+            regime, _ = read_lakshmi_regime(self.vitals_path)
+        scale = 1.0 if regime == "nominal" else 0.5
+
+        sha = compute_dedup_sha(topic, src, parent, msg)
+        frame: dict[str, Any] = {
+            "v": 2,
+            "seq": 0,
+            "ts_ms": ts,
+            "topic": topic,
+            "src": src,
+            "sutra": sutra,
+            "prov": prov,
+            "sha": sha,
+            "cpr": cpr,
+            "hop": hop,
+            "parent": parent,
+            "msg": msg,
+        }
+        if truncate:
+            frame = _fit_msg_to_budget(frame, MAX_FRAME_BYTES)
+            msg = frame["msg"]
+            sha = frame["sha"]
+        else:
+            # Check worst-case 10-digit seq width so frame never overflows 512 bytes post-insert.
+            probe = dict(frame)
+            probe["seq"] = 9_999_999_999
+            if len(encode_frame(probe)) > MAX_FRAME_BYTES:
+                return {
+                    "ok": False,
+                    "dropped": True,
+                    "reason": "frame_exceeds_512_bytes",
+                    "bytes": len(encode_frame(probe)),
+                }
+
+        with self._connect() as conn:
+            if not _topic_allowed_in_regime(topic, regime):
+                self._inc_stat(conn, f"drop_lakshmi_{regime}")
+                warn_emitted = False
+                if regime == "critical":
+                    last_warn = conn.execute(
+                        "SELECT MAX(ts_ms) AS m FROM events WHERE topic = 'pour_warn'"
+                    ).fetchone()
+                    last_ts = int(last_warn["m"]) if last_warn and last_warn["m"] is not None else 0
+                    if now_ms - last_ts >= POUR_WARN_MIN_INTERVAL_MS:
+                        w_msg = f"lakshmi=critical dropped {topic} from {src}; run wm_pour"
+                        w_sha = compute_dedup_sha("pour_warn", "lakshmi", None, w_msg)
+                        conn.execute(
+                            "INSERT INTO events(ts_ms,topic,src,sutra,prov,sha,cpr,hop,parent,msg) "
+                            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (now_ms, "pour_warn", "lakshmi", "息", "computed", w_sha, "", 0, None, w_msg),
+                        )
+                        warn_emitted = True
+                return {
+                    "ok": False,
+                    "dropped": True,
+                    "reason": f"lakshmi_{regime}_drop",
+                    "regime": regime,
+                    "pour_warn_emitted": warn_emitted,
+                }
+
+            # Parent existence & ancestor cycle check
+            if parent is not None:
+                visited: set[int] = set()
+                cur_seq: int | None = parent
+                depth = 0
+                while cur_seq is not None and depth <= MAX_HOPS + 2:
+                    if cur_seq in visited:
+                        self._inc_stat(conn, "drop_cycle")
+                        return {"ok": False, "dropped": True, "reason": "causal_cycle_detected"}
+                    visited.add(cur_seq)
+                    prow = conn.execute(
+                        "SELECT seq, sha, parent FROM events WHERE seq = ?", (cur_seq,)
+                    ).fetchone()
+                    if prow is None:
+                        if depth == 0:
+                            self._inc_stat(conn, "drop_missing_parent")
+                            return {"ok": False, "dropped": True, "reason": "parent_not_found"}
+                        break
+                    if str(prow["sha"]) == sha:
+                        self._inc_stat(conn, "drop_cycle")
+                        return {"ok": False, "dropped": True, "reason": "causal_cycle_sha_repeat"}
+                    cur_seq = prow["parent"]
+                    depth += 1
+
+            # Dedup within last 1,024 rows of the same topic
+            dup = conn.execute(
+                "SELECT seq FROM ("
+                "  SELECT seq, sha FROM events WHERE topic = ? ORDER BY seq DESC LIMIT ?"
+                ") WHERE sha = ? LIMIT 1",
+                (topic, DEDUP_WINDOW_ROWS, sha),
+            ).fetchone()
+            if dup is not None:
+                self._inc_stat(conn, "drop_dedup")
+                return {
+                    "ok": False,
+                    "dropped": True,
+                    "reason": "duplicate_within_window",
+                    "duplicate_seq": int(dup["seq"]),
+                }
+
+            # Token bucket rate limit per (src|topic)
+            allowed, rem = self._consume_token(conn, f"{src}|{topic}", now_ms, scale)
+            if not allowed:
+                self._inc_stat(conn, "drop_rate_limit")
+                return {
+                    "ok": False,
+                    "dropped": True,
+                    "reason": "rate_limited",
+                    "regime": regime,
+                    "tokens_remaining": round(rem, 3),
+                }
+
+            cur = conn.execute(
+                "INSERT INTO events(ts_ms,topic,src,sutra,prov,sha,cpr,hop,parent,msg) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (ts, topic, src, sutra, prov, sha, cpr, hop, parent, msg),
+            )
+            seq = int(cur.lastrowid)
+            frame["seq"] = seq
+            encoded = encode_frame(frame)
+            if len(encoded) > MAX_FRAME_BYTES:
+                conn.rollback()
+                return {"ok": False, "dropped": True, "reason": "frame_exceeds_512_bytes"}
+            self._inc_stat(conn, "emitted")
+
+        uds_pushed = self._try_push_uds(encoded)
+        return {
+            "ok": True,
+            "dropped": False,
+            "seq": seq,
+            "bytes": len(encoded),
+            "regime": regime,
+            "uds_pushed": uds_pushed,
+            "frame": frame,
+        }
+
+    def tail(
+        self,
+        *,
+        topic: str = "*",
+        since_seq: int | None = None,
+        consumer: str | None = None,
+        limit: int = 20,
+        advance_cursor: bool = False,
+    ) -> dict[str, Any]:
+        limit = max(1, min(int(limit), 200))
+        with self._connect() as conn:
+            cursor_seq = 0
+            if consumer and since_seq is None:
+                row = conn.execute(
+                    "SELECT last_seq FROM cursors WHERE consumer = ? AND topic = ?",
+                    (consumer, topic),
+                ).fetchone()
+                if row is not None:
+                    cursor_seq = int(row["last_seq"])
+            start_seq = cursor_seq if since_seq is None else int(since_seq)
+            if topic == "*" or not topic:
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                    (start_seq, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM events WHERE topic = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+                    (topic, start_seq, limit),
+                ).fetchall()
+            events = [
+                {
+                    "v": 2,
+                    "seq": int(r["seq"]),
+                    "ts_ms": int(r["ts_ms"]),
+                    "topic": r["topic"],
+                    "src": r["src"],
+                    "sutra": r["sutra"],
+                    "prov": r["prov"],
+                    "sha": r["sha"],
+                    "cpr": r["cpr"],
+                    "hop": int(r["hop"]),
+                    "parent": r["parent"],
+                    "msg": r["msg"],
+                }
+                for r in rows
+            ]
+            last_seq = events[-1]["seq"] if events else start_seq
+            if consumer and advance_cursor and events:
+                now_ms = int(time.time() * 1000)
+                conn.execute(
+                    "INSERT INTO cursors(consumer, topic, last_seq, updated_ms) VALUES(?,?,?,?) "
+                    "ON CONFLICT(consumer, topic) DO UPDATE SET last_seq=excluded.last_seq, updated_ms=excluded.updated_ms",
+                    (consumer, topic, last_seq, now_ms),
+                )
+        return {
+            "ok": True,
+            "topic": topic,
+            "since_seq": start_seq,
+            "last_seq": last_seq,
+            "count": len(events),
+            "events": events,
+        }
+
+    def ack(self, consumer: str, seq: int, topic: str = "*") -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO cursors(consumer, topic, last_seq, updated_ms) VALUES(?,?,?,?) "
+                "ON CONFLICT(consumer, topic) DO UPDATE SET last_seq=MAX(last_seq, excluded.last_seq), updated_ms=excluded.updated_ms",
+                (consumer, topic, int(seq), now_ms),
+            )
+        return {"ok": True, "consumer": consumer, "topic": topic, "last_seq": int(seq)}
+
+    def prune(
+        self,
+        *,
+        max_events: int = RING_MAX_EVENTS,
+        default_ttl_ms: int = RING_DEFAULT_TTL_MS,
+        priority_ttl_ms: int = RING_PRIORITY_TTL_MS,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        with self._connect() as conn:
+            row = conn.execute("SELECT MAX(seq) AS m, COUNT(*) AS c FROM events").fetchone()
+            max_seq = int(row["m"]) if row and row["m"] is not None else 0
+            before = int(row["c"]) if row else 0
+            cutoff_seq = max(0, max_seq - int(max_events))
+            std_cutoff_ts = now - int(default_ttl_ms)
+            prio_cutoff_ts = now - int(priority_ttl_ms)
+            prio_list = tuple(sorted(PRIORITY_RETENTION_TOPICS))
+            placeholders = ",".join("?" for _ in prio_list)
+            cur = conn.execute(
+                f"DELETE FROM events WHERE ("
+                f"  topic NOT IN ({placeholders}) AND (seq <= ? OR ts_ms < ?)"
+                f") OR ("
+                f"  topic IN ({placeholders}) AND ts_ms < ?"
+                f")",
+                (*prio_list, cutoff_seq, std_cutoff_ts, *prio_list, prio_cutoff_ts),
+            )
+            deleted = int(cur.rowcount)
+        return {"ok": True, "before": before, "deleted": deleted, "remaining": before - deleted}
+
+    def stats(self) -> dict[str, Any]:
+        regime, vmeta = read_lakshmi_regime(self.vitals_path)
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS c, COALESCE(MAX(seq), 0) AS m FROM events").fetchone()
+            counters = {
+                str(r["k"]): int(r["v"])
+                for r in conn.execute("SELECT k, v FROM bus_stats").fetchall()
+            }
+            topics = {
+                str(r["topic"]): int(r["c"])
+                for r in conn.execute(
+                    "SELECT topic, COUNT(*) AS c FROM events GROUP BY topic ORDER BY c DESC LIMIT 12"
+                ).fetchall()
+            }
+        return {
+            "ok": True,
+            "db": str(self.db_path),
+            "sock": str(self.sock_path),
+            "sock_live": self.sock_path.exists(),
+            "regime": regime,
+            "vitals": vmeta,
+            "events_count": int(row["c"]),
+            "max_seq": int(row["m"]),
+            "counters": counters,
+            "top_topics": topics,
+        }
+
+
+def serve_uds(sock_path: Path, stop_after_s: float | None = None) -> int:
+    """Best-effort non-blocking UDS fanout broker (`SUB <topic|*>` / `PUB <json>`)."""
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+    if sock_path.exists():
+        try:
+            sock_path.unlink()
+        except OSError:
+            pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    os.chmod(sock_path, 0o600)
+    srv.listen(32)
+    srv.setblocking(False)
+
+    subscribers: dict[socket.socket, str] = {}
+    buffers: dict[socket.socket, bytes] = {}
+    clients: list[socket.socket] = []
+    t_end = (time.monotonic() + stop_after_s) if stop_after_s is not None else None
+
+    def _drop_client(c: socket.socket) -> None:
+        subscribers.pop(c, None)
+        buffers.pop(c, None)
+        if c in clients:
+            clients.remove(c)
+        try:
+            c.close()
+        except OSError:
+            pass
+
+    try:
+        while True:
+            if t_end is not None and time.monotonic() >= t_end:
+                break
+            timeout = 0.2 if t_end is None else max(0.01, min(0.2, t_end - time.monotonic()))
+            rlist, _, _ = select.select([srv, *clients], [], [], timeout)
+            for s in rlist:
+                if s is srv:
+                    try:
+                        conn, _ = srv.accept()
+                        conn.setblocking(False)
+                        clients.append(conn)
+                        buffers[conn] = b""
+                    except OSError:
+                        continue
+                else:
+                    try:
+                        chunk = s.recv(4096)
+                    except OSError:
+                        _drop_client(s)
+                        continue
+                    if not chunk:
+                        _drop_client(s)
+                        continue
+                    buffers[s] = buffers.get(s, b"") + chunk
+                    while b"\n" in buffers[s]:
+                        line, buffers[s] = buffers[s].split(b"\n", 1)
+                        line = line.strip()
+                        if line.startswith(b"SUB "):
+                            topic_filter = line[4:].decode("utf-8", errors="replace").strip() or "*"
+                            subscribers[s] = topic_filter
+                        elif line.startswith(b"PUB "):
+                            raw_frame = line[4:]
+                            if len(raw_frame) > MAX_FRAME_BYTES:
+                                continue
+                            try:
+                                parsed = json.loads(raw_frame.decode("utf-8"))
+                                f_topic = str(parsed.get("topic") or "")
+                            except Exception:
+                                continue
+                            wire = raw_frame + b"\n"
+                            for sub, flt in list(subscribers.items()):
+                                if flt == "*" or flt == f_topic:
+                                    try:
+                                        sub.send(wire)
+                                    except BlockingIOError:
+                                        # Best-effort fanout: never block writer.
+                                        pass
+                                    except OSError:
+                                        _drop_client(sub)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for c in list(clients):
+            _drop_client(c)
+        try:
+            srv.close()
+        except OSError:
+            pass
+        try:
+            if sock_path.exists():
+                sock_path.unlink()
+        except OSError:
+            pass
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="wm-ganying", description="Gan Ying v2 Dampened Local Resonance Bus")
+    ap.add_argument("--db", default="", help="Override SQLite WAL path")
+    ap.add_argument("--sock", default="", help="Override UDS path")
+    ap.add_argument("--vitals", default="", help="Override Lakshmi vitals.json path")
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p_emit = sub.add_parser("emit", help="Emit a <=512B dampened resonance frame")
+    p_emit.add_argument("--topic", required=True)
+    p_emit.add_argument("--src", required=True)
+    p_emit.add_argument("--msg", required=True)
+    p_emit.add_argument("--sutra", default="")
+    p_emit.add_argument("--prov", default="computed", choices=sorted(VALID_PROV))
+    p_emit.add_argument("--cpr", default="")
+    p_emit.add_argument("--hop", type=int, default=0)
+    p_emit.add_argument("--parent", type=int, default=None)
+    p_emit.add_argument("--truncate", action="store_true")
+
+    p_tail = sub.add_parser("tail", help="Read events from SQLite WAL ring")
+    p_tail.add_argument("--topic", default="*")
+    p_tail.add_argument("--since-seq", type=int, default=None)
+    p_tail.add_argument("--consumer", default="")
+    p_tail.add_argument("--limit", type=int, default=20)
+    p_tail.add_argument("--advance", action="store_true")
+
+    p_ack = sub.add_parser("ack", help="Advance consumer cursor")
+    p_ack.add_argument("--consumer", required=True)
+    p_ack.add_argument("--seq", type=int, required=True)
+    p_ack.add_argument("--topic", default="*")
+
+    sub.add_parser("stats", help="Show bus stats & Lakshmi regime")
+    sub.add_parser("prune", help="Prune expired ring entries")
+
+    p_serve = sub.add_parser("serve", help="Run best-effort non-blocking UDS fanout broker")
+    p_serve.add_argument("--stop-after-s", type=float, default=None)
+
+    args = ap.parse_args(argv)
+    db_p = Path(args.db) if args.db else None
+    sock_p = Path(args.sock) if args.sock else None
+    vitals_p = Path(args.vitals) if args.vitals else None
+
+    if args.command == "serve":
+        return serve_uds(sock_p or default_sock_path(), stop_after_s=args.stop_after_s)
+
+    bus = GanYingBus(db_path=db_p, sock_path=sock_p, vitals_path=vitals_p)
+    if args.command == "emit":
+        res = bus.emit(
+            topic=args.topic,
+            src=args.src,
+            msg=args.msg,
+            sutra=args.sutra,
+            prov=args.prov,
+            cpr=args.cpr,
+            hop=args.hop,
+            parent=args.parent,
+            truncate=args.truncate,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 2
+    if args.command == "tail":
+        res = bus.tail(
+            topic=args.topic,
+            since_seq=args.since_seq,
+            consumer=(args.consumer or None),
+            limit=args.limit,
+            advance_cursor=args.advance,
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if args.command == "ack":
+        res = bus.ack(args.consumer, args.seq, topic=args.topic)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    if args.command == "stats":
+        print(json.dumps(bus.stats(), ensure_ascii=False))
+        return 0
+    if args.command == "prune":
+        print(json.dumps(bus.prune(), ensure_ascii=False))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

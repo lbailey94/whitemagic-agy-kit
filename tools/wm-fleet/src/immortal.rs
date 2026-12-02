@@ -816,6 +816,7 @@ pub fn run_immortal(args: &[String]) -> i32 {
                 egress_allow: egress_allow.clone(),
                 cpr_receipt_out: cpr_receipt_out.clone(),
                 require_rust_cpr: true,
+                ..Default::default()
             };
             run_verify_cmd(&worktree_dir, &verify_cmd, timeout_sec, isolation, &kvm_opts)
         };

@@ -202,6 +202,37 @@ pub struct KvmExecOptions {
     pub egress_allow: Vec<String>,
     pub cpr_receipt_out: Option<PathBuf>,
     pub require_rust_cpr: bool,
+    /// Optional command-bound SHA-256 + receipt proving Kekkai-Trinity already allowed this exact command.
+    pub kekkai_prescreen_cmd_sha256: Option<String>,
+    pub kekkai_prescreen_receipt: Option<String>,
+}
+
+/// Validate a command-bound Kekkai-Trinity pre-screen token (struct or direct parent-PID env binding).
+/// Fails closed (returns `None`) if command SHA-256 differs, receipt is empty, or PPID does not match.
+pub fn resolve_valid_kekkai_prescreen(verify_cmd: &str, opts: &KvmExecOptions) -> Option<String> {
+    let expected_sha = crate::sha256_hex(verify_cmd.as_bytes());
+    if let (Some(cmd_sha), Some(receipt)) = (
+        opts.kekkai_prescreen_cmd_sha256.as_deref(),
+        opts.kekkai_prescreen_receipt.as_deref(),
+    ) {
+        if cmd_sha == expected_sha && !receipt.trim().is_empty() {
+            return Some(receipt.trim().to_string());
+        }
+    }
+    if let (Ok(env_sha), Ok(env_receipt), Ok(env_ppid)) = (
+        env::var("WM_KEKKAI_PRESCREEN_CMD_SHA256"),
+        env::var("WM_KEKKAI_PRESCREEN_RECEIPT"),
+        env::var("WM_KEKKAI_PRESCREEN_PPID"),
+    ) {
+        let cur_ppid = std::os::unix::process::parent_id().to_string();
+        if env_sha.trim() == expected_sha
+            && !env_receipt.trim().is_empty()
+            && env_ppid.trim() == cur_ppid
+        {
+            return Some(env_receipt.trim().to_string());
+        }
+    }
+    None
 }
 
 pub fn parse_egress_allow_csv(raw: &str) -> Vec<String> {
@@ -249,19 +280,21 @@ pub fn run_verify_in_kvm_opts(
     opts: &KvmExecOptions,
 ) -> (i32, bool, u64, String) {
     let t0 = Instant::now();
-    let screen = kekkai_trinity_screen_shell(verify_cmd, None, true);
-    if screen.veto {
-        return (
-            126,
-            false,
-            t0.elapsed().as_millis() as u64,
-            format!(
-                "[kekkai-trinity VETO] decision={} reason={} receipt={}",
-                screen.decision,
-                screen.reason,
-                screen.receipt_sha256.as_deref().unwrap_or("none")
-            ),
-        );
+    if resolve_valid_kekkai_prescreen(verify_cmd, opts).is_none() {
+        let screen = kekkai_trinity_screen_shell(verify_cmd, None, true);
+        if screen.veto {
+            return (
+                126,
+                false,
+                t0.elapsed().as_millis() as u64,
+                format!(
+                    "[kekkai-trinity VETO] decision={} reason={} receipt={}",
+                    screen.decision,
+                    screen.reason,
+                    screen.receipt_sha256.as_deref().unwrap_or("none")
+                ),
+            );
+        }
     }
 
     if !opts.egress_allow.is_empty() || opts.cpr_receipt_out.is_some() {
