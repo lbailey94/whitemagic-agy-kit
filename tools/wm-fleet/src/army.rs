@@ -26,6 +26,7 @@ struct ArmyPaths {
     crystals_spool: PathBuf,
     sangha_db: PathBuf,
     preflight_brief: PathBuf,
+    authority_file: PathBuf,
 }
 
 impl ArmyPaths {
@@ -49,6 +50,7 @@ impl ArmyPaths {
             state_file: state_dir.join("army_state.json"),
             stashes_dir: state_dir.join("army_stashes"),
             receipts_dir: state_dir.join("army_receipts"),
+            authority_file: state_dir.join("authority_grants.json"),
             state_dir,
             crystals_spool,
             sangha_db,
@@ -612,11 +614,17 @@ fn choose_dispatch_plan(edict: &Value, vitals: &crate::VitalsSnapshot) -> Dispat
         }
     };
 
+    let selected_tier = if strategy == "scouts" {
+        "tier0-scouts".into()
+    } else {
+        primary_tier
+    };
+
     DispatchPlan {
         strategy,
         escalate_csv,
         duel_clones_csv,
-        selected_tier: primary_tier,
+        selected_tier,
         merit_note,
     }
 }
@@ -743,6 +751,7 @@ fn make_edict(
         "escalate": escalate,
         "duel_clones": duel_clones,
         "confined": confined,
+        "isolation": if confined { "bwrap" } else { "none" },
         "max_attempts": max_attempts.clamp(1, 10),
         "timeout_sec": timeout_sec.max(5),
         "runner_cmd": runner_cmd,
@@ -788,6 +797,18 @@ fn ingest_sangha_messages(
         let Some(dir) = parse_sangha_directive(body) else {
             continue;
         };
+        let auth_table = crate::containment::AuthorityTable::load_or_default(&paths.authority_file);
+        let (req_cap, req_res): (&str, Option<&str>) = match &dir {
+            ParsedDirective::Pivot { .. } => ("pivot", None),
+            ParsedDirective::Pause { .. } => ("pause", None),
+            ParsedDirective::Resume => ("resume", None),
+            ParsedDirective::Escalate { .. } => ("escalate", None),
+            ParsedDirective::Enqueue { repo, .. } => ("enqueue", Some(repo.as_str())),
+        };
+        if let Err(deny_reason) = auth_table.authorize(sender, req_cap, req_res, crate::epoch_secs()) {
+            emit_army_beacon(sender, "ARMY_AUTH_DENY", "authority", 1, &deny_reason);
+            continue;
+        }
         handled += 1;
         match dir {
             ParsedDirective::Pivot { target_id, reason } => {
@@ -966,6 +987,11 @@ fn execute_one_tick(
     let repo = edicts[idx]["repo"].as_str().unwrap_or(".").to_string();
     let resource = edicts[idx]["resource"].as_str().unwrap_or("").to_string();
     let confined = edicts[idx]["confined"].as_bool().unwrap_or(true);
+    let isolation_str = edicts[idx]
+        .get("isolation")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| if confined { "bwrap".into() } else { "none".into() });
     let max_attempts = edicts[idx]["max_attempts"].as_u64().unwrap_or(4) as usize;
     let timeout_sec = edicts[idx]["timeout_sec"].as_u64().unwrap_or(120);
     let runner_cmd = edicts[idx]
@@ -1001,6 +1027,25 @@ fn execute_one_tick(
         .stderr(Stdio::null())
         .status();
     let recon_ms = t0.elapsed().as_millis() as u64;
+
+    // Step 1b: Fail-closed Kekkai-Trinity shell pre-screen when isolation == kvm
+    if isolation_str == "kvm" {
+        let kv = crate::containment::kekkai_trinity_screen_shell(&verify_cmd, None, true);
+        if kv.veto {
+            edicts = load_queue(paths);
+            if let Some(cur) = edicts.iter_mut().find(|e| e.get("id").and_then(|v| v.as_str()) == Some(eid.as_str())) {
+                cur["status"] = json!("vetoed");
+                cur["updated_at"] = json!(crate::utc_iso_now());
+                cur["kekkai_trinity"] = kv.to_json();
+            }
+            let _ = save_queue(paths, &edicts);
+            if use_sangha {
+                sangha_release_lease(&resource);
+            }
+            emit_army_beacon(&eid, "ARMY_KEKKAI_VETO", "kekkai-trinity", 126, &kv.reason);
+            return json!({"ok": false, "action": "vetoed", "edict_id": eid, "kekkai_trinity": kv.to_json()});
+        }
+    }
 
     // Step 2: Self-organizing Qin Merit dispatch
     let env_conv = crate::resolve_env_conv_id();
@@ -1082,8 +1127,9 @@ fn execute_one_tick(
                 out_patch.to_string_lossy().into_owned(),
                 "--json".into(),
             ]);
-            if confined {
-                args.push("--confined".into());
+            if isolation_str != "none" {
+                args.push("--isolation".into());
+                args.push(isolation_str.clone());
             }
             if let Some(ref rc) = runner_cmd {
                 args.push("--runner-cmd".into());
@@ -1115,8 +1161,9 @@ fn execute_one_tick(
                 out_patch.to_string_lossy().into_owned(),
                 "--json".into(),
             ]);
-            if confined {
-                args.push("--confined".into());
+            if isolation_str != "none" {
+                args.push("--isolation".into());
+                args.push(isolation_str.clone());
             }
             if let Some(ref rc) = runner_cmd {
                 args.push("--runner-cmd".into());
@@ -1317,12 +1364,13 @@ fn print_army_help() {
            wm-fleet army enqueue  --title TEXT --task TEXT --verify-cmd CMD [--repo DIR] [--priority 0..100]\n\
                                   [--resource KEY] [--mode auto|immortal|duel|scouts] [--archetype ARCH]\n\
                                   [--escalate CSV] [--clones CSV] [--max-attempts N] [--timeout SEC]\n\
-                                  [--runner-cmd CMD] [--no-confined] [--id ID] [--post-sangha] [--state-dir DIR] [--json]\n\
+                                  [--runner-cmd CMD] [--isolation none|bwrap|kvm] [--no-confined] [--id ID] [--post-sangha] [--state-dir DIR] [--json]\n\
            wm-fleet army pivot    --reason TEXT [--to EDICT_ID] [--title TEXT --task TEXT --verify-cmd CMD --repo DIR]\n\
                                   [--post-sangha] [--state-dir DIR] [--json]\n\
            wm-fleet army pause    [--reason TEXT] [--state-dir DIR] [--json]\n\
            wm-fleet army resume   [--state-dir DIR] [--json]\n\
            wm-fleet army escalate --id EDICT_ID [--tier duel|tier2-hydrogen|tier3-neon] [--reason TEXT] [--state-dir DIR] [--json]\n\
+           wm-fleet army authority list | grant --principal NAME [--caps CSV] [--scopes CSV] [--ttl-s N] | revoke --principal NAME\n\
            wm-fleet army tick     [--state-dir DIR] [--no-sangha] [--no-sim] [--json]\n\
            wm-fleet army daemon   [--poll-ms 3000] [--max-ticks N] [--state-dir DIR] [--no-sangha] [--no-sim] [--json]"
     );
@@ -1459,6 +1507,7 @@ pub fn run_army(args: &[String]) -> i32 {
             let mut escalate = String::new();
             let mut clones = String::new();
             let mut confined = true;
+            let mut isolation_override: Option<String> = None;
             let mut max_attempts: usize = 4;
             let mut timeout_sec: u64 = 120;
             let mut runner_cmd: Option<String> = None;
@@ -1481,7 +1530,20 @@ pub fn run_army(args: &[String]) -> i32 {
                     "--max-attempts" if k + 1 < rest.len() => { max_attempts = rest[k + 1].parse().unwrap_or(4); k += 2; }
                     "--timeout" if k + 1 < rest.len() => { timeout_sec = rest[k + 1].parse().unwrap_or(120); k += 2; }
                     "--runner-cmd" if k + 1 < rest.len() => { runner_cmd = Some(rest[k + 1].clone()); k += 2; }
-                    "--no-confined" => { confined = false; k += 1; }
+                    "--isolation" if k + 1 < rest.len() => {
+                        match crate::containment::IsolationMode::parse(&rest[k + 1]) {
+                            Ok(m) => {
+                                isolation_override = Some(m.as_str().into());
+                                confined = m != crate::containment::IsolationMode::None;
+                            }
+                            Err(e) => {
+                                eprintln!("[army enqueue] {e}");
+                                return 2;
+                            }
+                        }
+                        k += 2;
+                    }
+                    "--no-confined" => { confined = false; isolation_override = Some("none".into()); k += 1; }
                     "--confined" => { confined = true; k += 1; }
                     "--post-sangha" => { post_sangha = true; k += 1; }
                     "--state-dir" if k + 1 < rest.len() => { k += 2; }
@@ -1499,7 +1561,7 @@ pub fn run_army(args: &[String]) -> i32 {
             if title.trim().is_empty() {
                 title = task.chars().take(60).collect();
             }
-            let ed = make_edict(
+            let mut ed = make_edict(
                 id,
                 title,
                 task,
@@ -1517,6 +1579,9 @@ pub fn run_army(args: &[String]) -> i32 {
                 runner_cmd,
                 "cli",
             );
+            if let Some(iso) = isolation_override {
+                ed["isolation"] = json!(iso);
+            }
             let mut edicts = load_queue(&paths);
             edicts.push(ed.clone());
             if let Err(e) = save_queue(&paths, &edicts) {
@@ -1799,6 +1864,115 @@ pub fn run_army(args: &[String]) -> i32 {
             }
             0
         }
+        "authority" => {
+            let act = rest.first().map(|s| s.as_str()).unwrap_or("list");
+            let mut tbl = crate::containment::AuthorityTable::load_or_default(&paths.authority_file);
+            match act {
+                "list" => {
+                    let body = json!({
+                        "ok": true,
+                        "authority_file": paths.authority_file.to_string_lossy(),
+                        "grants": tbl.grants.iter().map(|g| g.to_json()).collect::<Vec<_>>(),
+                    });
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&body).unwrap_or_default());
+                    } else {
+                        for g in &tbl.grants {
+                            println!(
+                                "{} | caps=[{}] | scopes=[{}] | revoked={} | exp={:?}",
+                                g.principal,
+                                g.capabilities.join(","),
+                                g.resource_scopes.join(","),
+                                g.revoked,
+                                g.expires_unix
+                            );
+                        }
+                    }
+                    0
+                }
+                "grant" => {
+                    let mut principal = String::new();
+                    let mut caps: Vec<String> = vec!["enqueue".into()];
+                    let mut scopes: Vec<String> = vec!["*".into()];
+                    let mut ttl_s: Option<u64> = None;
+                    let mut note = "operator grant".to_string();
+                    let mut k = 1usize;
+                    while k < rest.len() {
+                        match rest[k].as_str() {
+                            "--principal" if k + 1 < rest.len() => { principal = rest[k + 1].clone(); k += 2; }
+                            "--caps" if k + 1 < rest.len() => {
+                                caps = rest[k + 1].split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+                                k += 2;
+                            }
+                            "--scopes" if k + 1 < rest.len() => {
+                                scopes = rest[k + 1].split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                                k += 2;
+                            }
+                            "--ttl-s" if k + 1 < rest.len() => { ttl_s = rest[k + 1].parse().ok(); k += 2; }
+                            "--note" if k + 1 < rest.len() => { note = rest[k + 1].clone(); k += 2; }
+                            "--state-dir" if k + 1 < rest.len() => { k += 2; }
+                            "--json" => { k += 1; }
+                            other => { eprintln!("[army authority grant] Unknown arg: {other}"); return 1; }
+                        }
+                    }
+                    if principal.trim().is_empty() {
+                        eprintln!("[army authority grant] --principal is required");
+                        return 1;
+                    }
+                    let exp = ttl_s.map(|t| crate::epoch_secs() + t);
+                    let g = crate::containment::AuthorityGrant {
+                        principal: principal.clone(),
+                        capabilities: caps,
+                        resource_scopes: scopes,
+                        expires_unix: exp,
+                        revoked: false,
+                        note,
+                    };
+                    tbl.upsert_grant(g.clone());
+                    if let Err(e) = tbl.save(&paths.authority_file) {
+                        eprintln!("[army authority grant] {e}");
+                        return 1;
+                    }
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "grant": g.to_json()})).unwrap_or_default());
+                    } else {
+                        println!("Granted War Room authority to {principal}");
+                    }
+                    0
+                }
+                "revoke" => {
+                    let mut principal = String::new();
+                    let mut k = 1usize;
+                    while k < rest.len() {
+                        match rest[k].as_str() {
+                            "--principal" if k + 1 < rest.len() => { principal = rest[k + 1].clone(); k += 2; }
+                            "--state-dir" if k + 1 < rest.len() => { k += 2; }
+                            "--json" => { k += 1; }
+                            other => { eprintln!("[army authority revoke] Unknown arg: {other}"); return 1; }
+                        }
+                    }
+                    if principal.trim().is_empty() {
+                        eprintln!("[army authority revoke] --principal is required");
+                        return 1;
+                    }
+                    let changed = tbl.revoke(&principal);
+                    if let Err(e) = tbl.save(&paths.authority_file) {
+                        eprintln!("[army authority revoke] {e}");
+                        return 1;
+                    }
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "revoked": changed, "principal": principal})).unwrap_or_default());
+                    } else {
+                        println!("Revoked War Room authority for {principal} (changed={changed})");
+                    }
+                    0
+                }
+                other => {
+                    eprintln!("[army authority] Unknown action: {other}");
+                    1
+                }
+            }
+        }
         other => {
             eprintln!("[army] Unknown subcommand: {other}");
             print_army_help();
@@ -1941,5 +2115,19 @@ mod tests {
         assert!(fs::read_to_string(&out_patch).unwrap().contains("+FINAL"));
 
         let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_choose_dispatch_plan_scouts_sets_tier0_scouts() {
+        let edict = json!({
+            "mode": "scouts",
+            "priority": 50,
+            "archetype": "recon",
+            "task": "Map repository structure"
+        });
+        let vitals = crate::VitalsSnapshot::default();
+        let plan = choose_dispatch_plan(&edict, &vitals);
+        assert_eq!(plan.strategy, "scouts");
+        assert_eq!(plan.selected_tier, "tier0-scouts");
     }
 }

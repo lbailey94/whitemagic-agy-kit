@@ -68,6 +68,7 @@ fn print_duel_help() {
            --clones <CSV>         Clone tier CSV (default: tier2-grok,tier2-grok,tier2-hydrogen)\n\
            --timeout <SEC>        Per-command timeout in seconds (default: 120)\n\
            --confined             Run verify-cmd under bwrap --ro-bind + --unshare-net when available\n\
+           --isolation <MODE>     Verification isolation: none | bwrap | kvm (Firecracker + Kekkai-Trinity)\n\
            --runner-cmd <CMD>     Custom worker command run via /bin/bash -c\n\
            --out-patch <FILE>     Write Champion git diff patch to FILE\n\
            --dry-run              Emit dry-run clone plan without spawning worktrees\n\
@@ -305,53 +306,18 @@ fn capture_worktree_diff(worktree: &Path) -> String {
     }
 }
 
-fn run_verify_cmd(worktree: &Path, verify_cmd: &str, timeout_sec: u64, confined: bool) -> (i32, bool, u64, String) {
-    let wt_s = worktree.to_string_lossy().into_owned();
-    if confined {
-        if let Some(bwrap) = crate::find_exec("bwrap") {
-            let args = vec![
-                "--ro-bind".into(),
-                "/".into(),
-                "/".into(),
-                "--dev".into(),
-                "/dev".into(),
-                "--proc".into(),
-                "/proc".into(),
-                "--tmpfs".into(),
-                "/tmp".into(),
-                "--ro-bind".into(),
-                wt_s.clone(),
-                wt_s.clone(),
-                "--chdir".into(),
-                wt_s,
-                "--unshare-net".into(),
-                "--die-with-parent".into(),
-                "/bin/bash".into(),
-                "-c".into(),
-                verify_cmd.to_string(),
-            ];
-            return run_process_timeout(
-                &bwrap.to_string_lossy(),
-                &args,
-                worktree,
-                &[],
-                timeout_sec,
-                262_144,
-            );
-        }
-    }
-    let shell = if Path::new("/bin/bash").is_file() {
-        "/bin/bash"
-    } else {
-        "/bin/sh"
-    };
-    run_process_timeout(
-        shell,
-        &["-c".into(), verify_cmd.to_string()],
+fn run_verify_cmd(
+    worktree: &Path,
+    verify_cmd: &str,
+    timeout_sec: u64,
+    isolation: crate::containment::IsolationMode,
+) -> (i32, bool, u64, String) {
+    crate::containment::run_verify_with_isolation(
         worktree,
-        &[],
+        verify_cmd,
         timeout_sec,
-        262_144,
+        isolation,
+        run_process_timeout,
     )
 }
 
@@ -376,8 +342,9 @@ fn run_single_clone(
     verify_cmd: &str,
     runner_cmd: Option<&str>,
     timeout_sec: u64,
-    confined: bool,
+    isolation: crate::containment::IsolationMode,
 ) -> CloneOutcome {
+    let confined = isolation != crate::containment::IsolationMode::None;
     let t0 = Instant::now();
     let wt_str = worktree.to_string_lossy().into_owned();
     let idx_s = clone_idx.to_string();
@@ -420,7 +387,7 @@ fn run_single_clone(
             format!("worker timed out after {timeout_sec}s\n{worker_out}"),
         )
     } else {
-        run_verify_cmd(worktree, verify_cmd, timeout_sec, confined)
+        run_verify_cmd(worktree, verify_cmd, timeout_sec, isolation)
     };
 
     let timed_out = worker_to || verify_to;
@@ -516,7 +483,7 @@ pub fn run_duel(args: &[String]) -> i32 {
     let mut repo_arg = ".".to_string();
     let mut clones_csv = "tier2-grok,tier2-grok,tier2-hydrogen".to_string();
     let mut timeout_sec: u64 = 120;
-    let mut confined = false;
+    let mut isolation = crate::containment::IsolationMode::None;
     let mut runner_cmd: Option<String> = None;
     let mut out_patch: Option<PathBuf> = None;
     let mut dry_run = false;
@@ -534,7 +501,21 @@ pub fn run_duel(args: &[String]) -> i32 {
                 print_duel_help();
                 return 0;
             }
-            "--confined" => confined = true,
+            "--confined" => {
+                if isolation == crate::containment::IsolationMode::None {
+                    isolation = crate::containment::IsolationMode::Bwrap;
+                }
+            }
+            "--isolation" if i + 1 < args.len() => {
+                match crate::containment::IsolationMode::parse(&args[i + 1]) {
+                    Ok(m) => isolation = m,
+                    Err(e) => {
+                        eprintln!("[duel] {e}");
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
             "--dry-run" => dry_run = true,
             "--json" => as_json = true,
             "--task" if i + 1 < args.len() => {
@@ -710,7 +691,7 @@ pub fn run_duel(args: &[String]) -> i32 {
         for (idx, &tier) in clone_tiers.iter().enumerate() {
             let wt = guards_ref[idx].path.as_path();
             handles.push(s.spawn(move || {
-                run_single_clone(idx, tier, wt, task_ref, verify_ref, runner_ref, timeout_sec, confined)
+                run_single_clone(idx, tier, wt, task_ref, verify_ref, runner_ref, timeout_sec, isolation)
             }));
         }
         handles

@@ -12,6 +12,7 @@
 //!   - tier3-neon       (paid) : agy Gemini 4 Neon (explicit --allow-tier3 required, <80k only)
 
 mod army;
+mod containment;
 mod duel;
 mod immortal;
 mod scouts;

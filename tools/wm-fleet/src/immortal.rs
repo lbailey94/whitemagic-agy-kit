@@ -121,6 +121,7 @@ fn print_immortal_help() {
            --escalate <CSV>       Tier escalation CSV (default: tier2-grok,tier2-grok,tier2-hydrogen)\n\
            --timeout <SEC>        Per-command timeout in seconds (default: 120)\n\
            --confined             Run verify-cmd under bwrap --ro-bind + --unshare-net when available\n\
+           --isolation <MODE>     Verification isolation: none | bwrap | kvm (Firecracker + Kekkai-Trinity)\n\
            --in-place             Operate directly in --repo instead of a temp git worktree\n\
            --runner-cmd <CMD>     Custom worker command run via /bin/bash -c\n\
            --out-patch <FILE>     Write winning git diff patch to FILE\n\
@@ -393,53 +394,18 @@ fn capture_worktree_diff(worktree: &Path) -> String {
     }
 }
 
-fn run_verify_cmd(worktree: &Path, verify_cmd: &str, timeout_sec: u64, confined: bool) -> (i32, bool, u64, String) {
-    let wt_s = worktree.to_string_lossy().into_owned();
-    if confined {
-        if let Some(bwrap) = crate::find_exec("bwrap") {
-            let args = vec![
-                "--ro-bind".into(),
-                "/".into(),
-                "/".into(),
-                "--dev".into(),
-                "/dev".into(),
-                "--proc".into(),
-                "/proc".into(),
-                "--tmpfs".into(),
-                "/tmp".into(),
-                "--ro-bind".into(),
-                wt_s.clone(),
-                wt_s.clone(),
-                "--chdir".into(),
-                wt_s,
-                "--unshare-net".into(),
-                "--die-with-parent".into(),
-                "/bin/bash".into(),
-                "-c".into(),
-                verify_cmd.to_string(),
-            ];
-            return run_process_timeout(
-                &bwrap.to_string_lossy(),
-                &args,
-                worktree,
-                &[],
-                timeout_sec,
-                262_144,
-            );
-        }
-    }
-    let shell = if Path::new("/bin/bash").is_file() {
-        "/bin/bash"
-    } else {
-        "/bin/sh"
-    };
-    run_process_timeout(
-        shell,
-        &["-c".into(), verify_cmd.to_string()],
+fn run_verify_cmd(
+    worktree: &Path,
+    verify_cmd: &str,
+    timeout_sec: u64,
+    isolation: crate::containment::IsolationMode,
+) -> (i32, bool, u64, String) {
+    crate::containment::run_verify_with_isolation(
         worktree,
-        &[],
+        verify_cmd,
         timeout_sec,
-        262_144,
+        isolation,
+        run_process_timeout,
     )
 }
 
@@ -499,6 +465,7 @@ pub fn run_immortal(args: &[String]) -> i32 {
     let mut escalate_csv = "tier2-grok,tier2-grok,tier2-hydrogen".to_string();
     let mut timeout_sec: u64 = 120;
     let mut confined = false;
+    let mut isolation = crate::containment::IsolationMode::None;
     let mut in_place = false;
     let mut runner_cmd: Option<String> = None;
     let mut out_patch: Option<PathBuf> = None;
@@ -524,7 +491,25 @@ pub fn run_immortal(args: &[String]) -> i32 {
                 print_immortal_help();
                 return 0;
             }
-            "--confined" => confined = true,
+            "--confined" => {
+                confined = true;
+                if isolation == crate::containment::IsolationMode::None {
+                    isolation = crate::containment::IsolationMode::Bwrap;
+                }
+            }
+            "--isolation" if i + 1 < args.len() => {
+                match crate::containment::IsolationMode::parse(&args[i + 1]) {
+                    Ok(m) => {
+                        isolation = m;
+                        confined = m != crate::containment::IsolationMode::None;
+                    }
+                    Err(e) => {
+                        eprintln!("[immortal] {e}");
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
             "--in-place" => in_place = true,
             "--dry-run" => dry_run = true,
             "--json" => as_json = true,
@@ -811,7 +796,7 @@ pub fn run_immortal(args: &[String]) -> i32 {
                 format!("worker timed out after {timeout_sec}s\n{worker_out}"),
             )
         } else {
-            run_verify_cmd(&worktree_dir, &verify_cmd, timeout_sec, confined)
+            run_verify_cmd(&worktree_dir, &verify_cmd, timeout_sec, isolation)
         };
 
         let att_wall_ms = att_t0.elapsed().as_millis() as u64;

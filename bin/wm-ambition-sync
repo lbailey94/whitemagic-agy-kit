@@ -311,7 +311,7 @@ def main() -> int:
     # Update header Last Updated line cleanly if present
     updated_matrix = re.sub(
         r"^> \*\*Last Updated:\*\* .*$",
-        f"> **Last Updated:** `{est_s}` (`{utc_s}`) · **Maintained By:** `COORDINATION` (`e0d6b23c`) + `wm-ambition-sync.timer` (hash-gated `$0`-idle) + `wm-army-daemon`",
+        f"> **Last Updated:** `{est_s}` (`{utc_s}`) · **Maintained By:** `COORDINATION` + `wm-ambition-sync.timer` (hash-gated `$0`-idle) + `wm-army-daemon`",
         updated_matrix,
         count=1,
         flags=re.MULTILINE,
