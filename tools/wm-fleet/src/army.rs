@@ -777,6 +777,7 @@ fn make_edict(
         "confined": confined,
         "isolation": if confined { "bwrap" } else { "none" },
         "isolation_explicit": false,
+        "egress_allow": json!([]),
         "max_attempts": max_attempts.clamp(1, 10),
         "timeout_sec": timeout_sec.max(5),
         "runner_cmd": runner_cmd,
@@ -789,6 +790,7 @@ fn make_edict(
         "stash_patch": Value::Null,
         "stash_receipt": Value::Null,
         "cpr_receipt": Value::Null,
+        "mandala_cpr_bundle": Value::Null,
     })
 }
 
@@ -1044,6 +1046,16 @@ fn execute_one_tick(
         }
     }
     edicts[idx]["isolation"] = json!(isolation_str);
+    let egress_allow: Vec<String> = edicts[idx]
+        .get("egress_allow")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let max_attempts = edicts[idx]["max_attempts"].as_u64().unwrap_or(4) as usize;
     let timeout_sec = edicts[idx]["timeout_sec"].as_u64().unwrap_or(120);
     let runner_cmd = edicts[idx]
@@ -1151,6 +1163,8 @@ fn execute_one_tick(
     let _ = fs::create_dir_all(&paths.receipts_dir);
     let _ = fs::create_dir_all(&paths.stashes_dir);
     let out_patch = paths.receipts_dir.join(format!("{eid}.patch"));
+    let mandala_cpr_path = paths.receipts_dir.join(format!("{eid}.mandala-cpr.json"));
+    let egress_csv = egress_allow.join(",");
     let exec_t0 = Instant::now();
     let mut args: Vec<String> = Vec::new();
     match plan.strategy.as_str() {
@@ -1182,6 +1196,14 @@ fn execute_one_tick(
             if isolation_str != "none" {
                 args.push("--isolation".into());
                 args.push(isolation_str.clone());
+            }
+            if isolation_str == "kvm" {
+                args.push("--cpr-receipt".into());
+                args.push(mandala_cpr_path.to_string_lossy().into_owned());
+                if !egress_csv.is_empty() {
+                    args.push("--egress-allow".into());
+                    args.push(egress_csv.clone());
+                }
             }
             if let Some(ref rc) = runner_cmd {
                 args.push("--runner-cmd".into());
@@ -1216,6 +1238,14 @@ fn execute_one_tick(
             if isolation_str != "none" {
                 args.push("--isolation".into());
                 args.push(isolation_str.clone());
+            }
+            if isolation_str == "kvm" {
+                args.push("--cpr-receipt".into());
+                args.push(mandala_cpr_path.to_string_lossy().into_owned());
+                if !egress_csv.is_empty() {
+                    args.push("--egress-allow".into());
+                    args.push(egress_csv.clone());
+                }
             }
             if let Some(ref rc) = runner_cmd {
                 args.push("--runner-cmd".into());
@@ -1309,6 +1339,14 @@ fn execute_one_tick(
             Value::Null
         },
     );
+    let mandala_bundle_saved = if mandala_cpr_path.is_file() {
+        Some(mandala_cpr_path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    receipt_core.insert("isolation".into(), json!(isolation_str));
+    receipt_core.insert("egress_allow".into(), json!(egress_allow));
+    receipt_core.insert("mandala_cpr_bundle".into(), json!(mandala_bundle_saved));
     let canon = crate::canonical_json(&Value::Object(receipt_core.clone()));
     let receipt_sha = crate::sha256_hex(canon.as_bytes());
     let short_sha: String = receipt_sha.chars().take(12).collect();
@@ -1329,6 +1367,9 @@ fn execute_one_tick(
         edicts[cur_idx]["attempts_used"] = json!(attempts_used);
         edicts[cur_idx]["winning_tier"] = json!(winning_tier);
         edicts[cur_idx]["cpr_receipt"] = json!(receipt_path.to_string_lossy().into_owned());
+        if let Some(ref mb) = mandala_bundle_saved {
+            edicts[cur_idx]["mandala_cpr_bundle"] = json!(mb);
+        }
         if let Some(ref sp) = stash_patch {
             edicts[cur_idx]["stash_patch"] = json!(sp);
         }
@@ -1416,7 +1457,7 @@ fn print_army_help() {
            wm-fleet army enqueue  --title TEXT --task TEXT --verify-cmd CMD [--repo DIR] [--priority 0..100]\n\
                                   [--resource KEY] [--mode auto|immortal|duel|scouts] [--archetype ARCH]\n\
                                   [--escalate CSV] [--clones CSV] [--max-attempts N] [--timeout SEC]\n\
-                                  [--runner-cmd CMD] [--isolation none|bwrap|kvm] [--no-confined] [--id ID] [--post-sangha] [--state-dir DIR] [--json]\n\
+                                  [--runner-cmd CMD] [--isolation none|bwrap|kvm] [--egress-allow CSV] [--no-confined] [--id ID] [--post-sangha] [--state-dir DIR] [--json]\n\
            wm-fleet army pivot    --reason TEXT [--to EDICT_ID] [--title TEXT --task TEXT --verify-cmd CMD --repo DIR]\n\
                                   [--post-sangha] [--state-dir DIR] [--json]\n\
            wm-fleet army pause    [--reason TEXT] [--state-dir DIR] [--json]\n\
@@ -1560,6 +1601,7 @@ pub fn run_army(args: &[String]) -> i32 {
             let mut clones = String::new();
             let mut confined = true;
             let mut isolation_override: Option<String> = None;
+            let mut egress_allow: Vec<String> = Vec::new();
             let mut max_attempts: usize = 4;
             let mut timeout_sec: u64 = 120;
             let mut runner_cmd: Option<String> = None;
@@ -1591,6 +1633,14 @@ pub fn run_army(args: &[String]) -> i32 {
                             Err(e) => {
                                 eprintln!("[army enqueue] {e}");
                                 return 2;
+                            }
+                        }
+                        k += 2;
+                    }
+                    "--egress-allow" if k + 1 < rest.len() => {
+                        for dest in crate::containment::parse_egress_allow_csv(&rest[k + 1]) {
+                            if !egress_allow.iter().any(|x| x == &dest) {
+                                egress_allow.push(dest);
                             }
                         }
                         k += 2;
@@ -1634,6 +1684,9 @@ pub fn run_army(args: &[String]) -> i32 {
             if let Some(iso) = isolation_override {
                 ed["isolation"] = json!(iso);
                 ed["isolation_explicit"] = json!(true);
+            }
+            if !egress_allow.is_empty() {
+                ed["egress_allow"] = json!(egress_allow);
             }
             let mut edicts = load_queue(&paths);
             edicts.push(ed.clone());

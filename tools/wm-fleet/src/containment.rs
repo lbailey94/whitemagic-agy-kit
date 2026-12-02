@@ -197,12 +197,56 @@ fn resolve_fc_snapshot_dir() -> PathBuf {
     crate::home_dir().join(".local/share/mandala/fc-snapshots/minimal-v1")
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KvmExecOptions {
+    pub egress_allow: Vec<String>,
+    pub cpr_receipt_out: Option<PathBuf>,
+    pub require_rust_cpr: bool,
+}
+
+pub fn parse_egress_allow_csv(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let item = part.trim();
+        if !item.is_empty() && !out.iter().any(|x| x == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+fn resolve_mandala_ctl() -> Option<PathBuf> {
+    if let Ok(explicit) = env::var("MANDALA_CTL_BIN") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(found) = crate::find_exec("mandala-ctl") {
+        return Some(found);
+    }
+    let home_bin = crate::home_dir().join(".local/bin/mandala-ctl");
+    home_bin.is_file().then_some(home_bin)
+}
+
 /// Execute `verify_cmd` inside a Firecracker v1.15.1 KVM microVM (AF_VSOCK + RO toolchain.ext4),
 /// pre-screened fail-closed by `wm-kekkai-trinity shell`. Never downgrades to host shell.
+#[allow(dead_code)]
 pub fn run_verify_in_kvm(
     worktree: &Path,
     verify_cmd: &str,
     timeout_sec: u64,
+) -> (i32, bool, u64, String) {
+    run_verify_in_kvm_opts(worktree, verify_cmd, timeout_sec, &KvmExecOptions::default())
+}
+
+/// Execute `verify_cmd` inside zero-NIC Firecracker KVM with optional allowlisted `vsock:5253`
+/// egress and dual-verified Mandala CPR 0.5.3 receipt emission via `mandala-ctl kvm-exec`.
+pub fn run_verify_in_kvm_opts(
+    worktree: &Path,
+    verify_cmd: &str,
+    timeout_sec: u64,
+    opts: &KvmExecOptions,
 ) -> (i32, bool, u64, String) {
     let t0 = Instant::now();
     let screen = kekkai_trinity_screen_shell(verify_cmd, None, true);
@@ -218,6 +262,141 @@ pub fn run_verify_in_kvm(
                 screen.receipt_sha256.as_deref().unwrap_or("none")
             ),
         );
+    }
+
+    if !opts.egress_allow.is_empty() || opts.cpr_receipt_out.is_some() {
+        let Some(ctl_bin) = resolve_mandala_ctl() else {
+            return (
+                127,
+                false,
+                t0.elapsed().as_millis() as u64,
+                "[kvm fail-closed] mandala-ctl binary not found for allowlisted egress / CPR 0.5.3 receipt".into(),
+            );
+        };
+        let mut cmd_args: Vec<String> = vec![
+            "kvm-exec".into(),
+            "--workspace".into(),
+            worktree.to_string_lossy().into_owned(),
+            "--cmd".into(),
+            verify_cmd.to_string(),
+            "--timeout-s".into(),
+            timeout_sec.to_string(),
+            "--json".into(),
+        ];
+        for dest in &opts.egress_allow {
+            cmd_args.push("--egress-allow".into());
+            cmd_args.push(dest.clone());
+        }
+        if let Some(ref receipt_p) = opts.cpr_receipt_out {
+            cmd_args.push("--receipt-out".into());
+            cmd_args.push(receipt_p.to_string_lossy().into_owned());
+        }
+        if opts.require_rust_cpr {
+            cmd_args.push("--require-rust".into());
+        }
+
+        let child = Command::new(&ctl_bin)
+            .args(&cmd_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let (rc, timed_out, raw_stdout, raw_stderr) = match child {
+            Ok(mut c) => {
+                let deadline = Instant::now() + Duration::from_secs(timeout_sec + 15);
+                let mut timed = false;
+                loop {
+                    match c.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                timed = true;
+                                let _ = c.kill();
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let out = c.wait_with_output().ok();
+                let code = if timed {
+                    124
+                } else {
+                    out.as_ref().and_then(|o| o.status.code()).unwrap_or(1)
+                };
+                let so = out
+                    .as_ref()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                let se = out
+                    .as_ref()
+                    .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+                    .unwrap_or_default();
+                (code, timed, so, se)
+            }
+            Err(e) => (
+                127,
+                false,
+                String::new(),
+                format!("[kvm fail-closed] spawn mandala-ctl failed: {e}"),
+            ),
+        };
+
+        if timed_out {
+            return (124, true, t0.elapsed().as_millis() as u64, raw_stderr);
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(raw_stdout.trim()) {
+            let dual_ok = parsed
+                .get("cpr_dual_verified")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sha = parsed
+                .get("cpr_bundle_sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or("none");
+            let mut combined = parsed
+                .get("stdout")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let gerr = parsed.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+            if !gerr.trim().is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(gerr);
+            }
+            if let Some(err_s) = parsed.get("error").and_then(|v| v.as_str()) {
+                let detail = parsed.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&format!("[kvm-exec {err_s}] {detail}"));
+            }
+            let eg_count = parsed
+                .get("egress")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&format!(
+                "[mandala-cpr] dual_verified={dual_ok} sha256={sha} egress_events={eg_count}"
+            ));
+            let final_rc = if !dual_ok && rc == 0 { 125 } else { rc };
+            return (final_rc, false, t0.elapsed().as_millis() as u64, combined);
+        }
+        let mut fallback = raw_stdout;
+        if !raw_stderr.trim().is_empty() {
+            if !fallback.is_empty() {
+                fallback.push('\n');
+            }
+            fallback.push_str(&raw_stderr);
+        }
+        let final_rc = if rc == 0 { 125 } else { rc };
+        return (final_rc, false, t0.elapsed().as_millis() as u64, fallback);
     }
 
     let Some(fc_bin) = env::var("MANDALA_FC_BIN")
@@ -349,6 +528,7 @@ pub fn run_verify_in_kvm(
 }
 
 /// Unified verify command executor supporting `none`, `bwrap`, and fail-closed `kvm` (+ Kekkai-Trinity).
+#[allow(dead_code)]
 pub fn run_verify_with_isolation(
     worktree: &Path,
     verify_cmd: &str,
@@ -356,8 +536,27 @@ pub fn run_verify_with_isolation(
     isolation: IsolationMode,
     run_proc: fn(&str, &[String], &Path, &[(&str, &str)], u64, usize) -> (i32, bool, u64, String),
 ) -> (i32, bool, u64, String) {
+    run_verify_with_isolation_opts(
+        worktree,
+        verify_cmd,
+        timeout_sec,
+        isolation,
+        &KvmExecOptions::default(),
+        run_proc,
+    )
+}
+
+/// Unified verify command executor with explicit KVM egress allowlist and CPR 0.5.3 receipt options.
+pub fn run_verify_with_isolation_opts(
+    worktree: &Path,
+    verify_cmd: &str,
+    timeout_sec: u64,
+    isolation: IsolationMode,
+    kvm_opts: &KvmExecOptions,
+    run_proc: fn(&str, &[String], &Path, &[(&str, &str)], u64, usize) -> (i32, bool, u64, String),
+) -> (i32, bool, u64, String) {
     match isolation {
-        IsolationMode::Kvm => run_verify_in_kvm(worktree, verify_cmd, timeout_sec),
+        IsolationMode::Kvm => run_verify_in_kvm_opts(worktree, verify_cmd, timeout_sec, kvm_opts),
         IsolationMode::Bwrap => {
             let wt_s = worktree.to_string_lossy().into_owned();
             if let Some(bwrap) = crate::find_exec("bwrap") {
@@ -674,5 +873,11 @@ mod tests {
 
         assert!(tbl.revoke("scout-bot"));
         assert!(tbl.authorize("scout-bot", "enqueue", Some("repo:MANDALA_OS"), 1500).is_err());
+    }
+
+    #[test]
+    fn test_parse_egress_allow_csv_dedups_and_trims() {
+        let parsed = parse_egress_allow_csv("github.com:443, 127.0.0.1:8443 , github.com:443, ");
+        assert_eq!(parsed, vec!["github.com:443", "127.0.0.1:8443"]);
     }
 }

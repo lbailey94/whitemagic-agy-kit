@@ -399,12 +399,14 @@ fn run_verify_cmd(
     verify_cmd: &str,
     timeout_sec: u64,
     isolation: crate::containment::IsolationMode,
+    kvm_opts: &crate::containment::KvmExecOptions,
 ) -> (i32, bool, u64, String) {
-    crate::containment::run_verify_with_isolation(
+    crate::containment::run_verify_with_isolation_opts(
         worktree,
         verify_cmd,
         timeout_sec,
         isolation,
+        kvm_opts,
         run_process_timeout,
     )
 }
@@ -466,6 +468,8 @@ pub fn run_immortal(args: &[String]) -> i32 {
     let mut timeout_sec: u64 = 120;
     let mut confined = false;
     let mut isolation = crate::containment::IsolationMode::None;
+    let mut egress_allow: Vec<String> = Vec::new();
+    let mut cpr_receipt_out: Option<PathBuf> = None;
     let mut in_place = false;
     let mut runner_cmd: Option<String> = None;
     let mut out_patch: Option<PathBuf> = None;
@@ -508,6 +512,18 @@ pub fn run_immortal(args: &[String]) -> i32 {
                         return 2;
                     }
                 }
+                i += 1;
+            }
+            "--egress-allow" if i + 1 < args.len() => {
+                for dest in crate::containment::parse_egress_allow_csv(&args[i + 1]) {
+                    if !egress_allow.iter().any(|x| x == &dest) {
+                        egress_allow.push(dest);
+                    }
+                }
+                i += 1;
+            }
+            "--cpr-receipt" if i + 1 < args.len() => {
+                cpr_receipt_out = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             "--in-place" => in_place = true,
@@ -796,7 +812,12 @@ pub fn run_immortal(args: &[String]) -> i32 {
                 format!("worker timed out after {timeout_sec}s\n{worker_out}"),
             )
         } else {
-            run_verify_cmd(&worktree_dir, &verify_cmd, timeout_sec, isolation)
+            let kvm_opts = crate::containment::KvmExecOptions {
+                egress_allow: egress_allow.clone(),
+                cpr_receipt_out: cpr_receipt_out.clone(),
+                require_rust_cpr: true,
+            };
+            run_verify_cmd(&worktree_dir, &verify_cmd, timeout_sec, isolation, &kvm_opts)
         };
 
         let att_wall_ms = att_t0.elapsed().as_millis() as u64;
@@ -1001,6 +1022,15 @@ pub fn run_immortal(args: &[String]) -> i32 {
     let mut core = Map::new();
     core.insert("schema".into(), json!("wm-immortal-receipt/1.0"));
     core.insert("ok".into(), json!(ok));
+    core.insert("egress_allow".into(), json!(egress_allow));
+    core.insert(
+        "mandala_cpr_bundle".into(),
+        cpr_receipt_out
+            .as_ref()
+            .filter(|p| p.is_file())
+            .map(|p| json!(p.to_string_lossy().into_owned()))
+            .unwrap_or(Value::Null),
+    );
     core.insert("preempted".into(), json!(preempted));
     core.insert(
         "preempt_directive".into(),

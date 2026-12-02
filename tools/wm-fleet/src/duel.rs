@@ -311,12 +311,14 @@ fn run_verify_cmd(
     verify_cmd: &str,
     timeout_sec: u64,
     isolation: crate::containment::IsolationMode,
+    kvm_opts: &crate::containment::KvmExecOptions,
 ) -> (i32, bool, u64, String) {
-    crate::containment::run_verify_with_isolation(
+    crate::containment::run_verify_with_isolation_opts(
         worktree,
         verify_cmd,
         timeout_sec,
         isolation,
+        kvm_opts,
         run_process_timeout,
     )
 }
@@ -343,6 +345,7 @@ fn run_single_clone(
     runner_cmd: Option<&str>,
     timeout_sec: u64,
     isolation: crate::containment::IsolationMode,
+    kvm_opts: &crate::containment::KvmExecOptions,
 ) -> CloneOutcome {
     let confined = isolation != crate::containment::IsolationMode::None;
     let t0 = Instant::now();
@@ -387,7 +390,7 @@ fn run_single_clone(
             format!("worker timed out after {timeout_sec}s\n{worker_out}"),
         )
     } else {
-        run_verify_cmd(worktree, verify_cmd, timeout_sec, isolation)
+        run_verify_cmd(worktree, verify_cmd, timeout_sec, isolation, kvm_opts)
     };
 
     let timed_out = worker_to || verify_to;
@@ -484,6 +487,8 @@ pub fn run_duel(args: &[String]) -> i32 {
     let mut clones_csv = "tier2-grok,tier2-grok,tier2-hydrogen".to_string();
     let mut timeout_sec: u64 = 120;
     let mut isolation = crate::containment::IsolationMode::None;
+    let mut egress_allow: Vec<String> = Vec::new();
+    let mut cpr_receipt_out: Option<PathBuf> = None;
     let mut runner_cmd: Option<String> = None;
     let mut out_patch: Option<PathBuf> = None;
     let mut dry_run = false;
@@ -514,6 +519,18 @@ pub fn run_duel(args: &[String]) -> i32 {
                         return 2;
                     }
                 }
+                i += 1;
+            }
+            "--egress-allow" if i + 1 < args.len() => {
+                for dest in crate::containment::parse_egress_allow_csv(&args[i + 1]) {
+                    if !egress_allow.iter().any(|x| x == &dest) {
+                        egress_allow.push(dest);
+                    }
+                }
+                i += 1;
+            }
+            "--cpr-receipt" if i + 1 < args.len() => {
+                cpr_receipt_out = Some(PathBuf::from(&args[i + 1]));
                 i += 1;
             }
             "--dry-run" => dry_run = true,
@@ -686,12 +703,19 @@ pub fn run_duel(args: &[String]) -> i32 {
     let verify_ref = verify_cmd.as_str();
     let guards_ref = &guards;
 
+    let kvm_opts = crate::containment::KvmExecOptions {
+        egress_allow: egress_allow.clone(),
+        cpr_receipt_out: cpr_receipt_out.clone(),
+        require_rust_cpr: true,
+    };
+    let kvm_opts_ref = &kvm_opts;
+
     let outcomes: Vec<CloneOutcome> = thread::scope(|s| {
         let mut handles = Vec::with_capacity(clone_tiers.len());
         for (idx, &tier) in clone_tiers.iter().enumerate() {
             let wt = guards_ref[idx].path.as_path();
             handles.push(s.spawn(move || {
-                run_single_clone(idx, tier, wt, task_ref, verify_ref, runner_ref, timeout_sec, isolation)
+                run_single_clone(idx, tier, wt, task_ref, verify_ref, runner_ref, timeout_sec, isolation, kvm_opts_ref)
             }));
         }
         handles
