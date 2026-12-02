@@ -6,7 +6,7 @@ Wants=sangha-bridge.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/wm-army-daemon daemon --poll-ms 2000
+ExecStart=%h/.local/bin/wm-army-daemon daemon --poll-ms 2000 --untrusted-isolation kvm
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 RestartSec=3

@@ -705,6 +705,30 @@ fn update_army_state(
     let _ = write_json_atomic(&paths.state_file, &st);
 }
 
+fn is_untrusted_external_repo(repo: &str) -> bool {
+    let raw = repo.trim();
+    if raw.is_empty() || raw == "." {
+        return false;
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") || raw.starts_with("git@") {
+        return true;
+    }
+    let canon = fs::canonicalize(raw).unwrap_or_else(|_| PathBuf::from(raw));
+    let home = env::var("HOME").unwrap_or_else(|_| "/home/lucas".to_string());
+    let trusted_roots = [
+        PathBuf::from(&home).join("Desktop/front burner/repos"),
+        PathBuf::from(&home).join("SharedWorkspace"),
+        PathBuf::from(&home).join("Desktop/whitemagic"),
+    ];
+    for root in &trusted_roots {
+        let rc = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        if canon.starts_with(&rc) {
+            return false;
+        }
+    }
+    true
+}
+
 fn make_edict(
     id: Option<String>,
     title: String,
@@ -752,6 +776,7 @@ fn make_edict(
         "duel_clones": duel_clones,
         "confined": confined,
         "isolation": if confined { "bwrap" } else { "none" },
+        "isolation_explicit": false,
         "max_attempts": max_attempts.clamp(1, 10),
         "timeout_sec": timeout_sec.max(5),
         "runner_cmd": runner_cmd,
@@ -987,11 +1012,38 @@ fn execute_one_tick(
     let repo = edicts[idx]["repo"].as_str().unwrap_or(".").to_string();
     let resource = edicts[idx]["resource"].as_str().unwrap_or("").to_string();
     let confined = edicts[idx]["confined"].as_bool().unwrap_or(true);
-    let isolation_str = edicts[idx]
+    let isolation_explicit = edicts[idx]
+        .get("isolation_explicit")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut isolation_str = edicts[idx]
         .get("isolation")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| if confined { "bwrap".into() } else { "none".into() });
+    if !isolation_explicit {
+        if let Ok(forced) = env::var("WM_ARMY_DEFAULT_ISOLATION") {
+            let trimmed = forced.trim();
+            if matches!(trimmed, "none" | "bwrap" | "kvm") {
+                isolation_str = trimmed.to_string();
+            }
+        }
+        if is_untrusted_external_repo(&repo) {
+            let untrusted_iso = env::var("WM_ARMY_UNTRUSTED_ISOLATION")
+                .unwrap_or_else(|_| {
+                    if Path::new("/dev/kvm").exists() {
+                        "kvm".to_string()
+                    } else {
+                        "bwrap".to_string()
+                    }
+                });
+            let trimmed = untrusted_iso.trim();
+            if matches!(trimmed, "none" | "bwrap" | "kvm") && isolation_str != "kvm" {
+                isolation_str = trimmed.to_string();
+            }
+        }
+    }
+    edicts[idx]["isolation"] = json!(isolation_str);
     let max_attempts = edicts[idx]["max_attempts"].as_u64().unwrap_or(4) as usize;
     let timeout_sec = edicts[idx]["timeout_sec"].as_u64().unwrap_or(120);
     let runner_cmd = edicts[idx]
@@ -1581,6 +1633,7 @@ pub fn run_army(args: &[String]) -> i32 {
             );
             if let Some(iso) = isolation_override {
                 ed["isolation"] = json!(iso);
+                ed["isolation_explicit"] = json!(true);
             }
             let mut edicts = load_queue(&paths);
             edicts.push(ed.clone());
@@ -1769,6 +1822,25 @@ pub fn run_army(args: &[String]) -> i32 {
         "tick" => {
             let use_sangha = !rest.iter().any(|a| a == "--no-sangha");
             let log_sim = !rest.iter().any(|a| a == "--no-sim");
+            let mut k = 0usize;
+            while k < rest.len() {
+                match rest[k].as_str() {
+                    "--isolation" if k + 1 < rest.len() => {
+                        if let Ok(m) = crate::containment::IsolationMode::parse(&rest[k + 1]) {
+                            // SAFETY: single-threaded CLI dispatch before spawning worker children
+                            unsafe { env::set_var("WM_ARMY_DEFAULT_ISOLATION", m.as_str()); }
+                        }
+                        k += 2;
+                    }
+                    "--untrusted-isolation" if k + 1 < rest.len() => {
+                        if let Ok(m) = crate::containment::IsolationMode::parse(&rest[k + 1]) {
+                            unsafe { env::set_var("WM_ARMY_UNTRUSTED_ISOLATION", m.as_str()); }
+                        }
+                        k += 2;
+                    }
+                    _ => { k += 1; }
+                }
+            }
             let mut cur = 0u64;
             let mut mt = None;
             let mut pivots = 0u64;
@@ -1798,6 +1870,30 @@ pub fn run_army(args: &[String]) -> i32 {
                     }
                     "--max-ticks" if k + 1 < rest.len() => {
                         max_ticks = rest[k + 1].parse().ok();
+                        k += 2;
+                    }
+                    "--isolation" if k + 1 < rest.len() => {
+                        match crate::containment::IsolationMode::parse(&rest[k + 1]) {
+                            Ok(m) => {
+                                unsafe { env::set_var("WM_ARMY_DEFAULT_ISOLATION", m.as_str()); }
+                            }
+                            Err(e) => {
+                                eprintln!("[army daemon] {e}");
+                                return 2;
+                            }
+                        }
+                        k += 2;
+                    }
+                    "--untrusted-isolation" if k + 1 < rest.len() => {
+                        match crate::containment::IsolationMode::parse(&rest[k + 1]) {
+                            Ok(m) => {
+                                unsafe { env::set_var("WM_ARMY_UNTRUSTED_ISOLATION", m.as_str()); }
+                            }
+                            Err(e) => {
+                                eprintln!("[army daemon] {e}");
+                                return 2;
+                            }
+                        }
                         k += 2;
                     }
                     "--no-sangha" => { use_sangha = false; k += 1; }
@@ -2129,5 +2225,15 @@ mod tests {
         let plan = choose_dispatch_plan(&edict, &vitals);
         assert_eq!(plan.strategy, "scouts");
         assert_eq!(plan.selected_tier, "tier0-scouts");
+    }
+
+    #[test]
+    fn test_untrusted_external_repo_detection() {
+        assert!(!is_untrusted_external_repo("."));
+        assert!(is_untrusted_external_repo("/tmp/external-pr-repo"));
+        assert!(is_untrusted_external_repo("https://github.com/someone/untrusted.git"));
+        let home = env::var("HOME").unwrap_or_else(|_| "/home/lucas".to_string());
+        let trusted = format!("{home}/Desktop/front burner/repos/MANDALA_OS");
+        assert!(!is_untrusted_external_repo(&trusted));
     }
 }
