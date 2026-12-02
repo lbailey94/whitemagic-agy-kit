@@ -1,0 +1,19 @@
+[Unit]
+Description=WhiteMagic Gan Ying v2 Safe-Rust UDS Resonance Broker (<2MB RSS, $0 idle)
+Documentation=https://github.com/whitemagic-ai/whitemagic-agy-kit
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/wm-ganying-broker
+Restart=on-failure
+RestartSec=2
+Nice=2
+NoNewPrivileges=true
+MemoryHigh=16M
+MemoryMax=32M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

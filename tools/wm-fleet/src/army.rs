@@ -161,6 +161,39 @@ fn write_control(
     Ok(doc)
 }
 
+fn emit_ganying_best_effort(topic: &str, sutra: &str, msg: &str, cpr: &str) {
+    if std::env::var("WM_GANYING_DISABLE").as_deref() == Ok("1") {
+        return;
+    }
+    let Some(gy_bin) = crate::find_exec("wm-ganying") else {
+        return;
+    };
+    let mut cmd = Command::new(gy_bin);
+    cmd.args([
+        "emit",
+        "--topic",
+        topic,
+        "--src",
+        "wm-army",
+        "--sutra",
+        sutra,
+        "--prov",
+        "computed",
+        "--truncate",
+        "--msg",
+        msg,
+    ]);
+    if !cpr.is_empty() {
+        cmd.args(["--cpr", cpr]);
+    }
+    // Fire-and-forget non-blocking spawn so Gan Ying v2 never adds latency to army ticks.
+    let _ = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
 fn emit_army_beacon(mission_id: &str, state: &str, tier: &str, wall_ms: u64, detail: &str) {
     let rec = json!({
         "schema": "gas-beacon/1.0",
@@ -178,6 +211,22 @@ fn emit_army_beacon(mission_id: &str, state: &str, tier: &str, wall_ms: u64, det
         "source": "army",
     });
     crate::append_beacon_line(&rec);
+    let safe_state: String = state
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(16)
+        .collect();
+    let topic = if safe_state.is_empty() {
+        "army.event".to_string()
+    } else {
+        format!("army.{safe_state}")
+    };
+    emit_ganying_best_effort(
+        &topic,
+        "根",
+        &format!("mid={mission_id} tier={tier} ms={wall_ms} {detail}"),
+        "",
+    );
 }
 
 fn spool_gen3_crystal(paths: &ArmyPaths, title: &str, content: &str, tags: &[&str]) {

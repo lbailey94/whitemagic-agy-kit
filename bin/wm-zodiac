@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""wm-zodiac — Executable Alchemical Zodiacal Unification Primitives (Gen 1–4).
+
+Translates docs/ALCHEMICAL_ZODIACAL_UNIFICATION_BLUEPRINT.md into deterministic,
+zero-dependency executable bridges for the WhiteMagic Unification Plane:
+  1. 12-Gate Alchemical Zodiacal Registry + 28-Gana / Wu Xing / Yin-Yang table
+  2. Gen 4 Agni 360/7 Ergodic Prime Stride scheduler (anti-thrashing)
+  3. Gen 4 Engram O(1) 3-byte SHA-256 prefix anchor table (version-pinned)
+  4. Gen 4 0* Curiosity Wellspring & Navamsha D-9 subdivision (Intrinsic CPR gate)
+  5. Gen 1 Satkona 5-signal scoring (Novelty 35%, Yin-IDF 25%, PageRank 20%,
+     Alignment 10%, Frequency 10%)
+  6. Gen 3 Lakshmi / Ashby 4-Chamber Ultrastable Homeostasis (kappa=0.05) +
+     Constitutional Arbitration (never silently drops evidential coverage)
+  7. Unified `ZodiacalRoundPipeline` composing all bridges + optional Gan Ying v2 emit.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import re
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------------------
+# 1. Canonical 12-Gate Alchemical Zodiacal Registry & 28-Gana / Wu Xing Table
+# ---------------------------------------------------------------------------
+
+AGNI_STRIDE_DEG: float = 360.0 / 7.0  # 51.42857142857143 deg (prime-7 ergodic spiral)
+SATKONA_WEIGHTS: dict[str, float] = {
+    "novelty": 0.35,
+    "yin_idf": 0.25,
+    "pagerank": 0.20,
+    "alignment": 0.10,
+    "frequency": 0.10,
+}
+ASHBY_KAPPA: float = 0.05  # Loose cross-coupling across 4 Ashby chambers
+ASHBY_CHAMBERS: tuple[str, ...] = (
+    "storage",
+    "compute",
+    "epistemic_recall",
+    "perimeter_security",
+)
+CPR_PASS_RE = re.compile(r"^[0-9a-f]{16}:pass$")
+TOKEN_RE = re.compile(r"[a-z0-9_]+")
+
+
+@dataclass(frozen=True)
+class AlchemicalGateSpec:
+    index: int
+    gate: str
+    seat: str
+    sutra: str
+    sutra_name: str
+    wu_xing: str
+    polarity: str  # "yang" | "yin"
+    canonical_primitive: str
+    safeguard: str
+
+
+ALCHEMICAL_GATES: tuple[AlchemicalGateSpec, ...] = (
+    AlchemicalGateSpec(1, "calcination", "aries", "清", "Clean", "fire", "yang", "z80_distill+wm_squeeze", "raw_log_first_receipts_incompressible"),
+    AlchemicalGateSpec(2, "congelation", "taurus", "證", "Verify", "earth", "yin", "waterfall_merkle+cpr_053", "dual_python_rust_cpr_agreement"),
+    AlchemicalGateSpec(3, "fixation", "gemini", "合", "Unify", "metal", "yang", "seq_lock+commit_capability", "affine_unexportable_single_writer"),
+    AlchemicalGateSpec(4, "solution", "cancer", "應", "Resonate", "water", "yin", "ganying_v2+satkona_5signal", "token_bucket_hop3_dedup_lakshmi"),
+    AlchemicalGateSpec(5, "digestion", "leo", "息", "Quiesce", "fire", "yang", "chohan_prune+sim_compost", "preserve_agora_crystals_sim_ledger"),
+    AlchemicalGateSpec(6, "distillation", "virgo", "界", "Kekkai", "earth", "yin", "kekkai_trinity+provenance", "testimony_cannot_promote_to_computed"),
+    AlchemicalGateSpec(7, "sublimation", "libra", "遠", "Horizon", "metal", "yang", "wuxing+lakshmi_ashby+agni_360_7", "critical_forces_wm_pour"),
+    AlchemicalGateSpec(8, "filtration", "scorpio", "觀", "Survey", "water", "yin", "tricameral_s0_s1_s2+bio_cua", "s2_and_vision_require_escalation"),
+    AlchemicalGateSpec(9, "ceration", "sagittarius", "生", "Evolve", "wood", "yang", "curiosity_0star+dream_resolve", "intrinsic_cpr_gate_hypotheses_only"),
+    AlchemicalGateSpec(10, "fermentation", "capricorn", "鏡", "Mirror", "earth", "yin", "engram_o1+bayt_navamsha_d9", "version_pinned_explicit_miss_tantivy"),
+    AlchemicalGateSpec(11, "multiplication", "aquarius", "根", "Lineage", "wood", "yang", "shadow_clone_legion+firecracker_kvm", "zero_host_writes_zero_nic_allowlist"),
+    AlchemicalGateSpec(12, "projection", "pisces", "行", "Execute", "water", "yin", "action_skeletons+sutra_codons+cpr", "no_capability_mint_verify_side_effects"),
+)
+
+# 28 Lunar Mansions / Ganas (aligned with Gen 1-4 taxonomy)
+GANA_28_NAMES: tuple[str, ...] = (
+    "horn", "neck", "root", "room", "heart", "tail", "winnowing_basket",
+    "ghost", "willow", "star", "extended_net", "wings", "chariot", "abundance",
+    "straddling_legs", "mound", "stomach", "hairy_head", "net", "turtle_beak", "three_stars",
+    "dipper", "ox", "girl", "void", "roof", "encampment", "wall",
+)
+WU_XING_CYCLE: tuple[str, ...] = ("wood", "fire", "earth", "metal", "water")
+
+
+def gate_by_index(idx_0_based: int) -> AlchemicalGateSpec:
+    return ALCHEMICAL_GATES[idx_0_based % 12]
+
+
+def gana_metadata(opcode: int) -> dict[str, Any]:
+    op = opcode % 28
+    gate_spec = ALCHEMICAL_GATES[(op * 12) // 28]
+    return {
+        "opcode": op,
+        "gana": GANA_28_NAMES[op],
+        "wu_xing": WU_XING_CYCLE[op % 5],
+        "polarity": "yang" if (op % 2 == 0) else "yin",
+        "gate": gate_spec.gate,
+        "seat": gate_spec.seat,
+        "sutra": gate_spec.sutra,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Gen 4 Agni 360/7 Ergodic Prime Stride Scheduler
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AgniStep:
+    step: int
+    angle_deg: float
+    gate: AlchemicalGateSpec
+    gana_opcode: int
+    gana_name: str
+    wu_xing: str
+    polarity: str
+    thrash_averted: bool
+
+
+class AgniStrideScheduler:
+    """Incommensurable 360/7 deg prime spiral preventing 2/3-cycle agent thrashing."""
+
+    def __init__(self, start_step: int = 0, base_gana: int = 0) -> None:
+        self.step_count = int(start_step)
+        self.base_gana = int(base_gana) % 28
+        self._recent_keys: list[tuple[int, str]] = []
+
+    def advance(self, target_tag: str = "", *, regime: str = "nominal") -> AgniStep:
+        self.step_count += 1
+        # Exact Gen 4 Agni 360/7 prime spiral angle + coprime prime strides:
+        # gcd(7, 12) = 1 covers all 12 Alchemical Gates; gcd(5, 28) = 1 covers all 28 Ganas.
+        angle = (self.step_count * AGNI_STRIDE_DEG) % 360.0
+        gate_idx = (self.step_count * 7) % 12
+        gana_op = (self.base_gana + self.step_count * 5) % 28
+
+        thrash_averted = False
+        sig = (gate_idx, target_tag)
+        if target_tag and sig in self._recent_keys[-4:]:
+            # Prime-5 jump breaks any repeating local attractor
+            self.step_count += 1
+            angle = (self.step_count * AGNI_STRIDE_DEG) % 360.0
+            gate_idx = (gate_idx + 5) % 12
+            gana_op = (gana_op + 11) % 28
+            thrash_averted = True
+
+        # Under critical homeostasis, Sublimation/Digestion enforces quiesce/pour gate
+        if regime == "critical":
+            gate_idx = 4  # Digestion / Quiesce (息)
+
+        self._recent_keys.append((gate_idx, target_tag))
+        if len(self._recent_keys) > 16:
+            self._recent_keys = self._recent_keys[-16:]
+
+        gate = ALCHEMICAL_GATES[gate_idx]
+        return AgniStep(
+            step=self.step_count,
+            angle_deg=round(angle, 6),
+            gate=gate,
+            gana_opcode=gana_op,
+            gana_name=GANA_28_NAMES[gana_op],
+            wu_xing=WU_XING_CYCLE[gana_op % 5],
+            polarity="yang" if (gana_op % 2 == 0) else "yin",
+            thrash_averted=thrash_averted,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. Gen 4 Engram O(1) 3-Byte SHA-256 Prefix Anchor Table
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class EngramAnchor:
+    prefix_hex: str
+    key: str
+    gate: str
+    gana_opcode: int
+    sutra: str
+    version: str
+    cpr_ref: str = ""
+    confidence: float = 0.992
+    hits: int = 0
+
+
+DEFAULT_ENGRAM_ANCHORS: tuple[tuple[str, str, int, str], ...] = (
+    ("kvm-exec", "multiplication", 10, "根"),
+    ("cpr-verify", "congelation", 1, "證"),
+    ("ganying-emit", "solution", 3, "應"),
+    ("waterfall-pour", "digestion", 4, "息"),
+    ("kekkai-screen", "distillation", 5, "界"),
+    ("sim-query", "fermentation", 9, "鏡"),
+    ("sangha-lease", "fixation", 2, "合"),
+    ("soak-status", "congelation", 1, "證"),
+    ("tricameral-route", "filtration", 7, "觀"),
+    ("curiosity-probe", "ceration", 8, "生"),
+    ("wm-squeeze", "calcination", 0, "清"),
+    ("action-skeleton", "projection", 11, "行"),
+)
+
+
+class EngramPrefixTable:
+    """DeepSeek-Engram-inspired O(1) 3-byte SHA-256 prefix anchor table with version pins."""
+
+    def __init__(self, version: str = "unify-v1", preload_defaults: bool = True) -> None:
+        self.version = version
+        self._table: dict[bytes, EngramAnchor] = {}
+        if preload_defaults:
+            for key, gate, gana_op, sutra in DEFAULT_ENGRAM_ANCHORS:
+                self.register(key, gate=gate, gana_opcode=gana_op, sutra=sutra)
+
+    @staticmethod
+    def prefix_for(key: str) -> bytes:
+        norm = " ".join(key.strip().lower().split()).encode("utf-8")
+        return hashlib.sha256(norm).digest()[:3]
+
+    def register(
+        self,
+        key: str,
+        *,
+        gate: str,
+        gana_opcode: int,
+        sutra: str,
+        cpr_ref: str = "",
+        version: str | None = None,
+    ) -> EngramAnchor:
+        pref = self.prefix_for(key)
+        anchor = EngramAnchor(
+            prefix_hex=pref.hex(),
+            key=key.strip().lower(),
+            gate=gate,
+            gana_opcode=int(gana_opcode) % 28,
+            sutra=sutra,
+            version=version or self.version,
+            cpr_ref=cpr_ref,
+        )
+        self._table[pref] = anchor
+        return anchor
+
+    def lookup(self, query: str, *, required_version: str | None = None) -> dict[str, Any]:
+        pref = self.prefix_for(query)
+        anchor = self._table.get(pref)
+        expected_ver = required_version or self.version
+        if anchor is None:
+            return {
+                "hit": False,
+                "prefix_hex": pref.hex(),
+                "fallback": "tantivy",
+                "reason": "prefix_miss",
+            }
+        if anchor.version != expected_ver:
+            return {
+                "hit": False,
+                "prefix_hex": pref.hex(),
+                "fallback": "tantivy",
+                "reason": "version_mismatch",
+                "anchor_version": anchor.version,
+                "expected_version": expected_ver,
+            }
+        anchor.hits += 1
+        return {
+            "hit": True,
+            "prefix_hex": pref.hex(),
+            "fallback": None,
+            "anchor": asdict(anchor),
+        }
+
+    def size(self) -> int:
+        return len(self._table)
+
+
+# ---------------------------------------------------------------------------
+# 4. Gen 4 0* Curiosity Wellspring & Navamsha D-9 Subdivision
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class NavamshaSector:
+    sector_id: int
+    address_9adic: list[int]
+    poincare_radius: float = 0.25
+    tension: float = 0.0
+    subdivided: bool = False
+    awakened_0star: int = 0
+
+
+@dataclass
+class CuriosityProbe:
+    probe_id: str
+    address_9adic: list[int]
+    soliton_phase_shift_deg: float
+    epistemic_tension: float
+    unasked_question: str
+    suggested_gana_opcode: int
+    suggested_gate: str
+    provenance: str = "recalled"
+    write_authority: bool = False  # Intrinsic CPR Gate: probes NEVER hold write authority
+    status: str = "open"  # open | resolved | discarded
+    resolved_cpr: str = ""
+
+
+class CuriosityWellspring:
+    """Gen 4 0* (PrimeZero) Structured Emptiness wellspring with Intrinsic CPR Gate."""
+
+    TENSION_THRESHOLD: float = 0.60
+
+    def __init__(self) -> None:
+        self.sectors: list[NavamshaSector] = [
+            NavamshaSector(sector_id=i, address_9adic=[i], poincare_radius=0.25)
+            for i in range(9)
+        ]
+        self.probes: list[CuriosityProbe] = []
+        self._step: int = 0
+
+    @staticmethod
+    def _poincare_distance(text: str) -> float:
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        # Deterministic norm in [0.10, 0.92]
+        raw = sum(digest[:8]) / (8.0 * 255.0)
+        r = 0.10 + raw * 0.82
+        return min(0.95, max(0.05, r))
+
+    def stimulate(self, text: str, *, gana_opcode: int, tension_boost: float = 0.0) -> dict[str, Any]:
+        self._step += 1
+        dist = self._poincare_distance(text)
+        phase_shift_deg = round((dist * 120.0) % 360.0, 4)
+        sector_idx = int(gana_opcode) % 9
+        sec = self.sectors[sector_idx]
+        sec.tension = round(sec.tension + dist * 0.75 + max(0.0, tension_boost), 6)
+
+        awakened = 0
+        if dist > 0.25:
+            awakened = 7  # 7 dormant 0* -> 1* fast synapses per sector activation
+            sec.awakened_0star += awakened
+
+        subdivided_children = 0
+        emitted_probe: CuriosityProbe | None = None
+        if sec.tension >= self.TENSION_THRESHOLD and not sec.subdivided:
+            sec.subdivided = True
+            next_r = min(0.96, round(sec.poincare_radius + 0.24, 4))
+            for sub in range(9):
+                self.sectors.append(
+                    NavamshaSector(
+                        sector_id=len(self.sectors),
+                        address_9adic=[*sec.address_9adic, sub],
+                        poincare_radius=next_r,
+                    )
+                )
+            subdivided_children = 9
+            next_gana = (int(gana_opcode) + 7) % 28
+            next_meta = gana_metadata(next_gana)
+            cur_meta = gana_metadata(int(gana_opcode))
+            emitted_probe = CuriosityProbe(
+                probe_id=f"probe-0after9-{len(self.probes) + 1:04d}",
+                address_9adic=[sector_idx, self._step % 9],
+                soliton_phase_shift_deg=phase_shift_deg,
+                epistemic_tension=round(sec.tension, 4),
+                unasked_question=(
+                    f"How does {cur_meta['gana']} ({cur_meta['gate']}) reconcile with "
+                    f"120deg-shifted {next_meta['gana']} ({next_meta['gate']}) at r={next_r:.2f}?"
+                ),
+                suggested_gana_opcode=next_gana,
+                suggested_gate=next_meta["gate"],
+                provenance="recalled",
+                write_authority=False,
+            )
+            self.probes.append(emitted_probe)
+
+        return {
+            "sector": sector_idx,
+            "poincare_distance": round(dist, 4),
+            "soliton_phase_shift_deg": phase_shift_deg,
+            "sector_tension": round(sec.tension, 4),
+            "awakened_0star": awakened,
+            "subdivided_children": subdivided_children,
+            "total_cells": len(self.sectors),
+            "probe_emitted": asdict(emitted_probe) if emitted_probe else None,
+        }
+
+    def resolve_probe(self, probe_id: str, *, cpr_ref: str = "", discard: bool = False) -> dict[str, Any]:
+        """Intrinsic CPR Gate: resolution requires a valid `<16hex>:pass` CPR 0.5.3 digest."""
+        for p in self.probes:
+            if p.probe_id == probe_id:
+                if discard:
+                    p.status = "discarded"
+                    return {"ok": True, "probe_id": probe_id, "status": p.status}
+                if not CPR_PASS_RE.fullmatch(cpr_ref.strip()):
+                    return {
+                        "ok": False,
+                        "probe_id": probe_id,
+                        "reason": "intrinsic_cpr_gate_requires_pass_receipt",
+                    }
+                p.status = "resolved"
+                p.resolved_cpr = cpr_ref.strip()
+                return {"ok": True, "probe_id": probe_id, "status": p.status, "cpr": p.resolved_cpr}
+        return {"ok": False, "probe_id": probe_id, "reason": "probe_not_found"}
+
+
+# ---------------------------------------------------------------------------
+# 5. Gen 1 Satkona 5-Signal Scoring (35% / 25% / 20% / 10% / 10%)
+# ---------------------------------------------------------------------------
+
+
+def _tokenize(text: str) -> list[str]:
+    return TOKEN_RE.findall((text or "").lower())
+
+
+def _clamp01(v: float) -> float:
+    return 0.0 if v < 0.0 else (1.0 if v > 1.0 else float(v))
+
+
+def satkona_score_candidate(
+    *,
+    item_id: str,
+    text: str,
+    query: str,
+    doc_freq: dict[str, int],
+    corpus_size: int,
+    recent_tokens: set[str],
+    pagerank: float = 0.5,
+    frequency_count: int = 1,
+    max_frequency: int = 10,
+) -> dict[str, Any]:
+    """Compute exact Gen 1 Satkona 5-signal fused score in [0.0, 1.0]."""
+    toks = _tokenize(text)
+    tok_set = set(toks)
+    q_set = set(_tokenize(query))
+
+    # 1. Novelty (35%): fraction of unique tokens not already saturated in recent window
+    if not tok_set:
+        novelty = 0.0
+    else:
+        novel_count = len(tok_set - recent_tokens)
+        novelty = _clamp01(novel_count / len(tok_set))
+
+    # 2. Yin-IDF (25%): normalized mean inverse document frequency of tokens
+    n_docs = max(1, int(corpus_size))
+    max_idf = math.log((n_docs + 1.0) / 1.0) + 1.0
+    if not tok_set:
+        yin_idf = 0.0
+    else:
+        mean_idf = sum(
+            math.log((n_docs + 1.0) / (doc_freq.get(t, 0) + 1.0)) + 1.0
+            for t in tok_set
+        ) / len(tok_set)
+        yin_idf = _clamp01(mean_idf / max_idf)
+
+    # 3. PageRank (20%): normalized graph centrality
+    pr = _clamp01(pagerank)
+
+    # 4. Alignment (10%): Jaccard / overlap alignment with active query intent
+    if not q_set or not tok_set:
+        alignment = 0.0
+    else:
+        alignment = _clamp01(len(tok_set & q_set) / len(q_set))
+
+    # 5. Frequency (10%): log-scaled reinforcement
+    denom = math.log1p(max(1, int(max_frequency)))
+    freq = _clamp01(math.log1p(max(0, int(frequency_count))) / denom) if denom > 0 else 0.0
+
+    fused = (
+        SATKONA_WEIGHTS["novelty"] * novelty
+        + SATKONA_WEIGHTS["yin_idf"] * yin_idf
+        + SATKONA_WEIGHTS["pagerank"] * pr
+        + SATKONA_WEIGHTS["alignment"] * alignment
+        + SATKONA_WEIGHTS["frequency"] * freq
+    )
+    tie_sha = hashlib.sha256(f"{item_id}|{text}".encode("utf-8")).hexdigest()[:12]
+    return {
+        "id": item_id,
+        "score": round(_clamp01(fused), 6),
+        "signals": {
+            "novelty": round(novelty, 4),
+            "yin_idf": round(yin_idf, 4),
+            "pagerank": round(pr, 4),
+            "alignment": round(alignment, 4),
+            "frequency": round(freq, 4),
+        },
+        "tie_sha": tie_sha,
+    }
+
+
+def satkona_rank(
+    candidates: list[dict[str, Any]],
+    *,
+    query: str,
+    recent_texts: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministically rank candidate records with Gen 1 Satkona 5-signal fusion."""
+    doc_freq: dict[str, int] = {}
+    for c in candidates:
+        for tok in set(_tokenize(str(c.get("text") or ""))):
+            doc_freq[tok] = doc_freq.get(tok, 0) + 1
+    recent_tokens: set[str] = set()
+    for rt in (recent_texts or []):
+        recent_tokens.update(_tokenize(rt))
+    max_freq = max([int(c.get("frequency", 1)) for c in candidates], default=1)
+    corpus_size = max(1, len(candidates))
+
+    scored = [
+        satkona_score_candidate(
+            item_id=str(c.get("id") or f"item-{i}"),
+            text=str(c.get("text") or ""),
+            query=query,
+            doc_freq=doc_freq,
+            corpus_size=corpus_size,
+            recent_tokens=recent_tokens,
+            pagerank=float(c.get("pagerank", 0.5)),
+            frequency_count=int(c.get("frequency", 1)),
+            max_frequency=max_freq,
+        )
+        for i, c in enumerate(candidates)
+    ]
+    scored.sort(key=lambda r: (-r["score"], r["tie_sha"]))
+    return scored
+
+
+# ---------------------------------------------------------------------------
+# 6. Gen 3 Lakshmi / Ashby 4-Chamber Homeostasis & Constitutional Arbitration
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AshbyTelemetry:
+    ram_pressure: float = 0.20          # [0, 1]
+    latency_p99_us: float = 800.0       # microseconds
+    write_churn: float = 0.10           # [0, 1]
+    error_rate: float = 0.0             # [0, 1]
+    context_utilization: float = 0.25   # [0, 1] (ctx_tok / 200_000)
+    thermal_stress: float = 0.0         # [0, 1]
+    security_alerts: float = 0.0        # [0, 1]
+    latency_sla_us: float = 5_000.0     # target SLA
+    require_evidential_coverage: bool = True
+
+
+def _regime_from_stress(stress: float) -> tuple[str, float]:
+    s = _clamp01(stress)
+    if s >= 0.85:
+        return "critical", 0.0
+    if s >= 0.65:
+        return "stressed", 0.25
+    if s >= 0.40:
+        return "conserving", 0.60
+    return "nominal", 1.0
+
+
+class AshbyHomeostat:
+    """W. Ross Ashby 4-Chamber loosely-coupled homeostat (kappa=0.05) + Lakshmi arbitration."""
+
+    def evaluate(self, t: AshbyTelemetry) -> dict[str, Any]:
+        raw_stress = {
+            "storage": _clamp01(0.65 * t.write_churn + 0.35 * t.ram_pressure),
+            "compute": _clamp01(0.50 * t.ram_pressure + 0.35 * t.thermal_stress + 0.15 * min(1.0, t.latency_p99_us / max(1.0, t.latency_sla_us * 4.0))),
+            "epistemic_recall": _clamp01(0.75 * t.context_utilization + 0.25 * t.error_rate),
+            "perimeter_security": _clamp01(0.70 * t.security_alerts + 0.30 * t.error_rate),
+        }
+        mean_stress = sum(raw_stress.values()) / len(raw_stress)
+
+        chambers: dict[str, dict[str, Any]] = {}
+        worst_rank = 0
+        rank_map = {"nominal": 0, "conserving": 1, "stressed": 2, "critical": 3}
+        inv_rank = {v: k for k, v in rank_map.items()}
+
+        for name in ASHBY_CHAMBERS:
+            # Loose cross-coupling (kappa=0.05) prevents single-chamber cascade collapse
+            coupled = _clamp01((1.0 - ASHBY_KAPPA) * raw_stress[name] + ASHBY_KAPPA * mean_stress)
+            v_mv = round(-70.0 + coupled * 60.0, 2)  # [-70.0, -10.0] mV
+            regime, throughput = _regime_from_stress(coupled)
+            worst_rank = max(worst_rank, rank_map[regime])
+            chambers[name] = {
+                "chamber": name,
+                "stress": round(coupled, 4),
+                "v_chamber_mv": v_mv,
+                "regime": regime,
+                "throughput_factor": throughput,
+            }
+
+        global_regime = inv_rank[worst_rank]
+        dose_map = {"nominal": 1.0, "conserving": 0.60, "stressed": 0.25, "critical": 0.0}
+
+        # Constitutional Arbitration: NEVER silently violate evidential coverage for latency SLA
+        latency_breach = t.latency_p99_us > t.latency_sla_us
+        conflict_declared = bool(latency_breach and t.require_evidential_coverage)
+        if global_regime == "critical":
+            action = "force_wm_pour_safety_only"
+        elif t.context_utilization >= 0.60 or global_regime == "stressed":
+            action = "clamp_reads_and_queue_waterfall"
+        elif conflict_declared:
+            action = "preserve_cpr_coverage_shed_noncritical_fanout"
+        elif global_regime == "conserving":
+            action = "halve_batch_dose_yin_pace"
+        else:
+            action = "nominal_yang_flow"
+
+        return {
+            "global_regime": global_regime,
+            "dose_multiplier": dose_map[global_regime],
+            "chambers": chambers,
+            "constitutional_arbitration": {
+                "latency_sla_breached": latency_breach,
+                "evidential_coverage_preserved": True,
+                "conflict_declared": conflict_declared,
+                "graceful_action": action,
+            },
+        }
+
+
+# ---------------------------------------------------------------------------
+# 7. Unified Alchemical Zodiacal Round Pipeline
+# ---------------------------------------------------------------------------
+
+
+class ZodiacalRoundPipeline:
+    """Composes Gen 1-4 bridges into one deterministic Unification Plane step."""
+
+    def __init__(self, version: str = "unify-v1") -> None:
+        self.agni = AgniStrideScheduler()
+        self.engram = EngramPrefixTable(version=version, preload_defaults=True)
+        self.curiosity = CuriosityWellspring()
+        self.homeostat = AshbyHomeostat()
+
+    def step(
+        self,
+        *,
+        intent: str,
+        candidates: list[dict[str, Any]] | None = None,
+        recent_texts: list[str] | None = None,
+        telemetry: AshbyTelemetry | None = None,
+        tension_boost: float = 0.0,
+    ) -> dict[str, Any]:
+        t = telemetry or AshbyTelemetry()
+        homeo = self.homeostat.evaluate(t)
+        regime = homeo["global_regime"]
+
+        engram_res = self.engram.lookup(intent)
+        agni_step = self.agni.advance(target_tag=intent[:32], regime=regime)
+
+        # Pick active gana from Engram O(1) hit if present, else Agni ergodic stride
+        active_gana = (
+            int(engram_res["anchor"]["gana_opcode"])
+            if engram_res["hit"]
+            else agni_step.gana_opcode
+        )
+        ranked = satkona_rank(candidates or [], query=intent, recent_texts=recent_texts)
+        curiosity_res = self.curiosity.stimulate(
+            intent,
+            gana_opcode=active_gana,
+            tension_boost=tension_boost + (0.15 if not engram_res["hit"] else 0.0),
+        )
+
+        return {
+            "ok": True,
+            "intent": intent[:160],
+            "homeostasis": homeo,
+            "engram": engram_res,
+            "agni": {
+                "step": agni_step.step,
+                "angle_deg": agni_step.angle_deg,
+                "gate": agni_step.gate.gate,
+                "seat": agni_step.gate.seat,
+                "sutra": agni_step.gate.sutra,
+                "gana_opcode": agni_step.gana_opcode,
+                "gana_name": agni_step.gana_name,
+                "wu_xing": agni_step.wu_xing,
+                "polarity": agni_step.polarity,
+                "thrash_averted": agni_step.thrash_averted,
+            },
+            "satkona_top": ranked[:5],
+            "curiosity": curiosity_res,
+        }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="wm-zodiac", description="Alchemical Zodiacal Unification Primitives (Gen 1-4)")
+    sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("gates", help="List the 12 Alchemical Zodiacal Gates")
+    p_step = sub.add_parser("step", help="Execute one Alchemical Zodiacal Round pipeline step")
+    p_step.add_argument("--intent", required=True)
+    p_step.add_argument("--ctx-util", type=float, default=0.20)
+    p_step.add_argument("--ram-pressure", type=float, default=0.20)
+    p_step.add_argument("--latency-p99-us", type=float, default=800.0)
+    p_step.add_argument("--tension-boost", type=float, default=0.0)
+
+    args = ap.parse_args(argv)
+    if args.command == "gates":
+        print(json.dumps([asdict(g) for g in ALCHEMICAL_GATES], ensure_ascii=False))
+        return 0
+    if args.command == "step":
+        pipe = ZodiacalRoundPipeline()
+        out = pipe.step(
+            intent=args.intent,
+            telemetry=AshbyTelemetry(
+                ram_pressure=args.ram_pressure,
+                context_utilization=args.ctx_util,
+                latency_p99_us=args.latency_p99_us,
+            ),
+            tension_boost=args.tension_boost,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

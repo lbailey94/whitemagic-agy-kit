@@ -20,6 +20,8 @@ import json
 import os
 import re
 import select
+import selectors
+import signal
 import socket
 import sqlite3
 import sys
@@ -100,19 +102,31 @@ def default_vitals_path() -> Path | None:
     return None
 
 
+_VITALS_CACHE: dict[str, tuple[tuple[int, int, int], str, dict[str, Any]]] = {}
+
+
 def read_lakshmi_regime(vitals_path: Path | None = None) -> tuple[str, dict[str, Any]]:
     """Read current Lakshmi homeostatic regime (`nominal|conserving|stressed|critical`)."""
     p = vitals_path if vitals_path is not None else default_vitals_path()
     if p is None or not p.is_file():
         return "nominal", {"source": "default"}
     try:
+        st = p.stat()
+        sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+        key = str(p)
+        cached = _VITALS_CACHE.get(key)
+        if cached is not None and cached[0] == sig:
+            ts = cached[2].get("_ts_epoch")
+            if not (isinstance(ts, (int, float)) and ts > 0 and (time.time() - float(ts)) > 600):
+                meta = {k: v for k, v in cached[2].items() if k != "_ts_epoch"}
+                return cached[1], meta
         data = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
-            return "nominal", {"source": str(p)}
+            return "nominal", {"source": key}
         # Stale vitals (>600s) fall back to nominal so an old file never permanently deadlocks bus.
         ts = data.get("ts_epoch") or data.get("updated_at_epoch")
         if isinstance(ts, (int, float)) and ts > 0 and (time.time() - float(ts)) > 600:
-            return "nominal", {"source": str(p), "stale": True}
+            return "nominal", {"source": key, "stale": True}
         regime = str(data.get("regime") or "nominal").strip().lower()
         if regime not in ("nominal", "conserving", "stressed", "critical"):
             ctx = int(data.get("ctx_tok") or 0)
@@ -124,7 +138,9 @@ def read_lakshmi_regime(vitals_path: Path | None = None) -> tuple[str, dict[str,
                 regime = "conserving"
             else:
                 regime = "nominal"
-        return regime, {"source": str(p), "ctx_tok": data.get("ctx_tok")}
+        meta = {"source": key, "ctx_tok": data.get("ctx_tok")}
+        _VITALS_CACHE[key] = (sig, regime, {**meta, "_ts_epoch": ts})
+        return regime, meta
     except Exception:
         return "nominal", {"source": str(p), "parse_error": True}
 
@@ -191,53 +207,86 @@ class GanYingBus:
         self.sock_path = (sock_path or default_sock_path()).expanduser()
         self.vitals_path = vitals_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn: sqlite3.Connection | None = None
+        self._pub_sock: socket.socket | None = None
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        if self._conn is not None:
+            return self._conn
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=3000")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-8000")
+        self._conn = conn
         return conn
 
+    def close(self) -> None:
+        if self._pub_sock is not None:
+            try:
+                self._pub_sock.close()
+            except OSError:
+                pass
+            self._pub_sock = None
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _begin_write(self, conn: sqlite3.Connection) -> None:
+        for attempt in range(8):
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                    raise
+                if attempt == 7:
+                    raise
+                time.sleep(0.002 * (attempt + 1))
+
     def _init_db(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS events (
-                  seq        INTEGER PRIMARY KEY AUTOINCREMENT,
-                  ts_ms      INTEGER NOT NULL,
-                  topic      TEXT    NOT NULL,
-                  src        TEXT    NOT NULL,
-                  sutra      TEXT    NOT NULL DEFAULT '',
-                  prov       TEXT    NOT NULL CHECK (prov IN ('computed','fetched','recalled','testimony')),
-                  sha        TEXT    NOT NULL,
-                  cpr        TEXT    NOT NULL DEFAULT '',
-                  hop        INTEGER NOT NULL CHECK (hop BETWEEN 0 AND 3),
-                  parent     INTEGER REFERENCES events(seq),
-                  msg        TEXT    NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS ix_events_topic_seq ON events(topic, seq);
-                CREATE INDEX IF NOT EXISTS ix_events_sha ON events(sha);
-                CREATE TABLE IF NOT EXISTS cursors (
-                  consumer   TEXT    NOT NULL,
-                  topic      TEXT    NOT NULL DEFAULT '*',
-                  last_seq   INTEGER NOT NULL DEFAULT 0,
-                  updated_ms INTEGER NOT NULL,
-                  PRIMARY KEY (consumer, topic)
-                );
-                CREATE TABLE IF NOT EXISTS rate_state (
-                  bucket_key TEXT PRIMARY KEY,
-                  tokens     REAL    NOT NULL,
-                  updated_ms INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS bus_stats (
-                  k TEXT PRIMARY KEY,
-                  v INTEGER NOT NULL DEFAULT 0
-                );
-                """
-            )
+        conn = self._connect()
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+              seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+              ts_ms      INTEGER NOT NULL,
+              topic      TEXT    NOT NULL,
+              src        TEXT    NOT NULL,
+              sutra      TEXT    NOT NULL DEFAULT '',
+              prov       TEXT    NOT NULL CHECK (prov IN ('computed','fetched','recalled','testimony')),
+              sha        TEXT    NOT NULL,
+              cpr        TEXT    NOT NULL DEFAULT '',
+              hop        INTEGER NOT NULL CHECK (hop BETWEEN 0 AND 3),
+              parent     INTEGER REFERENCES events(seq),
+              msg        TEXT    NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ix_events_topic_seq ON events(topic, seq);
+            CREATE INDEX IF NOT EXISTS ix_events_sha ON events(sha);
+            CREATE TABLE IF NOT EXISTS cursors (
+              consumer   TEXT    NOT NULL,
+              topic      TEXT    NOT NULL DEFAULT '*',
+              last_seq   INTEGER NOT NULL DEFAULT 0,
+              updated_ms INTEGER NOT NULL,
+              PRIMARY KEY (consumer, topic)
+            );
+            CREATE TABLE IF NOT EXISTS rate_state (
+              bucket_key TEXT PRIMARY KEY,
+              tokens     REAL    NOT NULL,
+              updated_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS bus_stats (
+              k TEXT PRIMARY KEY,
+              v INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
 
     def _inc_stat(self, conn: sqlite3.Connection, key: str, delta: int = 1) -> None:
         conn.execute(
@@ -283,20 +332,37 @@ class GanYingBus:
 
     def _try_push_uds(self, payload_line: bytes) -> bool:
         if not self.sock_path.exists():
+            if self._pub_sock is not None:
+                try:
+                    self._pub_sock.close()
+                except OSError:
+                    pass
+                self._pub_sock = None
             return False
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            s.settimeout(0.05)
-            s.connect(str(self.sock_path))
-            s.sendall(b"PUB " + payload_line + b"\n")
-            return True
-        except OSError:
-            return False
-        finally:
+        wire = b"PUB " + payload_line + b"\n"
+        for _ in range(2):
+            if self._pub_sock is None:
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    s.settimeout(0.05)
+                    s.connect(str(self.sock_path))
+                    self._pub_sock = s
+                except OSError:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                    return False
             try:
-                s.close()
+                self._pub_sock.sendall(wire)
+                return True
             except OSError:
-                pass
+                try:
+                    self._pub_sock.close()
+                except OSError:
+                    pass
+                self._pub_sock = None
+        return False
 
     def emit(
         self,
@@ -386,7 +452,9 @@ class GanYingBus:
                     "bytes": len(encode_frame(probe)),
                 }
 
-        with self._connect() as conn:
+        conn = self._connect()
+        self._begin_write(conn)
+        try:
             if not _topic_allowed_in_regime(topic, regime):
                 self._inc_stat(conn, f"drop_lakshmi_{regime}")
                 warn_emitted = False
@@ -404,6 +472,7 @@ class GanYingBus:
                             (now_ms, "pour_warn", "lakshmi", "息", "computed", w_sha, "", 0, None, w_msg),
                         )
                         warn_emitted = True
+                conn.execute("COMMIT")
                 return {
                     "ok": False,
                     "dropped": True,
@@ -420,6 +489,7 @@ class GanYingBus:
                 while cur_seq is not None and depth <= MAX_HOPS + 2:
                     if cur_seq in visited:
                         self._inc_stat(conn, "drop_cycle")
+                        conn.execute("COMMIT")
                         return {"ok": False, "dropped": True, "reason": "causal_cycle_detected"}
                     visited.add(cur_seq)
                     prow = conn.execute(
@@ -428,10 +498,12 @@ class GanYingBus:
                     if prow is None:
                         if depth == 0:
                             self._inc_stat(conn, "drop_missing_parent")
+                            conn.execute("COMMIT")
                             return {"ok": False, "dropped": True, "reason": "parent_not_found"}
                         break
                     if str(prow["sha"]) == sha:
                         self._inc_stat(conn, "drop_cycle")
+                        conn.execute("COMMIT")
                         return {"ok": False, "dropped": True, "reason": "causal_cycle_sha_repeat"}
                     cur_seq = prow["parent"]
                     depth += 1
@@ -445,6 +517,7 @@ class GanYingBus:
             ).fetchone()
             if dup is not None:
                 self._inc_stat(conn, "drop_dedup")
+                conn.execute("COMMIT")
                 return {
                     "ok": False,
                     "dropped": True,
@@ -456,6 +529,7 @@ class GanYingBus:
             allowed, rem = self._consume_token(conn, f"{src}|{topic}", now_ms, scale)
             if not allowed:
                 self._inc_stat(conn, "drop_rate_limit")
+                conn.execute("COMMIT")
                 return {
                     "ok": False,
                     "dropped": True,
@@ -473,9 +547,16 @@ class GanYingBus:
             frame["seq"] = seq
             encoded = encode_frame(frame)
             if len(encoded) > MAX_FRAME_BYTES:
-                conn.rollback()
+                conn.execute("ROLLBACK")
                 return {"ok": False, "dropped": True, "reason": "frame_exceeds_512_bytes"}
             self._inc_stat(conn, "emitted")
+            conn.execute("COMMIT")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
 
         uds_pushed = self._try_push_uds(encoded)
         return {
@@ -538,11 +619,17 @@ class GanYingBus:
             last_seq = events[-1]["seq"] if events else start_seq
             if consumer and advance_cursor and events:
                 now_ms = int(time.time() * 1000)
-                conn.execute(
-                    "INSERT INTO cursors(consumer, topic, last_seq, updated_ms) VALUES(?,?,?,?) "
-                    "ON CONFLICT(consumer, topic) DO UPDATE SET last_seq=excluded.last_seq, updated_ms=excluded.updated_ms",
-                    (consumer, topic, last_seq, now_ms),
-                )
+                self._begin_write(conn)
+                try:
+                    conn.execute(
+                        "INSERT INTO cursors(consumer, topic, last_seq, updated_ms) VALUES(?,?,?,?) "
+                        "ON CONFLICT(consumer, topic) DO UPDATE SET last_seq=excluded.last_seq, updated_ms=excluded.updated_ms",
+                        (consumer, topic, last_seq, now_ms),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    conn.execute("ROLLBACK")
+                    raise
         return {
             "ok": True,
             "topic": topic,
@@ -554,12 +641,18 @@ class GanYingBus:
 
     def ack(self, consumer: str, seq: int, topic: str = "*") -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
-        with self._connect() as conn:
+        conn = self._connect()
+        self._begin_write(conn)
+        try:
             conn.execute(
                 "INSERT INTO cursors(consumer, topic, last_seq, updated_ms) VALUES(?,?,?,?) "
                 "ON CONFLICT(consumer, topic) DO UPDATE SET last_seq=MAX(last_seq, excluded.last_seq), updated_ms=excluded.updated_ms",
                 (consumer, topic, int(seq), now_ms),
             )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
         return {"ok": True, "consumer": consumer, "topic": topic, "last_seq": int(seq)}
 
     def prune(
@@ -571,7 +664,9 @@ class GanYingBus:
         now_ms: int | None = None,
     ) -> dict[str, Any]:
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        with self._connect() as conn:
+        conn = self._connect()
+        self._begin_write(conn)
+        try:
             row = conn.execute("SELECT MAX(seq) AS m, COUNT(*) AS c FROM events").fetchone()
             max_seq = int(row["m"]) if row and row["m"] is not None else 0
             before = int(row["c"]) if row else 0
@@ -589,6 +684,10 @@ class GanYingBus:
                 (*prio_list, cutoff_seq, std_cutoff_ts, *prio_list, prio_cutoff_ts),
             )
             deleted = int(cur.rowcount)
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
         return {"ok": True, "before": before, "deleted": deleted, "remaining": before - deleted}
 
     def stats(self) -> dict[str, Any]:

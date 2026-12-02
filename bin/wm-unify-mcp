@@ -44,6 +44,24 @@ def _load_ganying_module():
 _GY = _load_ganying_module()
 
 
+def _load_zodiac_module():
+    sib = Path(__file__).resolve().parent / "wm-zodiac"
+    if not sib.is_file():
+        return None
+    loader = importlib.machinery.SourceFileLoader("wm_zodiac_mod", str(sib))
+    spec = importlib.util.spec_from_loader("wm_zodiac_mod", loader)
+    if spec is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["wm_zodiac_mod"] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+_ZODIAC = _load_zodiac_module()
+_ZODIAC_PIPE = _ZODIAC.ZodiacalRoundPipeline() if _ZODIAC is not None else None
+
+
 def _find_cli(name: str) -> str | None:
     hit = shutil.which(name)
     if hit:
@@ -194,6 +212,44 @@ def handle_wm_dispatch(args: dict[str, Any]) -> dict[str, Any]:
         r = _run_cmd([cli, "army", "status", "--json"], timeout_s=15)
         return {"ok": r["ok"], "verb": "wm_dispatch", "lane": lane, "rc": r["rc"], "ms": r["ms"], "output": r["stdout"] or r["stderr"]}
 
+    if lane == "gen4" and _ZODIAC_PIPE is not None and payload.get("mode", "zodiac") == "zodiac":
+        cands = payload.get("candidates") if isinstance(payload.get("candidates"), list) else None
+        recent = payload.get("recent_texts") if isinstance(payload.get("recent_texts"), list) else None
+        telem = _ZODIAC.AshbyTelemetry(
+            ram_pressure=float(payload.get("ram_pressure", 0.20)),
+            context_utilization=float(payload.get("context_utilization", 0.25)),
+            latency_p99_us=float(payload.get("latency_p99_us", 800.0)),
+        )
+        zres = _ZODIAC_PIPE.step(
+            intent=intent,
+            candidates=cands,
+            recent_texts=recent,
+            telemetry=telem,
+            tension_boost=float(payload.get("tension_boost", 0.0)),
+        )
+        gate_sutra = zres["agni"]["sutra"]
+        emit_res = _bus().emit(
+            topic="zodiac.round",
+            src="wm-unify",
+            msg=f"gate={zres['agni']['gate']} engram={zres['engram']['hit']} regime={zres['homeostasis']['global_regime']} {intent[:80]}",
+            sutra=gate_sutra,
+            prov=prov,
+            truncate=True,
+        )
+        return {
+            "ok": True,
+            "verb": "wm_dispatch",
+            "lane": "gen4",
+            "mode": "zodiac",
+            "ganying_seq": emit_res.get("seq"),
+            "agni": zres["agni"],
+            "engram": zres["engram"],
+            "homeostasis_regime": zres["homeostasis"]["global_regime"],
+            "arbitration": zres["homeostasis"]["constitutional_arbitration"],
+            "satkona_top": zres["satkona_top"][:3],
+            "curiosity_probe": zres["curiosity"]["probe_emitted"],
+        }
+
     if lane in ("grok", "gen4", "cua"):
         # Emit a traceable stimulus onto Gan Ying v2 and return structured route instructions
         # so the host agent invokes the corresponding lane with zero recursive tool sprawl.
@@ -258,7 +314,12 @@ def handle_wm_verify(args: dict[str, Any]) -> dict[str, Any]:
         except Exception:
             pass
         if isinstance(parsed, dict):
-            sha = str(parsed.get("receipt_sha256") or parsed.get("bundle_sha256") or "").replace("sha256:", "")[:16]
+            sha = str(
+                parsed.get("cpr_bundle_sha256")
+                or parsed.get("receipt_sha256")
+                or parsed.get("bundle_sha256")
+                or ""
+            ).replace("sha256:", "")[:16]
             verdict = "pass" if parsed.get("ok") and parsed.get("cpr_dual_verified") else "fail"
             if len(sha) == 16:
                 cpr_ref = f"{sha}:{verdict}"
