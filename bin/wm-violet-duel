@@ -1,0 +1,1870 @@
+#!/usr/bin/env python3
+"""
+wm-violet-duel — Source-Grounded Adversarial Advisory Falsification CLI.
+
+Pipeline stages:
+  1. Scout / Source Backend: Run `wm-fleet scouts` on local repos, or resolve pinned
+     GitHub commit SHA (`owner/repo@sha` / bare SHA) via `git show` or read-only
+     `raw.githubusercontent.com` (cached in output dir).
+  2. Cited Source Slice Extractor: Parse advisory claims (C1..Cn) and file:line
+     citations (`path:start-end`, `#Lstart-Lend`, `file://...#L...`), extracting
+     exact numbered slices (+/- context lines) with per-slice SHA-256 hashes.
+  3. Blind 2-Worker Adversarial Duel: Dispatch blind Grok Skeptic ("Hostile Triager /
+     Falsifier") vs Grok Red ("Exploit & Invariant Verifier") via `wm-grok-fleet`
+     with `--empty-cwd` and zero tools (or `--offline-mock` / `--dry-run`).
+  4. Source-Grounded Hydrogen Judge Cross-Check: Deterministically verify cited line
+     numbers, HTTP verbs (`GET`/`POST`/`PUT`/`DELETE`/`PATCH`), and symbols against
+     extracted source slices, plus optional `--judge-mode hybrid` (`--judge-cmd`),
+     producing per-claim verdicts (`SURVIVED` / `WEAKENED` / `FALSIFIED`) and overall
+     verdict (`SURVIVES` / `NEEDS_STRENGTHENING` / `FALSIFIED`).
+  5. Artifacts + SHA-256 Receipt: Emit `VIOLET_DUEL_REPORT.md` and
+     `violet_duel_receipt.json` with deterministic canonical SHA-256 hashes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+RECEIPT_SCHEMA = "wm-violet-duel-receipt/1.0"
+DEFAULT_CONTEXT_LINES = 5
+VALID_PRESETS = ("synthesis", "dataset", "fast", "blueprint")
+VALID_CLAIM_VERDICTS = ("SURVIVED", "WEAKENED", "FALSIFIED")
+VALID_OVERALL_VERDICTS = ("SURVIVES", "NEEDS_STRENGTHENING", "FALSIFIED")
+HTTP_VERBS = ("GET", "POST", "PUT", "DELETE", "PATCH")
+
+OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+GITHUB_BLOB_URL_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/blob/([0-9a-fA-F]{7,40})/([^)#\s]+?)(?:#L(\d+)(?:-L?(\d+))?)?(?=[)\s\]>,;\"']|$)"
+)
+GITHUB_REPO_URL_RE = re.compile(
+    r"https?://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:[/?#)\s\]>,;\"']|$)"
+)
+FILE_URI_RE = re.compile(
+    r"file://([^)#\s]+?)(?:#L(\d+)(?:-L?(\d+))?)?(?=[)\s\]>,;\"']|$)"
+)
+PATH_COLON_LINES_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/.-])((?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]{0,7})):(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)"
+)
+PATH_HASH_LINES_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/.-])((?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]{0,7}))#L(\d+)(?:-L?(\d+))?"
+)
+STANDALONE_LINES_RE = re.compile(
+    r"(?:\bLines?\s*`?(\d+)(?:\s*-\s*(\d+))?`?|\bL(\d+)(?:-L?(\d+))?\b)"
+)
+HTTP_ENDPOINT_RE = re.compile(
+    r"\b(GET|POST|PUT|DELETE|PATCH)\s+`?(/[A-Za-z0-9_./{}:-]+)`?"
+)
+
+# Route definition extractors for source grounding
+ROUTE_CALL_PATTERNS = (
+    # Express / Hono / Fastify / Axum-like: .get("/path", ...) or router.post("/path", ...)
+    re.compile(r"""\.(get|post|put|delete|patch)\(\s*["'](/[A-Za-z0-9_./{}:-]*)["']""", re.IGNORECASE),
+    # Python FastAPI/Flask decorators: @app.get("/path") / @router.post("/path")
+    re.compile(r"""@\w+\.(get|post|put|delete|patch)\(\s*["'](/[A-Za-z0-9_./{}:-]*)["']""", re.IGNORECASE),
+    # Rust Actix / Rocket attributes: #[get("/path")]
+    re.compile(r"""#\[(get|post|put|delete|patch)\(\s*["'](/[A-Za-z0-9_./{}:-]*)["']""", re.IGNORECASE),
+    # Axum route("/path", get(...))
+    re.compile(r"""\.route\(\s*["'](/[A-Za-z0-9_./{}:-]*)["']\s*,\s*(get|post|put|delete|patch)\b""", re.IGNORECASE),
+)
+ENDPOINT_PATH_OPEN_RE = re.compile(
+    r"""(?:createAuthEndpoint|createEndpoint|route)\(\s*["'](/[A-Za-z0-9_./{}:-]*)["']"""
+)
+METHOD_FIELD_RE = re.compile(
+    r"""\bmethod\s*:\s*["'](GET|POST|PUT|DELETE|PATCH)["']""", re.IGNORECASE
+)
+METHODS_LIST_RE = re.compile(
+    r"""\bmethods\s*=\s*\[([^\]]+)\]""", re.IGNORECASE
+)
+
+SYMBOL_EXCLUDE = {
+    "GET", "POST", "PUT", "DELETE", "PATCH", "HTTP", "HTTPS", "JSON", "YAML", "TOML",
+    "URL", "URI", "API", "CLI", "SHA", "SHA256", "UUID", "ID", "DB", "SQL", "NULL",
+    "TRUE", "FALSE", "NONE", "MEDIUM", "HIGH", "LOW", "CRITICAL", "INFO", "SURVIVED",
+    "WEAKENED", "FALSIFIED", "SURVIVES", "NEEDS_STRENGTHENING", "SKEPTIC", "RED",
+    "JUDGE", "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10",
+    "400", "401", "403", "404", "409", "422", "429", "500",
+}
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return sha256_bytes(text.encode("utf-8"))
+
+
+def canonical_json(obj: Any) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def sha256_canonical(obj: Any) -> str:
+    return sha256_text(canonical_json(obj))
+
+
+def sanitize_id(raw: str, max_len: int = 48) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", str(raw or "")).strip(".-")
+    return cleaned[:max_len] or "item"
+
+
+def resolve_bin(explicit: str | None, env_var: str, name: str) -> str | None:
+    if explicit:
+        p = Path(explicit)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        hit = shutil.which(explicit)
+        if hit:
+            return hit
+    env_val = os.environ.get(env_var, "").strip()
+    if env_val:
+        p = Path(env_val)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        hit = shutil.which(env_val)
+        if hit:
+            return hit
+    sibling = Path(__file__).resolve().with_name(name)
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return str(sibling)
+    local_bin = Path.home() / ".local" / "bin" / name
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return shutil.which(name)
+
+
+def extract_json_payload(text: str) -> Any:
+    """Extract first valid JSON object/array from raw text or fenced markdown."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    for m in re.finditer(r"```(?:json)?\s*\n(.*?)```", raw, re.DOTALL | re.IGNORECASE):
+        block = m.group(1).strip()
+        try:
+            return json.loads(block)
+        except json.JSONDecodeError:
+            continue
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw):
+        if ch in "{[":
+            try:
+                obj, _ = decoder.raw_decode(raw[idx:])
+                return obj
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def infer_github_repo_from_advisory(advisory_text: str) -> str | None:
+    m_blob = GITHUB_BLOB_URL_RE.search(advisory_text)
+    if m_blob:
+        return m_blob.group(1)
+    m_url = GITHUB_REPO_URL_RE.search(advisory_text)
+    if m_url:
+        cand = m_url.group(1).removesuffix(".git")
+        if OWNER_REPO_RE.match(cand):
+            return cand
+    m_hdr = re.search(
+        r"(?:Repository|Affected\s+Package\s*/\s*Repository|GitHub)\s*:\*{0,2}\s*`?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)`?",
+        advisory_text,
+        re.IGNORECASE,
+    )
+    if m_hdr and OWNER_REPO_RE.match(m_hdr.group(1)):
+        return m_hdr.group(1)
+    return None
+
+
+def _git_run(repo_dir: Path, args: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def resolve_repo_target(
+    repo_spec: str,
+    *,
+    github_repo: str | None,
+    advisory_text: str,
+    wm_fleet_bin: str | None,
+) -> dict[str, Any]:
+    """Stage 1: Resolve repo target (local dir, local git SHA, or GitHub SHA) & run scout."""
+    spec = repo_spec.strip()
+    local_cand = Path(spec)
+    if local_cand.is_dir():
+        resolved_dir = local_cand.resolve()
+        scout_info = run_local_scout(resolved_dir, wm_fleet_bin=wm_fleet_bin)
+        is_git = (resolved_dir / ".git").exists() or _git_run(resolved_dir, ["rev-parse", "--git-dir"]).returncode == 0
+        head_sha = None
+        if is_git:
+            p_head = _git_run(resolved_dir, ["rev-parse", "HEAD"])
+            if p_head.returncode == 0:
+                head_sha = p_head.stdout.strip()
+        return {
+            "mode": "local_dir",
+            "repo_spec": spec,
+            "local_path": str(resolved_dir),
+            "github_repo": github_repo or infer_github_repo_from_advisory(advisory_text),
+            "commit_sha": head_sha,
+            "is_git": is_git,
+            "scout": scout_info,
+        }
+
+    if "@" in spec:
+        prefix, sha = spec.rsplit("@", 1)
+        sha = sha.strip()
+        if not HEX_SHA_RE.match(sha):
+            raise ValueError(f"Invalid commit SHA in --repo '{spec}': '{sha}'")
+        prefix_path = Path(prefix)
+        if prefix_path.is_dir():
+            resolved_dir = prefix_path.resolve()
+            scout_info = run_local_scout(resolved_dir, wm_fleet_bin=wm_fleet_bin)
+            return {
+                "mode": "local_git_sha",
+                "repo_spec": spec,
+                "local_path": str(resolved_dir),
+                "github_repo": github_repo or infer_github_repo_from_advisory(advisory_text),
+                "commit_sha": sha,
+                "is_git": True,
+                "scout": scout_info,
+            }
+        if OWNER_REPO_RE.match(prefix):
+            return {
+                "mode": "github_sha",
+                "repo_spec": spec,
+                "local_path": None,
+                "github_repo": prefix,
+                "commit_sha": sha,
+                "is_git": False,
+                "scout": {
+                    "ok": True,
+                    "source": "github_pinned_sha",
+                    "github_repo": prefix,
+                    "commit_sha": sha,
+                    "battlefield_map": (
+                        f"# Pinned GitHub Target\n"
+                        f"- **Repo:** `{prefix}`\n"
+                        f"- **Pinned SHA:** `{sha}`\n"
+                        f"- **Fetch Mode:** read-only `raw.githubusercontent.com`\n"
+                    ),
+                    "map_sha256": sha256_text(f"{prefix}@{sha}"),
+                },
+            }
+        raise ValueError(f"Unsupported --repo '{spec}': prefix '{prefix}' is neither an existing directory nor owner/repo")
+
+    if HEX_SHA_RE.match(spec):
+        sha = spec
+        cwd_path = Path.cwd().resolve()
+        if _git_run(cwd_path, ["cat-file", "-t", f"{sha}^{{commit}}"]).returncode == 0:
+            scout_info = run_local_scout(cwd_path, wm_fleet_bin=wm_fleet_bin)
+            return {
+                "mode": "local_git_sha",
+                "repo_spec": spec,
+                "local_path": str(cwd_path),
+                "github_repo": github_repo or infer_github_repo_from_advisory(advisory_text),
+                "commit_sha": sha,
+                "is_git": True,
+                "scout": scout_info,
+            }
+        inferred = github_repo or infer_github_repo_from_advisory(advisory_text)
+        if not inferred or not OWNER_REPO_RE.match(inferred):
+            raise ValueError(
+                f"Bare SHA '{sha}' requires --github-repo <owner/repo> or a GitHub owner/repo link in --advisory"
+            )
+        return {
+            "mode": "github_sha",
+            "repo_spec": spec,
+            "local_path": None,
+            "github_repo": inferred,
+            "commit_sha": sha,
+            "is_git": False,
+            "scout": {
+                "ok": True,
+                "source": "github_pinned_sha",
+                "github_repo": inferred,
+                "commit_sha": sha,
+                "battlefield_map": (
+                    f"# Pinned GitHub Target\n"
+                    f"- **Repo:** `{inferred}`\n"
+                    f"- **Pinned SHA:** `{sha}`\n"
+                    f"- **Fetch Mode:** read-only `raw.githubusercontent.com`\n"
+                ),
+                "map_sha256": sha256_text(f"{inferred}@{sha}"),
+            },
+        }
+
+    raise ValueError(
+        f"Invalid --repo '{spec}'. Expected local directory, <owner/repo>@<sha>, <local_dir>@<sha>, or <sha>."
+    )
+
+
+def run_local_scout(repo_dir: Path, *, wm_fleet_bin: str | None) -> dict[str, Any]:
+    """Run `wm-fleet scouts --repo <dir> --json` with safe fallback to git metadata."""
+    if wm_fleet_bin:
+        try:
+            proc = subprocess.run(
+                [wm_fleet_bin, "scouts", "--repo", str(repo_dir), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                data = json.loads(proc.stdout)
+                if isinstance(data, dict):
+                    data.setdefault("source", "wm-fleet scouts")
+                    data["scout_receipt_sha256"] = sha256_canonical(data)
+                    return data
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+            fallback_err = str(exc)
+        else:
+            fallback_err = proc.stderr.strip() or f"wm-fleet scouts exited {proc.returncode}"
+    else:
+        fallback_err = "wm-fleet binary not found"
+
+    head = _git_run(repo_dir, ["rev-parse", "--short", "HEAD"])
+    branch = _git_run(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"])
+    bmap = (
+        f"# Local Repo Metadata (wm-fleet fallback)\n"
+        f"- **Repo:** `{repo_dir.name}` (`{repo_dir}`)\n"
+        f"- **Git:** `{branch.stdout.strip() or 'unknown'}` @ `{head.stdout.strip() or 'none'}`\n"
+        f"- **Scout Note:** `{fallback_err}`\n"
+    )
+    payload: dict[str, Any] = {
+        "ok": False,
+        "source": "git-fallback",
+        "repo": str(repo_dir),
+        "error": fallback_err,
+        "battlefield_map": bmap,
+        "map_sha256": sha256_text(bmap),
+    }
+    payload["scout_receipt_sha256"] = sha256_canonical(payload)
+    return payload
+
+
+def _safe_rel_path(raw_path: str) -> str | None:
+    cleaned = raw_path.strip().strip("`'\"").lstrip("./")
+    if not cleaned or cleaned.startswith("http://") or cleaned.startswith("https://"):
+        return None
+    parts = Path(cleaned).parts
+    if any(p == ".." for p in parts) or cleaned.startswith("/"):
+        return None
+    return Path(cleaned).as_posix()
+
+
+def _normalize_file_uri_path(raw_uri_path: str, repo_meta: dict[str, Any]) -> str | None:
+    p = Path(raw_uri_path)
+    local_root = repo_meta.get("local_path")
+    if local_root:
+        try:
+            rel = p.resolve().relative_to(Path(local_root).resolve())
+            return rel.as_posix()
+        except ValueError:
+            pass
+    # Fallback: if relative-looking path inside file://
+    if not p.is_absolute():
+        return _safe_rel_path(raw_uri_path)
+    return None
+
+
+def parse_citations(advisory_text: str, repo_meta: dict[str, Any]) -> dict[str, list[tuple[int, int]]]:
+    """Parse all file:line citations from advisory markdown into {rel_path: [(start, end), ...]}."""
+    cited: dict[str, list[tuple[int, int]]] = {}
+    last_file: str | None = None
+
+    def _add(path: str | None, start: int, end: int | None = None) -> None:
+        nonlocal last_file
+        if not path:
+            return
+        safe = _safe_rel_path(path)
+        if not safe:
+            return
+        s = max(1, int(start))
+        e = max(s, int(end if end is not None else start))
+        cited.setdefault(safe, []).append((s, e))
+        last_file = safe
+
+    for line in advisory_text.splitlines():
+        if line.lstrip().startswith("#"):
+            # Reset section context on new top-level headings unless heading itself cites a file
+            if not (PATH_COLON_LINES_RE.search(line) or PATH_HASH_LINES_RE.search(line) or GITHUB_BLOB_URL_RE.search(line)):
+                if line.lstrip().startswith("## "):
+                    last_file = None
+
+        matched_on_line = False
+
+        # 1. GitHub blob URLs
+        for m in GITHUB_BLOB_URL_RE.finditer(line):
+            rel = m.group(3)
+            s_str, e_str = m.group(4), m.group(5)
+            if s_str:
+                _add(rel, int(s_str), int(e_str or s_str))
+            else:
+                last_file = _safe_rel_path(rel)
+                if last_file:
+                    cited.setdefault(last_file, [])
+            matched_on_line = True
+
+        # 2. file:// URIs
+        for m in FILE_URI_RE.finditer(line):
+            rel = _normalize_file_uri_path(m.group(1), repo_meta)
+            if rel and m.group(2):
+                _add(rel, int(m.group(2)), int(m.group(3) or m.group(2)))
+                matched_on_line = True
+            elif rel:
+                last_file = rel
+                cited.setdefault(rel, [])
+                matched_on_line = True
+
+        # 3. Mask URLs before matching relative path:line / path#L
+        masked = GITHUB_BLOB_URL_RE.sub(" ", line)
+        masked = FILE_URI_RE.sub(" ", masked)
+        masked = re.sub(r"https?://\S+", " ", masked)
+
+        for m in PATH_HASH_LINES_RE.finditer(masked):
+            _add(m.group(1), int(m.group(2)), int(m.group(3) or m.group(2)))
+            matched_on_line = True
+
+        for m in PATH_COLON_LINES_RE.finditer(masked):
+            fpath, ranges_str = m.group(1), m.group(2)
+            for part in ranges_str.split(","):
+                if "-" in part:
+                    a, b = part.split("-", 1)
+                    _add(fpath, int(a), int(b))
+                else:
+                    _add(fpath, int(part), int(part))
+            matched_on_line = True
+
+        # 4. Relative `#L643` links in markdown `[#L643](...)` already caught by #1,
+        #    and standalone `Line 185` / `Lines 260-283` / `L286-L325` attached to `last_file`.
+        if not matched_on_line and last_file:
+            for m in STANDALONE_LINES_RE.finditer(masked):
+                s_str = m.group(1) or m.group(3)
+                e_str = m.group(2) or m.group(4) or s_str
+                if s_str:
+                    _add(last_file, int(s_str), int(e_str))
+
+        # Also update last_file if line mentions a bare source file path without line numbers
+        if not matched_on_line:
+            m_bare = re.search(
+                r"`([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8})`",
+                masked,
+            )
+            if m_bare:
+                cand = _safe_rel_path(m_bare.group(1))
+                if cand:
+                    last_file = cand
+                    cited.setdefault(cand, [])
+
+    return cited
+
+
+def extract_claims(advisory_text: str) -> list[dict[str, Any]]:
+    """Extract numbered or bulleted claims C1..Cn from advisory markdown."""
+    lines = advisory_text.splitlines()
+
+    def _finalize(raw_items: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        claims: list[dict[str, Any]] = []
+        for idx, (cid, raw_body) in enumerate(raw_items, 1):
+            body = re.sub(r"\s+", " ", raw_body).strip()
+            if not body:
+                continue
+            title_m = re.match(r"^\*\*([^*]+?)\*\*[:\s-]*(.*)$", body)
+            if title_m:
+                title = title_m.group(1).strip().rstrip(":")
+            else:
+                title = body[:96] + ("..." if len(body) > 96 else "")
+            endpoints = [f"{m.group(1).upper()} {m.group(2)}" for m in HTTP_ENDPOINT_RE.finditer(body)]
+            claims.append(
+                {
+                    "id": cid or f"C{idx}",
+                    "title": title,
+                    "text": body,
+                    "http_endpoints": list(dict.fromkeys(endpoints)),
+                }
+            )
+        return claims
+
+    # Pass 1: Explicit C1..Cn markers
+    explicit_items: list[tuple[str, str]] = []
+    cur_id: str | None = None
+    cur_buf: list[str] = []
+    explicit_re = re.compile(r"^\s*(?:[-*]\s*|\*\*|#{1,4}\s*)?(C\d+)\b\*{0,2}\s*[:.)-]?\s*(.+)$")
+    for line in lines:
+        m = explicit_re.match(line)
+        if m:
+            if cur_id and cur_buf:
+                explicit_items.append((cur_id, " ".join(cur_buf)))
+            cur_id = m.group(1).upper()
+            cur_buf = [m.group(2).strip()]
+        elif cur_id:
+            if not line.strip() or line.lstrip().startswith("#"):
+                explicit_items.append((cur_id, " ".join(cur_buf)))
+                cur_id = None
+                cur_buf = []
+            elif line.startswith("  ") or line.startswith("\t"):
+                cur_buf.append(line.strip())
+    if cur_id and cur_buf:
+        explicit_items.append((cur_id, " ".join(cur_buf)))
+    if len(explicit_items) >= 2 or (len(explicit_items) == 1 and re.search(r"\bC1\b", explicit_items[0][0])):
+        return _finalize(explicit_items)
+
+    # Pass 2: Structured claim sections (Executive Summary, Claims, Findings, Security Impact, etc.)
+    preferred_headers = (
+        "executive summary",
+        "claims",
+        "findings",
+        "vulnerability",
+        "security impact",
+        "impact",
+    )
+    skip_headers = (
+        "recommended",
+        "remediation",
+        "mitigation",
+        "fix",
+        "patch",
+        "references",
+        "appendix",
+    )
+
+    section_name = ""
+    in_code = False
+    collected: list[str] = []
+    cur_item: list[str] = []
+    top_num_re = re.compile(r"^(\d+)\.\s+(.+)$")
+    top_bul_re = re.compile(r"^[-*]\s+(.+)$")
+
+    def _flush() -> None:
+        nonlocal cur_item
+        if cur_item:
+            collected.append(" ".join(cur_item))
+            cur_item = []
+
+    def _in_preferred(sec: str) -> bool:
+        s = sec.lower()
+        return any(k in s for k in preferred_headers)
+
+    def _in_skip(sec: str) -> bool:
+        s = sec.lower()
+        return any(k in s for k in skip_headers)
+
+    for line in lines:
+        if line.strip().startswith("```"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        if line.startswith("## "):
+            _flush()
+            section_name = line[3:].strip()
+            continue
+        if not _in_preferred(section_name):
+            continue
+        m_num = top_num_re.match(line)
+        if m_num:
+            _flush()
+            cur_item = [m_num.group(2).strip()]
+            continue
+        if line.startswith(("   ", "\t")) and cur_item:
+            stripped = line.strip()
+            if stripped.startswith("- "):
+                stripped = stripped[2:].strip()
+            cur_item.append(stripped)
+            continue
+        if not cur_item:
+            m_bul = top_bul_re.match(line)
+            if m_bul:
+                _flush()
+                cur_item = [m_bul.group(1).strip()]
+                continue
+        if not line.strip():
+            _flush()
+    _flush()
+
+    if not collected:
+        # Pass 3: Any non-remediation numbered/bulleted items
+        for line in lines:
+            if line.strip().startswith("```"):
+                in_code = not in_code
+                continue
+            if in_code:
+                continue
+            if line.startswith("## "):
+                _flush()
+                section_name = line[3:].strip()
+                continue
+            if _in_skip(section_name):
+                continue
+            m_num = top_num_re.match(line)
+            m_bul = top_bul_re.match(line)
+            if m_num:
+                _flush()
+                cur_item = [m_num.group(2).strip()]
+            elif m_bul:
+                _flush()
+                cur_item = [m_bul.group(1).strip()]
+            elif line.startswith(("  ", "\t")) and cur_item:
+                cur_item.append(line.strip())
+            elif not line.strip():
+                _flush()
+        _flush()
+
+    if not collected:
+        # Final fallback: non-empty body paragraphs
+        paras = [
+            p.strip()
+            for p in re.split(r"\n\s*\n", advisory_text)
+            if p.strip() and not p.lstrip().startswith("#") and not p.lstrip().startswith("```")
+        ]
+        collected = paras[:6] if paras else [advisory_text.strip()[:500]]
+
+    return _finalize([(f"C{i}", txt) for i, txt in enumerate(collected[:16], 1)])
+
+
+def fetch_source_file(
+    rel_path: str,
+    repo_meta: dict[str, Any],
+    *,
+    cache_dir: Path,
+    timeout: int = 20,
+) -> dict[str, Any]:
+    """Read-only fetch of a cited source file from local dir, git show, cache, or GitHub raw."""
+    safe = _safe_rel_path(rel_path)
+    if not safe:
+        return {"path": rel_path, "ok": False, "error": "unsafe or invalid relative path"}
+
+    mode = repo_meta["mode"]
+    sha = repo_meta.get("commit_sha")
+    local_root = Path(repo_meta["local_path"]) if repo_meta.get("local_path") else None
+
+    # 1. Local working tree
+    if mode == "local_dir" and local_root is not None:
+        cand = (local_root / safe).resolve()
+        try:
+            cand.relative_to(local_root.resolve())
+        except ValueError:
+            return {"path": safe, "ok": False, "error": "path escapes local repository root"}
+        if cand.is_file():
+            text = cand.read_text(encoding="utf-8", errors="replace")
+            return {
+                "path": safe,
+                "ok": True,
+                "origin": f"local:{cand}",
+                "text": text,
+                "sha256": sha256_text(text),
+                "total_lines": len(text.splitlines()),
+            }
+        if repo_meta.get("is_git"):
+            p_git = _git_run(local_root, ["show", f"HEAD:{safe}"])
+            if p_git.returncode == 0:
+                return {
+                    "path": safe,
+                    "ok": True,
+                    "origin": f"git:HEAD:{safe}",
+                    "text": p_git.stdout,
+                    "sha256": sha256_text(p_git.stdout),
+                    "total_lines": len(p_git.stdout.splitlines()),
+                }
+        return {"path": safe, "ok": False, "error": f"file not found in local repo: {safe}"}
+
+    # 2. Local git at pinned SHA
+    if mode == "local_git_sha" and local_root is not None and sha:
+        p_git = _git_run(local_root, ["show", f"{sha}:{safe}"])
+        if p_git.returncode == 0:
+            return {
+                "path": safe,
+                "ok": True,
+                "origin": f"git:{sha[:12]}:{safe}",
+                "text": p_git.stdout,
+                "sha256": sha256_text(p_git.stdout),
+                "total_lines": len(p_git.stdout.splitlines()),
+            }
+        if not repo_meta.get("github_repo"):
+            return {"path": safe, "ok": False, "error": p_git.stderr.strip() or f"git show failed for {sha}:{safe}"}
+
+    # 3. Cached copy under output_dir/sources/<sha>/<path>
+    gh_repo = repo_meta.get("github_repo")
+    sha_dir = sha or "head"
+    cached_file = (cache_dir / sha_dir / safe).resolve()
+    try:
+        cached_file.relative_to(cache_dir.resolve())
+    except ValueError:
+        return {"path": safe, "ok": False, "error": "cache path traversal rejected"}
+
+    if cached_file.is_file():
+        text = cached_file.read_text(encoding="utf-8", errors="replace")
+        return {
+            "path": safe,
+            "ok": True,
+            "origin": f"cache:{cached_file}",
+            "cached_path": str(cached_file),
+            "text": text,
+            "sha256": sha256_text(text),
+            "total_lines": len(text.splitlines()),
+        }
+
+    # 4. Read-only raw.githubusercontent.com fetch
+    if gh_repo and sha:
+        url = f"https://raw.githubusercontent.com/{gh_repo}/{sha}/{safe}"
+        req = urllib.request.Request(url, headers={"User-Agent": "wm-violet-duel/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_bytes = resp.read()
+            text = raw_bytes.decode("utf-8", errors="replace")
+            cached_file.parent.mkdir(parents=True, exist_ok=True)
+            cached_file.write_text(text, encoding="utf-8")
+            return {
+                "path": safe,
+                "ok": True,
+                "origin": url,
+                "cached_path": str(cached_file),
+                "text": text,
+                "sha256": sha256_text(text),
+                "total_lines": len(text.splitlines()),
+            }
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            return {"path": safe, "ok": False, "origin": url, "error": f"fetch failed: {exc}"}
+
+    return {"path": safe, "ok": False, "error": "no source backend could resolve file"}
+
+
+def merge_ranges(ranges: list[tuple[int, int]], *, context: int, total_lines: int) -> list[dict[str, Any]]:
+    """Expand cited (start, end) ranges by +/-context lines and merge overlaps."""
+    if total_lines <= 0:
+        return []
+    if not ranges:
+        end = min(total_lines, 120)
+        return [{"slice_start": 1, "slice_end": end, "cited_ranges": []}]
+    expanded: list[tuple[int, int, tuple[int, int]]] = []
+    for cs, ce in sorted(ranges):
+        ss = max(1, min(total_lines, cs) - context)
+        se = min(total_lines, max(cs, ce) + context)
+        expanded.append((ss, se, (cs, ce)))
+
+    merged: list[dict[str, Any]] = []
+    for ss, se, raw_r in expanded:
+        if merged and ss <= merged[-1]["slice_end"] + 1:
+            merged[-1]["slice_end"] = max(merged[-1]["slice_end"], se)
+            merged[-1]["cited_ranges"].append(list(raw_r))
+        else:
+            merged.append({"slice_start": ss, "slice_end": se, "cited_ranges": [list(raw_r)]})
+    return merged
+
+
+def extract_source_slices(
+    citations: dict[str, list[tuple[int, int]]],
+    repo_meta: dict[str, Any],
+    *,
+    cache_dir: Path,
+    context_lines: int = DEFAULT_CONTEXT_LINES,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Fetch cited files and build numbered source slices with per-slice SHA-256 hashes."""
+    slices: list[dict[str, Any]] = []
+    files_by_path: dict[str, dict[str, Any]] = {}
+    slice_idx = 0
+
+    for rel_path in sorted(citations.keys()):
+        raw_ranges = citations[rel_path]
+        fmeta = fetch_source_file(rel_path, repo_meta, cache_dir=cache_dir)
+        files_by_path[rel_path] = fmeta
+        if not fmeta.get("ok"):
+            slice_idx += 1
+            slices.append(
+                {
+                    "slice_id": f"S{slice_idx}",
+                    "path": rel_path,
+                    "ok": False,
+                    "error": fmeta.get("error", "missing"),
+                    "cited_ranges": [list(r) for r in raw_ranges],
+                    "slice_start": 0,
+                    "slice_end": 0,
+                    "total_lines": 0,
+                    "numbered_text": "",
+                    "sha256": sha256_text(f"MISSING:{rel_path}:{fmeta.get('error', '')}"),
+                }
+            )
+            continue
+
+        all_lines = fmeta["text"].splitlines()
+        total_lines = len(all_lines)
+        merged = merge_ranges(raw_ranges, context=context_lines, total_lines=total_lines)
+        for blk in merged:
+            slice_idx += 1
+            ss, se = blk["slice_start"], blk["slice_end"]
+            width = max(4, len(str(se)))
+            numbered = "\n".join(
+                f"{ln:0{width}d}: {all_lines[ln - 1]}"
+                for ln in range(ss, se + 1)
+            )
+            slices.append(
+                {
+                    "slice_id": f"S{slice_idx}",
+                    "path": rel_path,
+                    "ok": True,
+                    "origin": fmeta.get("origin"),
+                    "cited_ranges": blk["cited_ranges"],
+                    "slice_start": ss,
+                    "slice_end": se,
+                    "total_lines": total_lines,
+                    "numbered_text": numbered,
+                    "sha256": sha256_text(numbered),
+                }
+            )
+
+    return slices, files_by_path
+
+
+def _format_duel_context(
+    advisory_text: str,
+    claims: list[dict[str, Any]],
+    slices: list[dict[str, Any]],
+) -> str:
+    claims_md = "\n".join(
+        f"- **{c['id']}** ({c['title']}): {c['text']}" for c in claims
+    )
+    slice_blocks: list[str] = []
+    for sl in slices:
+        if not sl.get("ok"):
+            slice_blocks.append(
+                f"### [{sl['slice_id']}] `{sl['path']}` (UNAVAILABLE: {sl.get('error')})"
+            )
+            continue
+        cited_desc = ", ".join(f"L{a}-L{b}" for a, b in sl["cited_ranges"]) or "preview"
+        slice_blocks.append(
+            f"### [{sl['slice_id']}] `{sl['path']}:{sl['slice_start']}-{sl['slice_end']}` "
+            f"(cited: {cited_desc} | total_lines={sl['total_lines']} | sha256={sl['sha256'][:12]})\n"
+            f"```\n{sl['numbered_text']}\n```"
+        )
+    slices_md = "\n\n".join(slice_blocks) if slice_blocks else "_(No source slices extracted.)_"
+    return (
+        "## EXTRACTED ADVISORY CLAIMS\n"
+        f"{claims_md}\n\n"
+        "## ADVISORY TEXT\n"
+        "```markdown\n"
+        f"{advisory_text.strip()}\n"
+        "```\n\n"
+        "## GROUND-TRUTH SOURCE SLICES\n"
+        f"{slices_md}\n"
+    )
+
+
+def build_blind_worker_prompts(
+    advisory_text: str,
+    claims: list[dict[str, Any]],
+    slices: list[dict[str, Any]],
+) -> tuple[str, str]:
+    """Construct completely blind, zero-tool Skeptic and Red prompts."""
+    shared_context = _format_duel_context(advisory_text, claims, slices)
+    schema_block = (
+        "Return ONLY valid JSON matching this exact schema (no markdown outside JSON, no tools):\n"
+        "{\n"
+        '  "role": "<skeptic|red>",\n'
+        '  "overall_assessment": "SURVIVES|NEEDS_STRENGTHENING|FALSIFIED",\n'
+        '  "summary": "concise 2-4 sentence verdict",\n'
+        '  "claims": [\n'
+        "    {\n"
+        '      "claim_id": "C1",\n'
+        '      "stance": "SURVIVED|WEAKENED|FALSIFIED",\n'
+        '      "argument": "source-grounded technical reasoning citing exact path:line",\n'
+        '      "evidence_refs": ["path/to/file.ts:123-130"],\n'
+        '      "http_endpoints": ["GET /example"],\n'
+        '      "symbols": ["exact identifier names observed directly in the provided GROUND-TRUTH SOURCE SLICES"],\n'
+        '      "severity_assessment": "Info|Low|Medium|High"\n'
+        "    }\n"
+        "  ],\n"
+        '  "hardening_recommendations": ["concrete fix or wording change"]\n'
+        "}\n"
+    )
+
+    skeptic_prompt = (
+        "ROLE: GROK SKEPTIC — Hostile Security Triager / Falsifier.\n"
+        "ISOLATION RULE: You have ZERO tools and are completely independent. Do not reference any other reviewer.\n"
+        "TASK: Attack every extracted claim C1..Cn in the advisory using ONLY the provided ground-truth source slices. "
+        "Hunt for false positives, intended design behavior, missing preconditions, overstated impact/wording (e.g. 'silent'), "
+        "cookie-vs-DB differences, wrong HTTP verbs, wrong line numbers, or ungrounded symbols. "
+        "If a claim genuinely survives your strongest attack, mark stance='SURVIVED' and state why.\n\n"
+        f"{schema_block}\n"
+        f"{shared_context}"
+    )
+
+    red_prompt = (
+        "ROLE: GROK RED — Defensive Invariant & Mechanism Verifier.\n"
+        "ISOLATION RULE: You have ZERO tools and are completely independent. Do not reference any other reviewer.\n"
+        "TASK: For every extracted claim C1..Cn, verify directly against the provided ground-truth source slices whether "
+        "the claimed mechanism, preconditions, sink/middleware asymmetry, and postconditions actually hold in code. "
+        "Identify the strongest surviving technical chain, catch any inaccurate endpoint HTTP verbs/line numbers/assumptions, "
+        "and evaluate edge cases in the advisory's recommended defensive fix.\n\n"
+        f"{schema_block}\n"
+        f"{shared_context}"
+    )
+    return skeptic_prompt, red_prompt
+
+
+def _normalize_worker_output(role: str, raw_text: str, parsed: Any, meta: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(parsed, dict):
+        parsed = {}
+    claims_map: dict[str, dict[str, Any]] = {}
+    for item in parsed.get("claims") or []:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("claim_id") or "").strip().upper()
+        if not cid:
+            continue
+        stance = str(item.get("stance") or "WEAKENED").strip().upper()
+        if stance not in VALID_CLAIM_VERDICTS:
+            stance = "WEAKENED"
+        claims_map[cid] = {
+            "claim_id": cid,
+            "stance": stance,
+            "argument": str(item.get("argument") or "").strip(),
+            "evidence_refs": [str(x).strip() for x in (item.get("evidence_refs") or []) if str(x).strip()],
+            "http_endpoints": [str(x).strip() for x in (item.get("http_endpoints") or []) if str(x).strip()],
+            "symbols": [str(x).strip() for x in (item.get("symbols") or []) if str(x).strip()],
+            "severity_assessment": str(item.get("severity_assessment") or "Medium").strip(),
+        }
+    overall = str(parsed.get("overall_assessment") or "NEEDS_STRENGTHENING").strip().upper()
+    if overall not in VALID_OVERALL_VERDICTS:
+        overall = "NEEDS_STRENGTHENING"
+    return {
+        "role": role,
+        "parsed_ok": bool(parsed),
+        "overall_assessment": overall,
+        "summary": str(parsed.get("summary") or raw_text[:400]).strip(),
+        "claims": claims_map,
+        "hardening_recommendations": [
+            str(x).strip() for x in (parsed.get("hardening_recommendations") or []) if str(x).strip()
+        ],
+        "raw_output": raw_text,
+        "sha256": sha256_text(raw_text or canonical_json(parsed)),
+        "telemetry": meta,
+    }
+
+
+def dispatch_blind_duel(
+    *,
+    skeptic_prompt: str,
+    red_prompt: str,
+    output_dir: Path,
+    preset: str,
+    model: str | None,
+    grok_fleet_bin: str | None,
+    dry_run: bool,
+    offline_mock_path: Path | None,
+) -> dict[str, Any]:
+    """Stage 3: Run blind 2-worker duel via `wm-grok-fleet` with `--empty-cwd` and 0 tools."""
+    prompts_dir = output_dir / "prompts"
+    prompts_dir.mkdir(parents=True, exist_ok=True)
+    empty_cwd_dir = output_dir / "_empty_cwd"
+    empty_cwd_dir.mkdir(parents=True, exist_ok=True)
+
+    skeptic_file = prompts_dir / "skeptic_prompt.txt"
+    red_file = prompts_dir / "red_prompt.txt"
+    skeptic_file.write_text(skeptic_prompt, encoding="utf-8")
+    red_file.write_text(red_prompt, encoding="utf-8")
+
+    if offline_mock_path is not None:
+        mock_data = json.loads(offline_mock_path.read_text(encoding="utf-8"))
+        sk_raw_obj = mock_data.get("skeptic")
+        rd_raw_obj = mock_data.get("red")
+        sk_txt = sk_raw_obj if isinstance(sk_raw_obj, str) else json.dumps(sk_raw_obj or {}, indent=2)
+        rd_txt = rd_raw_obj if isinstance(rd_raw_obj, str) else json.dumps(rd_raw_obj or {}, indent=2)
+        sk_parsed = sk_raw_obj if isinstance(sk_raw_obj, dict) else extract_json_payload(sk_txt)
+        rd_parsed = rd_raw_obj if isinstance(rd_raw_obj, dict) else extract_json_payload(rd_txt)
+        return {
+            "mode": "offline_mock",
+            "empty_cwd": True,
+            "no_tools_guard": True,
+            "max_tool_calls": 0,
+            "preset": preset,
+            "model": model or "mock",
+            "skeptic": _normalize_worker_output(
+                "skeptic", sk_txt, sk_parsed, {"status": "done", "model": model or "mock", "wall_s": 0.0, "tool_calls": 0}
+            ),
+            "red": _normalize_worker_output(
+                "red", rd_txt, rd_parsed, {"status": "done", "model": model or "mock", "wall_s": 0.0, "tool_calls": 0}
+            ),
+            "judge_mock": mock_data.get("judge"),
+            "prompt_paths": {"skeptic": str(skeptic_file), "red": str(red_file)},
+        }
+
+    if dry_run:
+        sk_stub = {
+            "role": "skeptic",
+            "overall_assessment": "NEEDS_STRENGTHENING",
+            "summary": "Dry-run mode: live Grok Skeptic skipped.",
+            "claims": [],
+            "hardening_recommendations": [],
+        }
+        rd_stub = {
+            "role": "red",
+            "overall_assessment": "NEEDS_STRENGTHENING",
+            "summary": "Dry-run mode: live Grok Red skipped.",
+            "claims": [],
+            "hardening_recommendations": [],
+        }
+        return {
+            "mode": "dry_run",
+            "empty_cwd": True,
+            "no_tools_guard": True,
+            "max_tool_calls": 0,
+            "preset": preset,
+            "model": model or f"preset:{preset}",
+            "skeptic": _normalize_worker_output(
+                "skeptic", json.dumps(sk_stub, indent=2), sk_stub, {"status": "dry_run", "model": model or preset, "wall_s": 0.0, "tool_calls": 0}
+            ),
+            "red": _normalize_worker_output(
+                "red", json.dumps(rd_stub, indent=2), rd_stub, {"status": "dry_run", "model": model or preset, "wall_s": 0.0, "tool_calls": 0}
+            ),
+            "judge_mock": None,
+            "prompt_paths": {"skeptic": str(skeptic_file), "red": str(red_file)},
+        }
+
+    if not grok_fleet_bin:
+        raise RuntimeError("`wm-grok-fleet` binary not found; cannot dispatch live blind duel")
+
+    manifest_path = prompts_dir / "duel_manifest.jsonl"
+    job_model = model or ("low" if preset == "dataset" else "high-fast" if preset == "blueprint" else "medium-fast" if preset == "fast" else "medium")
+    manifest_rows = [
+        {
+            "id": "skeptic",
+            "name": "grok-skeptic",
+            "stage": "duel",
+            "action": "ask",
+            "model": job_model,
+            "cwd": str(empty_cwd_dir),
+            "prompt_path": str(skeptic_file),
+            "priority": 2,
+        },
+        {
+            "id": "red",
+            "name": "grok-red",
+            "stage": "duel",
+            "action": "ask",
+            "model": job_model,
+            "cwd": str(empty_cwd_dir),
+            "prompt_path": str(red_file),
+            "priority": 1,
+        },
+    ]
+    manifest_path.write_text("\n".join(json.dumps(r) for r in manifest_rows) + "\n", encoding="utf-8")
+
+    cid = sanitize_id(
+        f"violet-duel-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}-{sha256_text(skeptic_prompt)[:6]}",
+        64,
+    )
+    fleet_state = output_dir / "fleet_state"
+    export_path = output_dir / "fleet_export.json"
+
+    enq_cmd = [
+        grok_fleet_bin,
+        "enqueue",
+        "--campaign",
+        cid,
+        "--manifest",
+        str(manifest_path),
+        "--state-dir",
+        str(fleet_state),
+    ]
+    p_enq = subprocess.run(enq_cmd, capture_output=True, text=True, timeout=30, check=False)
+    if p_enq.returncode != 0:
+        raise RuntimeError(f"wm-grok-fleet enqueue failed: {p_enq.stderr or p_enq.stdout}")
+
+    run_cmd = [
+        grok_fleet_bin,
+        "run",
+        "--campaign",
+        cid,
+        "--preset",
+        preset,
+        "--empty-cwd",
+        "--no-tools-guard",
+        "--max-tool-calls",
+        "0",
+        "--read-concurrency",
+        "2",
+        "--state-dir",
+        str(fleet_state),
+        "--quiet",
+    ]
+    if model:
+        run_cmd.extend(["--model", model])
+
+    p_run = subprocess.run(run_cmd, capture_output=True, text=True, timeout=600, check=False)
+
+    exp_cmd = [
+        grok_fleet_bin,
+        "export",
+        "--campaign",
+        cid,
+        "--out",
+        str(export_path),
+        "--state-dir",
+        str(fleet_state),
+    ]
+    p_exp = subprocess.run(exp_cmd, capture_output=True, text=True, timeout=30, check=False)
+    if p_exp.returncode != 0 or not export_path.is_file():
+        raise RuntimeError(f"wm-grok-fleet export failed (run rc={p_run.returncode}): {p_exp.stderr or p_exp.stdout}")
+
+    export_data = json.loads(export_path.read_text(encoding="utf-8"))
+    jobs_by_id: dict[str, dict[str, Any]] = {}
+    for j in export_data.get("jobs") or []:
+        jobs_by_id[str(j.get("id"))] = j
+
+    def _read_job(jid: str) -> dict[str, Any]:
+        j = jobs_by_id.get(jid) or {}
+        out_p = j.get("output_path")
+        txt = Path(out_p).read_text(encoding="utf-8", errors="replace") if out_p and Path(out_p).is_file() else ""
+        meta = {
+            "status": j.get("status", "missing"),
+            "model": j.get("resolved_model") or j.get("model") or job_model,
+            "wall_s": j.get("wall_s"),
+            "tool_calls": j.get("tool_calls", 0),
+            "input_tokens": j.get("input_tokens"),
+            "cache_read_tokens": j.get("cache_read_tokens"),
+            "output_tokens": j.get("output_tokens"),
+            "error": j.get("error"),
+            "output_path": out_p,
+        }
+        return _normalize_worker_output(jid, txt, extract_json_payload(txt), meta)
+
+    return {
+        "mode": "live_grok_fleet",
+        "campaign_id": cid,
+        "run_rc": p_run.returncode,
+        "empty_cwd": True,
+        "no_tools_guard": True,
+        "max_tool_calls": 0,
+        "preset": preset,
+        "model": model or job_model,
+        "summary": export_data.get("summary") or {},
+        "skeptic": _read_job("skeptic"),
+        "red": _read_job("red"),
+        "judge_mock": None,
+        "prompt_paths": {"skeptic": str(skeptic_file), "red": str(red_file)},
+    }
+
+
+def _extract_source_routes(files_by_path: dict[str, dict[str, Any]], slices: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """Index defined HTTP routes `(route_path -> [{verb, file, line}, ...])` from source files/slices."""
+    routes: dict[str, list[dict[str, Any]]] = {}
+
+    def _record(route_path: str, verb: str, fpath: str, line_no: int) -> None:
+        v = verb.upper()
+        if v not in HTTP_VERBS:
+            return
+        rp = "/" + route_path.strip("/")
+        routes.setdefault(rp, [])
+        entry = {"verb": v, "file": fpath, "line": line_no}
+        if entry not in routes[rp]:
+            routes[rp].append(entry)
+
+    # Prefer full fetched text when available, falling back to slices
+    scanned_paths: set[str] = set()
+    sources_to_scan: list[tuple[str, list[tuple[int, str]]]] = []
+    for fpath, fmeta in files_by_path.items():
+        if fmeta.get("ok") and fmeta.get("text"):
+            scanned_paths.add(fpath)
+            sources_to_scan.append(
+                (fpath, [(i + 1, ln) for i, ln in enumerate(fmeta["text"].splitlines())])
+            )
+    for sl in slices:
+        fpath = sl["path"]
+        if fpath in scanned_paths or not sl.get("ok"):
+            continue
+        numbered_lines: list[tuple[int, str]] = []
+        for raw in sl["numbered_text"].splitlines():
+            m = re.match(r"^(\d+):\s?(.*)$", raw)
+            if m:
+                numbered_lines.append((int(m.group(1)), m.group(2)))
+        sources_to_scan.append((fpath, numbered_lines))
+
+    for fpath, line_pairs in sources_to_scan:
+        lines_only = [ln for _, ln in line_pairs]
+        nums_only = [num for num, _ in line_pairs]
+        for idx, (line_no, line) in enumerate(line_pairs):
+            for pat in ROUTE_CALL_PATTERNS:
+                for m in pat.finditer(line):
+                    g1, g2 = m.group(1), m.group(2)
+                    if g1.startswith("/"):
+                        _record(g1, g2, fpath, line_no)
+                    else:
+                        _record(g2, g1, fpath, line_no)
+
+            m_ep = ENDPOINT_PATH_OPEN_RE.search(line)
+            if m_ep:
+                rp = m_ep.group(1)
+                window = "\n".join(lines_only[idx : min(len(lines_only), idx + 15)])
+                m_meth = METHOD_FIELD_RE.search(window)
+                if m_meth:
+                    _record(rp, m_meth.group(1), fpath, line_no)
+                m_mlist = METHODS_LIST_RE.search(window)
+                if m_mlist:
+                    for v_m in re.finditer(r"""["'](GET|POST|PUT|DELETE|PATCH)["']""", m_mlist.group(1), re.IGNORECASE):
+                        _record(rp, v_m.group(1), fpath, line_no)
+
+            # Standalone Flask/FastAPI @route("/path", methods=["GET"])
+            m_flask = re.search(r"""\.route\(\s*["'](/[A-Za-z0-9_./{}:-]*)["'][^)]*methods\s*=\s*\[([^\]]+)\]""", line, re.IGNORECASE)
+            if m_flask:
+                for v_m in re.finditer(r"""["'](GET|POST|PUT|DELETE|PATCH)["']""", m_flask.group(2), re.IGNORECASE):
+                    _record(m_flask.group(1), v_m.group(1), fpath, line_no)
+
+    return routes
+
+
+def _match_route_path(cited_path: str, routes_index: dict[str, list[dict[str, Any]]]) -> tuple[str, list[dict[str, Any]]] | None:
+    norm = "/" + cited_path.strip("/")
+    if norm in routes_index:
+        return norm, routes_index[norm]
+    # Suffix match for framework mount prefixes like /api/auth/change-password -> /change-password
+    candidates: list[tuple[str, list[dict[str, Any]]]] = []
+    for def_path, defs in routes_index.items():
+        if def_path != "/" and (norm.endswith(def_path) or def_path.endswith(norm)):
+            candidates.append((def_path, defs))
+    if len(candidates) == 1:
+        return candidates[0]
+    if candidates:
+        # Pick longest matching suffix
+        candidates.sort(key=lambda item: len(item[0]), reverse=True)
+        return candidates[0]
+    return None
+
+
+def _resolve_cited_file(raw_ref: str, files_by_path: dict[str, dict[str, Any]]) -> str | None:
+    cleaned = raw_ref.strip().strip("`'\"").lstrip("./")
+    if cleaned in files_by_path:
+        return cleaned
+    matches = [p for p in files_by_path if p.endswith("/" + cleaned) or p.endswith(cleaned)]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def _extract_code_symbols_from_text(text: str) -> list[str]:
+    """Extract backticked function calls `fooBar()` from prose for deterministic grounding."""
+    found: list[str] = []
+    for m in re.finditer(r"`([A-Za-z_][A-Za-z0-9_]{2,63})\(\)`", text):
+        sym = m.group(1)
+        if sym.upper() in SYMBOL_EXCLUDE:
+            continue
+        if sym not in found:
+            found.append(sym)
+    return found
+
+
+def run_judge_crosscheck(
+    *,
+    advisory_text: str,
+    claims: list[dict[str, Any]],
+    slices: list[dict[str, Any]],
+    files_by_path: dict[str, dict[str, Any]],
+    duel: dict[str, Any],
+    judge_mode: str,
+    judge_cmd: str | None,
+) -> dict[str, Any]:
+    """Stage 4: Source-grounded Hydrogen Judge deterministic cross-check + optional hybrid LLM hook."""
+    routes_index = _extract_source_routes(files_by_path, slices)
+
+    combined_source_corpus = "\n".join(
+        (fmeta.get("text") or "") for fmeta in files_by_path.values() if fmeta.get("ok")
+    )
+    if not combined_source_corpus:
+        combined_source_corpus = "\n".join(sl.get("numbered_text") or "" for sl in slices if sl.get("ok"))
+
+    discrepancies: list[dict[str, Any]] = []
+
+    def _check_http_endpoints(source_label: str, claim_id: str, endpoints: list[str], extra_text: str = "") -> None:
+        seen_ep: set[str] = set()
+        extracted = list(endpoints)
+        for m in HTTP_ENDPOINT_RE.finditer(extra_text):
+            extracted.append(f"{m.group(1).upper()} {m.group(2)}")
+        for ep in extracted:
+            m = HTTP_ENDPOINT_RE.match(ep.strip())
+            if not m:
+                continue
+            verb, path = m.group(1).upper(), m.group(2)
+            key = f"{verb} {path}"
+            if key in seen_ep:
+                continue
+            seen_ep.add(key)
+            matched = _match_route_path(path, routes_index)
+            if not matched:
+                continue
+            def_path, defs = matched
+            actual_verbs = sorted({d["verb"] for d in defs})
+            if verb not in actual_verbs:
+                discrepancies.append(
+                    {
+                        "kind": "http_verb_mismatch",
+                        "source": source_label,
+                        "claim_id": claim_id,
+                        "cited": key,
+                        "actual": f"{'/'.join(actual_verbs)} {def_path}",
+                        "file": defs[0]["file"],
+                        "line": defs[0]["line"],
+                        "detail": f"{source_label} cited `{key}`, but source `{defs[0]['file']}:{defs[0]['line']}` defines `{actual_verbs}` for `{def_path}`.",
+                    }
+                )
+
+    def _check_line_refs(source_label: str, claim_id: str, refs: list[str], extra_text: str = "") -> None:
+        candidates = list(refs)
+        for m in PATH_COLON_LINES_RE.finditer(extra_text):
+            candidates.append(f"{m.group(1)}:{m.group(2)}")
+        for m in PATH_HASH_LINES_RE.finditer(extra_text):
+            end = f"-{m.group(3)}" if m.group(3) else ""
+            candidates.append(f"{m.group(1)}:{m.group(2)}{end}")
+        seen_ref: set[str] = set()
+        for ref in candidates:
+            if ref in seen_ref:
+                continue
+            seen_ref.add(ref)
+            m = re.match(r"^([^:#]+)(?::|#L)(\d+)(?:-L?(\d+))?", ref.strip())
+            if not m:
+                continue
+            raw_file, s_i, e_i = m.group(1), int(m.group(2)), int(m.group(3) or m.group(2))
+            resolved = _resolve_cited_file(raw_file, files_by_path)
+            if not resolved:
+                continue
+            fmeta = files_by_path[resolved]
+            if not fmeta.get("ok"):
+                continue
+            tot = int(fmeta.get("total_lines") or 0)
+            if s_i < 1 or e_i > tot or e_i < s_i:
+                discrepancies.append(
+                    {
+                        "kind": "out_of_range_line",
+                        "source": source_label,
+                        "claim_id": claim_id,
+                        "cited": f"{resolved}:{s_i}-{e_i}",
+                        "total_lines": tot,
+                        "file": resolved,
+                        "line": e_i,
+                        "detail": f"{source_label} cited `{resolved}:{s_i}-{e_i}`, outside file length `1..{tot}`.",
+                    }
+                )
+
+    def _check_symbols(source_label: str, claim_id: str, explicit_syms: list[str], extra_text: str = "") -> None:
+        if not combined_source_corpus:
+            return
+        checked: set[str] = set()
+        all_syms = list(explicit_syms) + _extract_code_symbols_from_text(extra_text)
+        for sym in all_syms:
+            clean = sym.strip().rstrip("()")
+            if not clean or clean in checked or clean.upper() in SYMBOL_EXCLUDE:
+                continue
+            if len(clean) < 3 or "/" in clean or "." in clean:
+                continue
+            checked.add(clean)
+            if not re.search(rf"\b{re.escape(clean)}\b", combined_source_corpus):
+                discrepancies.append(
+                    {
+                        "kind": "ungrounded_symbol",
+                        "source": source_label,
+                        "claim_id": claim_id,
+                        "symbol": clean,
+                        "detail": f"{source_label} referenced symbol `{clean}` which was not found in extracted source files.",
+                    }
+                )
+
+    # Check advisory claims
+    for c in claims:
+        cid = c["id"]
+        _check_http_endpoints("advisory", cid, c.get("http_endpoints") or [], c["text"])
+        _check_line_refs("advisory", cid, [], c["text"])
+
+    # Check Skeptic & Red outputs
+    for worker_role in ("skeptic", "red"):
+        w = duel[worker_role]
+        _check_http_endpoints(worker_role, "ALL", [], w.get("summary") or "")
+        for cid, cdata in (w.get("claims") or {}).items():
+            _check_http_endpoints(worker_role, cid, cdata.get("http_endpoints") or [], cdata.get("argument") or "")
+            _check_line_refs(worker_role, cid, cdata.get("evidence_refs") or [], cdata.get("argument") or "")
+            _check_symbols(worker_role, cid, cdata.get("symbols") or [], cdata.get("argument") or "")
+
+    # Optional Hybrid LLM Judge synthesis hook
+    hybrid_synthesis: dict[str, Any] | None = None
+    if judge_mode == "hybrid":
+        if duel.get("judge_mock") and isinstance(duel["judge_mock"], dict):
+            hybrid_synthesis = duel["judge_mock"]
+        elif judge_cmd:
+            payload = {
+                "advisory_text": advisory_text,
+                "claims": claims,
+                "slices": slices,
+                "skeptic": duel["skeptic"],
+                "red": duel["red"],
+                "static_discrepancies": discrepancies,
+            }
+            p_j = subprocess.run(
+                judge_cmd,
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                shell=True,
+                timeout=120,
+                check=False,
+            )
+            if p_j.returncode != 0:
+                raise RuntimeError(f"--judge-cmd failed (rc={p_j.returncode}): {p_j.stderr or p_j.stdout}")
+            parsed_j = extract_json_payload(p_j.stdout)
+            if not isinstance(parsed_j, dict):
+                raise RuntimeError("--judge-cmd did not emit valid JSON synthesis")
+            hybrid_synthesis = parsed_j
+
+    hybrid_claim_overrides: dict[str, dict[str, Any]] = {}
+    if hybrid_synthesis:
+        for hc in hybrid_synthesis.get("claims") or []:
+            if isinstance(hc, dict) and hc.get("claim_id"):
+                hybrid_claim_overrides[str(hc["claim_id"]).upper()] = hc
+
+    # Synthesize per-claim verdicts
+    claim_results: list[dict[str, Any]] = []
+    for c in claims:
+        cid = c["id"]
+        sk_c = (duel["skeptic"].get("claims") or {}).get(cid) or {}
+        rd_c = (duel["red"].get("claims") or {}).get(cid) or {}
+        sk_stance = sk_c.get("stance", "UNKNOWN")
+        rd_stance = rd_c.get("stance", "UNKNOWN")
+        c_discrep = [d for d in discrepancies if d.get("claim_id") == cid]
+        adv_discrep = [d for d in c_discrep if d.get("source") == "advisory"]
+
+        if duel["mode"] == "dry_run":
+            verdict = "WEAKENED" if adv_discrep else "SURVIVED"
+        elif cid in hybrid_claim_overrides and str(hybrid_claim_overrides[cid].get("verdict", "")).upper() in VALID_CLAIM_VERDICTS:
+            verdict = str(hybrid_claim_overrides[cid]["verdict"]).upper()
+            if adv_discrep and verdict == "SURVIVED":
+                verdict = "WEAKENED"
+        else:
+            if sk_stance == "FALSIFIED" and rd_stance in ("FALSIFIED", "UNKNOWN"):
+                verdict = "FALSIFIED"
+            elif sk_stance == "SURVIVED" and rd_stance == "SURVIVED" and not c_discrep:
+                verdict = "SURVIVED"
+            elif sk_stance == "UNKNOWN" and rd_stance == "UNKNOWN":
+                verdict = "WEAKENED" if c_discrep else "SURVIVED"
+            elif "FALSIFIED" in (sk_stance, rd_stance) and "SURVIVED" not in (sk_stance, rd_stance):
+                verdict = "FALSIFIED"
+            else:
+                verdict = "WEAKENED"
+
+        skeptic_attack = sk_c.get("argument") or (
+            "Dry-run: Skeptic skipped" if duel["mode"] == "dry_run" else "(No claim-specific attack returned)"
+        )
+        red_verify = rd_c.get("argument") or (
+            "Static slice check passed" if not adv_discrep else "; ".join(d["detail"] for d in adv_discrep)
+        )
+        if hybrid_claim_overrides.get(cid, {}).get("source_verification"):
+            source_verif = str(hybrid_claim_overrides[cid]["source_verification"])
+        else:
+            discrep_note = (
+                f" | Judge Discrepancies ({len(c_discrep)}): " + "; ".join(d["detail"] for d in c_discrep)
+                if c_discrep
+                else ""
+            )
+            source_verif = f"[Skeptic={sk_stance}, Red={rd_stance}] {red_verify}{discrep_note}".strip()
+
+        claim_results.append(
+            {
+                "claim_id": cid,
+                "title": c["title"],
+                "claim_text": c["text"],
+                "skeptic_stance": sk_stance,
+                "red_stance": rd_stance,
+                "skeptic_attack": skeptic_attack,
+                "source_verification": source_verif,
+                "discrepancies": c_discrep,
+                "verdict": verdict,
+            }
+        )
+
+    verdict_counts = {v: sum(1 for cr in claim_results if cr["verdict"] == v) for v in VALID_CLAIM_VERDICTS}
+    if hybrid_synthesis and str(hybrid_synthesis.get("overall_verdict", "")).upper() in VALID_OVERALL_VERDICTS:
+        overall_verdict = str(hybrid_synthesis["overall_verdict"]).upper()
+        if discrepancies and overall_verdict == "SURVIVES":
+            overall_verdict = "NEEDS_STRENGTHENING"
+    elif claim_results and verdict_counts["FALSIFIED"] == len(claim_results):
+        overall_verdict = "FALSIFIED"
+    elif verdict_counts["WEAKENED"] > 0 or verdict_counts["FALSIFIED"] > 0 or discrepancies:
+        overall_verdict = "NEEDS_STRENGTHENING"
+    else:
+        overall_verdict = "SURVIVES"
+
+    recommendations: list[str] = []
+    for d in discrepancies:
+        recommendations.append(f"[Source Grounding Fix] {d['detail']}")
+    for rec in (duel["skeptic"].get("hardening_recommendations") or []) + (duel["red"].get("hardening_recommendations") or []):
+        if rec not in recommendations:
+            recommendations.append(rec)
+    if hybrid_synthesis:
+        for rec in hybrid_synthesis.get("hardening_recommendations") or []:
+            if rec not in recommendations:
+                recommendations.append(rec)
+    if not recommendations:
+        recommendations.append("All claims survived source-grounded cross-check; retain regression tests and pinned commit references.")
+
+    judge_out: dict[str, Any] = {
+        "judge_mode": judge_mode,
+        "overall_verdict": overall_verdict,
+        "verdict_counts": verdict_counts,
+        "routes_indexed": {k: v for k, v in sorted(routes_index.items())},
+        "discrepancies": discrepancies,
+        "claims": claim_results,
+        "hardening_recommendations": recommendations,
+        "hybrid_synthesis_used": bool(hybrid_synthesis),
+    }
+    judge_out["sha256"] = sha256_canonical(
+        {
+            "judge_mode": judge_mode,
+            "overall_verdict": overall_verdict,
+            "discrepancies": discrepancies,
+            "claims": claim_results,
+            "hardening_recommendations": recommendations,
+        }
+    )
+    return judge_out
+
+
+def _md_cell(text: str, limit: int = 320) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip()).replace("|", "\\|")
+    if len(cleaned) > limit:
+        return cleaned[: limit - 3] + "..."
+    return cleaned
+
+
+def render_duel_report(
+    *,
+    advisory_path: Path,
+    repo_meta: dict[str, Any],
+    slices: list[dict[str, Any]],
+    duel: dict[str, Any],
+    judge: dict[str, Any],
+) -> str:
+    """Stage 5: Render VIOLET_DUEL_REPORT.md matching VIOLET BA-5 Claim-by-Claim Matrix format."""
+    scout = repo_meta.get("scout") or {}
+    verdict = judge["overall_verdict"]
+    vc = judge["verdict_counts"]
+    sha_short = (repo_meta.get("commit_sha") or "working-tree")[:12]
+    target_label = repo_meta.get("github_repo") or repo_meta.get("local_path") or repo_meta["repo_spec"]
+
+    lines: list[str] = [
+        "# VIOLET Adversarial Scout & Falsification Duel Report",
+        "",
+        f"- **Target:** `{target_label}` @ `{sha_short}` (`mode={repo_meta['mode']}`)",
+        f"- **Advisory Audited:** [{advisory_path.name}](file://{advisory_path.resolve()})",
+        f"- **Scout / Map Ref:** `map_sha256={str(scout.get('map_sha256') or '')[:12]}` (`source={scout.get('source', 'unknown')}`)",
+        f"- **Duel Mode:** `{duel['mode']}` | **Preset:** `{duel['preset']}` | **Judge Mode:** `{judge['judge_mode']}` | **empty_cwd:** `{duel['empty_cwd']}`",
+        f"- **Duel Verdict:** **`{verdict}`** *(Claims: `SURVIVED={vc['SURVIVED']}`, `WEAKENED={vc['WEAKENED']}`, `FALSIFIED={vc['FALSIFIED']}` | Discrepancies: `{len(judge['discrepancies'])}`)*",
+        "",
+        "---",
+        "",
+        "## 1. Scout & Ground Truth Telemetry",
+        "",
+        "### 1.1 Scout / Source Backend",
+        "",
+        (scout.get("battlefield_map") or "_(no battlefield map)_").strip(),
+        "",
+        "### 1.2 Extracted Source Slices (SHA-256 Grounded)",
+        "",
+        "| Slice | File | Cited Lines | Extracted Window | Total Lines | Slice SHA-256 |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+    for sl in slices:
+        if sl.get("ok"):
+            cited_str = ", ".join(f"L{a}-L{b}" for a, b in sl["cited_ranges"]) or "preview"
+            win = f"L{sl['slice_start']}-L{sl['slice_end']}"
+            tot = str(sl["total_lines"])
+        else:
+            cited_str = ", ".join(f"L{a}-L{b}" for a, b in sl["cited_ranges"]) or "-"
+            win = f"MISSING ({_md_cell(str(sl.get('error', '')), 60)})"
+            tot = "0"
+        lines.append(
+            f"| **{sl['slice_id']}** | `{sl['path']}` | `{cited_str}` | `{win}` | `{tot}` | `{sl['sha256'][:12]}` |"
+        )
+    if not slices:
+        lines.append("| - | _(none cited)_ | - | - | - | - |")
+
+    lines.extend(
+        [
+            "",
+            "---",
+            "",
+            "## 2. Claim-by-Claim Falsification Matrix",
+            "",
+            "| # | Advisory Claim | Triager / Skeptic Attack | Source Verification | Verdict |",
+            "| :--- | :--- | :--- | :--- | :--- |",
+        ]
+    )
+    for cr in judge["claims"]:
+        lines.append(
+            f"| **{cr['claim_id']}** | {_md_cell(cr['claim_text'], 240)} | "
+            f"{_md_cell(cr['skeptic_attack'], 280)} | {_md_cell(cr['source_verification'], 280)} | "
+            f"**{cr['verdict']}** |"
+        )
+
+    sk = duel["skeptic"]
+    rd = duel["red"]
+    sk_t = sk.get("telemetry") or {}
+    rd_t = rd.get("telemetry") or {}
+    lines.extend(
+        [
+            "",
+            "---",
+            "",
+            "## 3. Grok Skeptic vs Grok Red vs Hydrogen Judge Scorecard",
+            "",
+            f"- **Grok Skeptic (`{sk_t.get('model', 'unknown')}`, `status={sk_t.get('status')}`, `wall_s={sk_t.get('wall_s')}`, `tools={sk_t.get('tool_calls', 0)}`):**",
+            f"  - Assessment: `{sk['overall_assessment']}` — {_md_cell(sk['summary'], 400)}",
+            f"- **Grok Red (`{rd_t.get('model', 'unknown')}`, `status={rd_t.get('status')}`, `wall_s={rd_t.get('wall_s')}`, `tools={rd_t.get('tool_calls', 0)}`):**",
+            f"  - Assessment: `{rd['overall_assessment']}` — {_md_cell(rd['summary'], 400)}",
+            f"- **Hydrogen Judge Deterministic Cross-Check (`{judge['judge_mode']}`):**",
+        ]
+    )
+    if judge["discrepancies"]:
+        for idx, d in enumerate(judge["discrepancies"], 1):
+            lines.append(f"  {idx}. **`{d['kind']}`** (`{d['source']}` / `{d['claim_id']}`): {d['detail']}")
+    else:
+        lines.append("  - `0` discrepancies detected — all cited HTTP verbs, line ranges, and symbols are source-grounded.")
+
+    lines.extend(
+        [
+            "",
+            "---",
+            "",
+            "## 4. Concrete Hardening Recommendations",
+            "",
+        ]
+    )
+    for idx, rec in enumerate(judge["hardening_recommendations"], 1):
+        lines.append(f"{idx}. {rec}")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def build_receipt(
+    *,
+    advisory_path: Path,
+    advisory_text: str,
+    repo_meta: dict[str, Any],
+    slices: list[dict[str, Any]],
+    duel: dict[str, Any],
+    judge: dict[str, Any],
+    report_path: Path,
+    report_text: str,
+) -> dict[str, Any]:
+    """Build deterministic canonical SHA-256 receipt `violet_duel_receipt.json`."""
+    advisory_sha = sha256_text(advisory_text)
+    scout_sha = sha256_canonical(repo_meta.get("scout") or {})
+    slice_hashes = [
+        {
+            "slice_id": sl["slice_id"],
+            "path": sl["path"],
+            "slice_start": sl["slice_start"],
+            "slice_end": sl["slice_end"],
+            "sha256": sl["sha256"],
+        }
+        for sl in slices
+    ]
+    hashes_block = {
+        "schema": RECEIPT_SCHEMA,
+        "advisory_sha256": advisory_sha,
+        "scout_sha256": scout_sha,
+        "slice_hashes": slice_hashes,
+        "skeptic_sha256": duel["skeptic"]["sha256"],
+        "red_sha256": duel["red"]["sha256"],
+        "judge_sha256": judge["sha256"],
+        "report_sha256": sha256_text(report_text),
+    }
+    root_sha = sha256_canonical(hashes_block)
+    return {
+        "schema": RECEIPT_SCHEMA,
+        "created_at": utc_now_iso(),
+        "verdict": judge["overall_verdict"],
+        "verdict_counts": judge["verdict_counts"],
+        "discrepancies_count": len(judge["discrepancies"]),
+        "advisory_path": str(advisory_path),
+        "report_path": str(report_path),
+        "repo": {
+            "mode": repo_meta["mode"],
+            "repo_spec": repo_meta["repo_spec"],
+            "github_repo": repo_meta.get("github_repo"),
+            "commit_sha": repo_meta.get("commit_sha"),
+        },
+        "duel": {
+            "mode": duel["mode"],
+            "preset": duel["preset"],
+            "model": duel["model"],
+            "empty_cwd": duel["empty_cwd"],
+            "no_tools_guard": duel["no_tools_guard"],
+            "max_tool_calls": duel["max_tool_calls"],
+        },
+        "hashes": hashes_block,
+        "receipt_sha256": root_sha,
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="wm-violet-duel",
+        description="Source-grounded adversarial advisory falsification duel (Scout -> Slices -> Blind Skeptic/Red -> Judge -> Receipt).",
+    )
+    p.add_argument("--advisory", required=True, help="Path to markdown advisory to audit")
+    p.add_argument("--repo", required=True, help="Target local dir, <owner/repo>@<sha>, <local_dir>@<sha>, or <sha>")
+    p.add_argument("--github-repo", default=None, help="Explicit GitHub <owner/repo> when --repo is a bare SHA")
+    p.add_argument("--output-dir", default=None, help="Output directory for report, receipt, cached sources, and fleet state")
+    p.add_argument("--preset", choices=list(VALID_PRESETS), default="synthesis", help="wm-grok-fleet preset (default: synthesis)")
+    p.add_argument("--model", default=None, help="Optional Grok model/tier override")
+    p.add_argument("--judge-mode", choices=["static", "hybrid"], default="static", help="Judge mode (default: static)")
+    p.add_argument("--judge-cmd", default=None, help="Optional external LLM judge command for --judge-mode hybrid")
+    p.add_argument("--context-lines", type=int, default=DEFAULT_CONTEXT_LINES, help="Context lines around cited ranges (default: 5)")
+    p.add_argument("--dry-run", action="store_true", help="Skip live Grok workers; run Stage 1/2/4/5 deterministically")
+    p.add_argument("--offline-mock", default=None, help="JSON file with mock skeptic/red/judge outputs for offline deterministic runs")
+    p.add_argument("--grok-fleet-bin", default=None, help="Override path to wm-grok-fleet")
+    p.add_argument("--wm-fleet-bin", default=None, help="Override path to wm-fleet")
+    p.add_argument("--json", action="store_true", help="Emit structured JSON summary to stdout")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    advisory_path = Path(args.advisory).expanduser().resolve()
+    if not advisory_path.is_file():
+        err = {"ok": False, "error": f"advisory not found: {advisory_path}"}
+        print(json.dumps(err) if args.json else err["error"], file=sys.stderr if not args.json else sys.stdout)
+        return 1
+
+    advisory_text = advisory_path.read_text(encoding="utf-8", errors="replace")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    output_dir = (
+        Path(args.output_dir).expanduser().resolve()
+        if args.output_dir
+        else (Path.cwd() / "violet_duel_out" / f"{ts}_{sanitize_id(advisory_path.stem, 32)}").resolve()
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sources_cache = output_dir / "sources"
+
+    wm_fleet_bin = resolve_bin(args.wm_fleet_bin, "WM_FLEET_BIN", "wm-fleet")
+    grok_fleet_bin = resolve_bin(args.grok_fleet_bin, "WM_GROK_FLEET_BIN", "wm-grok-fleet")
+    offline_mock_path = Path(args.offline_mock).expanduser().resolve() if args.offline_mock else None
+    if offline_mock_path is not None and not offline_mock_path.is_file():
+        err = {"ok": False, "error": f"offline mock file not found: {offline_mock_path}"}
+        print(json.dumps(err) if args.json else err["error"], file=sys.stderr if not args.json else sys.stdout)
+        return 1
+
+    # Stage 1: Scout & Source Backend
+    repo_meta = resolve_repo_target(
+        args.repo,
+        github_repo=args.github_repo,
+        advisory_text=advisory_text,
+        wm_fleet_bin=wm_fleet_bin,
+    )
+
+    # Stage 2: Claims & Cited Source Slices
+    claims = extract_claims(advisory_text)
+    citations = parse_citations(advisory_text, repo_meta)
+    slices, files_by_path = extract_source_slices(
+        citations,
+        repo_meta,
+        cache_dir=sources_cache,
+        context_lines=max(0, int(args.context_lines)),
+    )
+
+    # Stage 3: Blind 2-Worker Adversarial Duel
+    skeptic_prompt, red_prompt = build_blind_worker_prompts(advisory_text, claims, slices)
+    duel = dispatch_blind_duel(
+        skeptic_prompt=skeptic_prompt,
+        red_prompt=red_prompt,
+        output_dir=output_dir,
+        preset=args.preset,
+        model=args.model,
+        grok_fleet_bin=grok_fleet_bin,
+        dry_run=bool(args.dry_run),
+        offline_mock_path=offline_mock_path,
+    )
+
+    # Stage 4: Source-Grounded Hydrogen Judge Cross-Check
+    judge = run_judge_crosscheck(
+        advisory_text=advisory_text,
+        claims=claims,
+        slices=slices,
+        files_by_path=files_by_path,
+        duel=duel,
+        judge_mode=args.judge_mode,
+        judge_cmd=args.judge_cmd,
+    )
+
+    # Stage 5: Emit Report & SHA-256 Receipt
+    report_path = output_dir / "VIOLET_DUEL_REPORT.md"
+    receipt_path = output_dir / "violet_duel_receipt.json"
+    report_text = render_duel_report(
+        advisory_path=advisory_path,
+        repo_meta=repo_meta,
+        slices=slices,
+        duel=duel,
+        judge=judge,
+    )
+    report_path.write_text(report_text, encoding="utf-8")
+
+    receipt = build_receipt(
+        advisory_path=advisory_path,
+        advisory_text=advisory_text,
+        repo_meta=repo_meta,
+        slices=slices,
+        duel=duel,
+        judge=judge,
+        report_path=report_path,
+        report_text=report_text,
+    )
+    receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    summary = {
+        "ok": True,
+        "verdict": judge["overall_verdict"],
+        "verdict_counts": judge["verdict_counts"],
+        "claims_count": len(claims),
+        "slices_count": len(slices),
+        "discrepancies_count": len(judge["discrepancies"]),
+        "scout_mode": repo_meta["mode"],
+        "duel_mode": duel["mode"],
+        "report_path": str(report_path),
+        "receipt_path": str(receipt_path),
+        "receipt_sha256": receipt["receipt_sha256"],
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    else:
+        print(
+            f"wm-violet-duel: verdict={summary['verdict']} claims={summary['claims_count']} "
+            f"slices={summary['slices_count']} discrepancies={summary['discrepancies_count']}\n"
+            f"  report:  {report_path}\n"
+            f"  receipt: {receipt_path} (sha256={receipt['receipt_sha256']})"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
