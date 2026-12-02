@@ -80,7 +80,43 @@ def default_sock_path() -> Path:
     return Path("/tmp") / f"whitemagic-ganying-{os.getuid()}.sock"
 
 
+def _read_host_lakshmi_regime() -> tuple[str, dict[str, Any]]:
+    """Evaluate host-wide Ashby compute/memory regime from /proc/meminfo (never blocked by one IDE tab's ctx)."""
+    mem_total_kb = 0
+    mem_avail_kb = 0
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    mem_total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    mem_avail_kb = int(line.split()[1])
+                if mem_total_kb and mem_avail_kb:
+                    break
+    except OSError:
+        return "nominal", {"source": "host_default", "scope": "host"}
+
+    if mem_total_kb <= 0:
+        return "nominal", {"source": "host_proc", "scope": "host"}
+    avail_pct = round(100.0 * mem_avail_kb / mem_total_kb, 1)
+    free_mb = round(mem_avail_kb / 1024.0, 1)
+    if avail_pct < 5.0 or free_mb < 350.0:
+        regime = "critical"
+    elif avail_pct < 12.0 or free_mb < 900.0:
+        regime = "stressed"
+    elif avail_pct < 20.0 or free_mb < 1800.0:
+        regime = "conserving"
+    else:
+        regime = "nominal"
+    return regime, {"source": "/proc/meminfo", "scope": "host", "mem_avail_pct": avail_pct, "mem_avail_mb": free_mb}
+
+
 def default_vitals_path() -> Path | None:
+    """Resolve session-scoped vitals path only when explicitly configured or bound to a conversation ID.
+
+    Background daemons (mandala-ctl, wm-army-daemon, soak, dream) have no conversation ID and
+    therefore evaluate host-wide RAM/load homeostasis instead of being throttled by an unrelated IDE tab.
+    """
     explicit = (os.environ.get("WM_LAKSHMI_VITALS") or "").strip()
     if explicit:
         p = Path(explicit).expanduser()
@@ -96,9 +132,6 @@ def default_vitals_path() -> Path | None:
         cand = cache_dir / f"vitals_{san}.json"
         if cand.is_file():
             return cand
-    global_v = cache_dir / "vitals.json"
-    if global_v.is_file():
-        return global_v
     return None
 
 
@@ -109,7 +142,7 @@ def read_lakshmi_regime(vitals_path: Path | None = None) -> tuple[str, dict[str,
     """Read current Lakshmi homeostatic regime (`nominal|conserving|stressed|critical`)."""
     p = vitals_path if vitals_path is not None else default_vitals_path()
     if p is None or not p.is_file():
-        return "nominal", {"source": "default"}
+        return _read_host_lakshmi_regime()
     try:
         st = p.stat()
         sig = (st.st_ino, st.st_size, st.st_mtime_ns)

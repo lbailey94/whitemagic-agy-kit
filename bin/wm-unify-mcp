@@ -59,7 +59,11 @@ def _load_zodiac_module():
 
 
 _ZODIAC = _load_zodiac_module()
-_ZODIAC_PIPE = _ZODIAC.ZodiacalRoundPipeline() if _ZODIAC is not None else None
+_ZODIAC_PIPE = (
+    _ZODIAC.ZodiacalRoundPipeline(db_path=_ZODIAC.default_zodiac_db_path())
+    if _ZODIAC is not None
+    else None
+)
 
 
 def _find_cli(name: str) -> str | None:

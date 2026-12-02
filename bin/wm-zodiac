@@ -18,9 +18,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import math
+import os
 import re
+import sqlite3
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -610,18 +615,257 @@ class AshbyHomeostat:
 
 
 # ---------------------------------------------------------------------------
-# 7. Unified Alchemical Zodiacal Round Pipeline
+# 7. SQLite WAL State Store, SIM Engram Sync & Gan Ying v2 Causal Consumer
+# ---------------------------------------------------------------------------
+
+
+def default_zodiac_db_path() -> Path:
+    env = (os.environ.get("WM_ZODIAC_DB") or "").strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".local" / "share" / "whitemagic" / "zodiac_state.db"
+
+
+def sample_host_ashby_telemetry() -> AshbyTelemetry:
+    """Sample lightweight Linux host memory/load metrics for Ashby 4-chamber evaluation."""
+    ram_p = 0.20
+    try:
+        total_kb = avail_kb = 0
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    total_kb = int(line.split()[1])
+                elif line.startswith("MemAvailable:"):
+                    avail_kb = int(line.split()[1])
+                if total_kb and avail_kb:
+                    break
+        if total_kb > 0:
+            ram_p = _clamp01(1.0 - (avail_kb / total_kb))
+    except OSError:
+        pass
+    load_norm = 0.15
+    try:
+        load1 = os.getloadavg()[0]
+        cpus = max(1, os.cpu_count() or 1)
+        load_norm = _clamp01(load1 / (cpus * 1.5))
+    except OSError:
+        pass
+    return AshbyTelemetry(
+        ram_pressure=round(ram_p, 4),
+        thermal_stress=round(load_norm * 0.5, 4),
+        write_churn=round(load_norm * 0.3, 4),
+        context_utilization=0.20,
+    )
+
+
+class ZodiacStateStore:
+    """Durable SQLite WAL store for Agni stride, Engram O(1) table, and 0* Curiosity Wellspring."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path.expanduser()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=4000")
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS agni_state (
+                  id          INTEGER PRIMARY KEY CHECK (id = 1),
+                  step_count  INTEGER NOT NULL DEFAULT 0,
+                  base_gana   INTEGER NOT NULL DEFAULT 0,
+                  recent_json TEXT    NOT NULL DEFAULT '[]',
+                  updated_ms  INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS engram_anchors (
+                  prefix_hex  TEXT PRIMARY KEY,
+                  key_text    TEXT NOT NULL,
+                  gate        TEXT NOT NULL,
+                  gana_opcode INTEGER NOT NULL,
+                  sutra       TEXT NOT NULL,
+                  version     TEXT NOT NULL,
+                  cpr_ref     TEXT NOT NULL DEFAULT '',
+                  confidence  REAL NOT NULL DEFAULT 0.992,
+                  hits        INTEGER NOT NULL DEFAULT 0,
+                  source      TEXT NOT NULL DEFAULT 'default'
+                );
+                CREATE TABLE IF NOT EXISTS curiosity_sectors (
+                  sector_id       INTEGER PRIMARY KEY,
+                  address_json    TEXT NOT NULL,
+                  poincare_radius REAL NOT NULL,
+                  tension         REAL NOT NULL,
+                  subdivided      INTEGER NOT NULL,
+                  awakened_0star  INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS curiosity_probes (
+                  probe_id              TEXT PRIMARY KEY,
+                  address_json          TEXT NOT NULL,
+                  phase_shift_deg       REAL NOT NULL,
+                  epistemic_tension     REAL NOT NULL,
+                  unasked_question      TEXT NOT NULL,
+                  suggested_gana_opcode INTEGER NOT NULL,
+                  suggested_gate        TEXT NOT NULL,
+                  provenance            TEXT NOT NULL DEFAULT 'recalled',
+                  write_authority       INTEGER NOT NULL DEFAULT 0,
+                  status                TEXT NOT NULL DEFAULT 'open',
+                  resolved_cpr          TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+
+    def load_into(self, pipe: "ZodiacalRoundPipeline") -> None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT step_count, base_gana, recent_json FROM agni_state WHERE id = 1").fetchone()
+            if row is not None:
+                pipe.agni.step_count = int(row["step_count"])
+                pipe.agni.base_gana = int(row["base_gana"]) % 28
+                try:
+                    raw = json.loads(row["recent_json"] or "[]")
+                    pipe.agni._recent_keys = [(int(x[0]), str(x[1])) for x in raw if isinstance(x, list) and len(x) == 2]
+                except Exception:
+                    pass
+
+            for r in conn.execute("SELECT * FROM engram_anchors").fetchall():
+                pref = bytes.fromhex(str(r["prefix_hex"]))
+                pipe.engram._table[pref] = EngramAnchor(
+                    prefix_hex=str(r["prefix_hex"]),
+                    key=str(r["key_text"]),
+                    gate=str(r["gate"]),
+                    gana_opcode=int(r["gana_opcode"]) % 28,
+                    sutra=str(r["sutra"]),
+                    version=str(r["version"]),
+                    cpr_ref=str(r["cpr_ref"]),
+                    confidence=float(r["confidence"]),
+                    hits=int(r["hits"]),
+                )
+
+            sec_rows = conn.execute("SELECT * FROM curiosity_sectors ORDER BY sector_id ASC").fetchall()
+            if sec_rows:
+                pipe.curiosity.sectors = [
+                    NavamshaSector(
+                        sector_id=int(r["sector_id"]),
+                        address_9adic=json.loads(r["address_json"]),
+                        poincare_radius=float(r["poincare_radius"]),
+                        tension=float(r["tension"]),
+                        subdivided=bool(r["subdivided"]),
+                        awakened_0star=int(r["awakened_0star"]),
+                    )
+                    for r in sec_rows
+                ]
+            p_rows = conn.execute("SELECT * FROM curiosity_probes ORDER BY probe_id ASC").fetchall()
+            if p_rows:
+                pipe.curiosity.probes = [
+                    CuriosityProbe(
+                        probe_id=str(r["probe_id"]),
+                        address_9adic=json.loads(r["address_json"]),
+                        soliton_phase_shift_deg=float(r["phase_shift_deg"]),
+                        epistemic_tension=float(r["epistemic_tension"]),
+                        unasked_question=str(r["unasked_question"]),
+                        suggested_gana_opcode=int(r["suggested_gana_opcode"]),
+                        suggested_gate=str(r["suggested_gate"]),
+                        provenance=str(r["provenance"]),
+                        write_authority=False,
+                        status=str(r["status"]),
+                        resolved_cpr=str(r["resolved_cpr"]),
+                    )
+                    for r in p_rows
+                ]
+
+    def save_from(self, pipe: "ZodiacalRoundPipeline") -> None:
+        now_ms = int(time.time() * 1000)
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO agni_state(id, step_count, base_gana, recent_json, updated_ms) VALUES(1,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET step_count=excluded.step_count, base_gana=excluded.base_gana, "
+                "recent_json=excluded.recent_json, updated_ms=excluded.updated_ms",
+                (
+                    pipe.agni.step_count,
+                    pipe.agni.base_gana,
+                    json.dumps([[g, t] for g, t in pipe.agni._recent_keys[-16:]]),
+                    now_ms,
+                ),
+            )
+            for a in pipe.engram._table.values():
+                conn.execute(
+                    "INSERT INTO engram_anchors(prefix_hex,key_text,gate,gana_opcode,sutra,version,cpr_ref,confidence,hits) "
+                    "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(prefix_hex) DO UPDATE SET "
+                    "key_text=excluded.key_text, gate=excluded.gate, gana_opcode=excluded.gana_opcode, "
+                    "sutra=excluded.sutra, version=excluded.version, cpr_ref=excluded.cpr_ref, hits=excluded.hits",
+                    (a.prefix_hex, a.key, a.gate, a.gana_opcode, a.sutra, a.version, a.cpr_ref, a.confidence, a.hits),
+                )
+            for s in pipe.curiosity.sectors:
+                conn.execute(
+                    "INSERT INTO curiosity_sectors(sector_id,address_json,poincare_radius,tension,subdivided,awakened_0star) "
+                    "VALUES(?,?,?,?,?,?) ON CONFLICT(sector_id) DO UPDATE SET "
+                    "poincare_radius=excluded.poincare_radius, tension=excluded.tension, "
+                    "subdivided=excluded.subdivided, awakened_0star=excluded.awakened_0star",
+                    (s.sector_id, json.dumps(s.address_9adic), s.poincare_radius, s.tension, int(s.subdivided), s.awakened_0star),
+                )
+            for p in pipe.curiosity.probes:
+                conn.execute(
+                    "INSERT INTO curiosity_probes(probe_id,address_json,phase_shift_deg,epistemic_tension,unasked_question,"
+                    "suggested_gana_opcode,suggested_gate,provenance,write_authority,status,resolved_cpr) "
+                    "VALUES(?,?,?,?,?,?,?,?,0,?,?) ON CONFLICT(probe_id) DO UPDATE SET "
+                    "status=excluded.status, resolved_cpr=excluded.resolved_cpr",
+                    (
+                        p.probe_id,
+                        json.dumps(p.address_9adic),
+                        p.soliton_phase_shift_deg,
+                        p.epistemic_tension,
+                        p.unasked_question,
+                        p.suggested_gana_opcode,
+                        p.suggested_gate,
+                        p.provenance,
+                        p.status,
+                        p.resolved_cpr,
+                    ),
+                )
+
+
+def _load_ganying_module():
+    sib = Path(__file__).resolve().parent / "wm-ganying"
+    if not sib.is_file():
+        return None
+    if "wm_ganying_zodiac_bridge" in sys.modules:
+        return sys.modules["wm_ganying_zodiac_bridge"]
+    loader = importlib.machinery.SourceFileLoader("wm_ganying_zodiac_bridge", str(sib))
+    spec = importlib.util.spec_from_loader("wm_ganying_zodiac_bridge", loader)
+    if spec is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["wm_ganying_zodiac_bridge"] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# 8. Unified Alchemical Zodiacal Round Pipeline
 # ---------------------------------------------------------------------------
 
 
 class ZodiacalRoundPipeline:
     """Composes Gen 1-4 bridges into one deterministic Unification Plane step."""
 
-    def __init__(self, version: str = "unify-v1") -> None:
+    def __init__(self, version: str = "unify-v1", db_path: Path | None = None) -> None:
         self.agni = AgniStrideScheduler()
         self.engram = EngramPrefixTable(version=version, preload_defaults=True)
         self.curiosity = CuriosityWellspring()
         self.homeostat = AshbyHomeostat()
+        self.store = ZodiacStateStore(db_path) if db_path is not None else None
+        if self.store is not None:
+            self.store.load_into(self)
+
+    def save(self) -> None:
+        if self.store is not None:
+            self.store.save_from(self)
 
     def step(
         self,
@@ -651,6 +895,7 @@ class ZodiacalRoundPipeline:
             gana_opcode=active_gana,
             tension_boost=tension_boost + (0.15 if not engram_res["hit"] else 0.0),
         )
+        self.save()
 
         return {
             "ok": True,
@@ -673,11 +918,148 @@ class ZodiacalRoundPipeline:
             "curiosity": curiosity_res,
         }
 
+    def sync_engram_from_sim(self, sim_ledger: Path | None = None) -> dict[str, Any]:
+        """Seed O(1) Engram prefix anchors from live SIM ledger problem groups & lessons."""
+        ledger = sim_ledger or (Path.home() / ".local" / "share" / "whitemagic" / "sim_ledger.jsonl")
+        synced = 0
+        if ledger.is_file():
+            for raw in ledger.read_text(encoding="utf-8", errors="ignore").splitlines():
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except Exception:
+                    continue
+                if rec.get("event") != "experiment":
+                    continue
+                grp = str(rec.get("problem_group") or "").strip()
+                dom = str(rec.get("domain") or "").strip()
+                if not grp:
+                    continue
+                h = int(hashlib.sha256(grp.encode("utf-8")).hexdigest()[:4], 16)
+                gate = ALCHEMICAL_GATES[h % 12]
+                gana_op = h % 28
+                self.engram.register(grp, gate=gate.gate, gana_opcode=gana_op, sutra=gate.sutra)
+                synced += 1
+                if dom:
+                    self.engram.register(f"{dom}/{grp}", gate=gate.gate, gana_opcode=gana_op, sutra=gate.sutra)
+        self.save()
+        return {
+            "ok": True,
+            "ledger": str(ledger),
+            "sim_groups_synced": synced,
+            "total_engram_anchors": self.engram.size(),
+            "version": self.engram.version,
+        }
+
+    def watch_ganying(
+        self,
+        *,
+        bus_db: Path | None = None,
+        bus_sock: Path | None = None,
+        consumer: str = "wm-zodiac",
+        limit: int = 25,
+        emit_back: bool = True,
+    ) -> dict[str, Any]:
+        """Consume unread Gan Ying v2 events, advance Agni/Curiosity, and emit hop+1 causal probes."""
+        gy = _load_ganying_module()
+        if gy is None:
+            return {"ok": False, "error": "wm_ganying_missing"}
+        bus = gy.GanYingBus(db_path=bus_db, sock_path=bus_sock)
+        tail = bus.tail(topic="*", consumer=consumer, limit=limit, advance_cursor=True)
+        events = tail.get("events") or []
+        processed = 0
+        probes_emitted = 0
+        causal_emits: list[dict[str, Any]] = []
+        host_telem = sample_host_ashby_telemetry()
+
+        for ev in events:
+            if str(ev.get("src") or "") == "wm-zodiac":
+                continue
+            hop = int(ev.get("hop") or 0)
+            if hop >= 3:
+                continue
+            topic = str(ev.get("topic") or "")
+            msg = str(ev.get("msg") or "")
+            intent = f"{topic} {msg}".strip()
+            low = intent.lower()
+            anomaly = any(k in low for k in ("fail", "veto", "error", "reverted", "drop", "pour_warn"))
+            boost = 0.35 if anomaly else 0.05
+            res = self.step(intent=intent, telemetry=host_telem, tension_boost=boost)
+            processed += 1
+            probe = res["curiosity"].get("probe_emitted")
+            if probe is not None:
+                probes_emitted += 1
+                if emit_back:
+                    em = bus.emit(
+                        topic="zodiac.probe",
+                        src="wm-zodiac",
+                        msg=f"{probe['probe_id']} gate={probe['suggested_gate']} q={probe['unasked_question'][:140]}",
+                        sutra="生",
+                        prov="recalled",
+                        hop=hop + 1,
+                        parent=int(ev["seq"]),
+                        truncate=True,
+                    )
+                    causal_emits.append({"parent_seq": int(ev["seq"]), "hop": hop + 1, "emit": em})
+
+        bus.close()
+        return {
+            "ok": True,
+            "consumer": consumer,
+            "last_seq": tail.get("last_seq", 0),
+            "events_seen": len(events),
+            "processed": processed,
+            "probes_emitted": probes_emitted,
+            "causal_emits": causal_emits,
+        }
+
+    def status(self) -> dict[str, Any]:
+        host_telem = sample_host_ashby_telemetry()
+        homeo = self.homeostat.evaluate(host_telem)
+        cur_gate = ALCHEMICAL_GATES[(self.agni.step_count * 7) % 12]
+        cur_angle = round((self.agni.step_count * AGNI_STRIDE_DEG) % 360.0, 4)
+        total_hits = sum(a.hits for a in self.engram._table.values())
+        open_probes = [asdict(p) for p in self.curiosity.probes if p.status == "open"]
+        return {
+            "ok": True,
+            "db": str(self.store.db_path) if self.store else None,
+            "agni": {
+                "step": self.agni.step_count,
+                "angle_deg": cur_angle,
+                "gate": cur_gate.gate,
+                "seat": cur_gate.seat,
+                "sutra": cur_gate.sutra,
+                "wu_xing": cur_gate.wu_xing,
+            },
+            "engram": {
+                "version": self.engram.version,
+                "anchors": self.engram.size(),
+                "total_hits": total_hits,
+            },
+            "curiosity": {
+                "total_cells": len(self.curiosity.sectors),
+                "total_probes": len(self.curiosity.probes),
+                "open_probes_count": len(open_probes),
+                "open_probes": open_probes[-5:],
+            },
+            "homeostasis": homeo,
+        }
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="wm-zodiac", description="Alchemical Zodiacal Unification Primitives (Gen 1-4)")
+    ap.add_argument("--db", default="", help="Override SQLite zodiac_state.db path")
     sub = ap.add_subparsers(dest="command", required=True)
     sub.add_parser("gates", help="List the 12 Alchemical Zodiacal Gates")
+    sub.add_parser("status", help="Show persistent Agni/Engram/Curiosity/Ashby status")
+    p_sync = sub.add_parser("sync-engram", help="Seed O(1) Engram anchors from SIM ledger")
+    p_sync.add_argument("--sim-ledger", default="", help="Optional SIM ledger JSONL override")
+    p_watch = sub.add_parser("watch-ganying", help="Consume unread Gan Ying v2 frames and emit hop+1 probes")
+    p_watch.add_argument("--bus-db", default="", help="Optional ganying_v2.db override")
+    p_watch.add_argument("--limit", type=int, default=25)
+    p_watch.add_argument("--no-emit", action="store_true")
     p_step = sub.add_parser("step", help="Execute one Alchemical Zodiacal Round pipeline step")
     p_step.add_argument("--intent", required=True)
     p_step.add_argument("--ctx-util", type=float, default=0.20)
@@ -689,8 +1071,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "gates":
         print(json.dumps([asdict(g) for g in ALCHEMICAL_GATES], ensure_ascii=False))
         return 0
+    db_p = Path(args.db) if args.db else default_zodiac_db_path()
+    pipe = ZodiacalRoundPipeline(db_path=db_p)
+    if args.command == "status":
+        print(json.dumps(pipe.status(), ensure_ascii=False))
+        return 0
+    if args.command == "sync-engram":
+        sim_p = Path(args.sim_ledger) if args.sim_ledger else None
+        print(json.dumps(pipe.sync_engram_from_sim(sim_p), ensure_ascii=False))
+        return 0
+    if args.command == "watch-ganying":
+        bus_p = Path(args.bus_db) if args.bus_db else None
+        res = pipe.watch_ganying(bus_db=bus_p, limit=args.limit, emit_back=not args.no_emit)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     if args.command == "step":
-        pipe = ZodiacalRoundPipeline()
         out = pipe.step(
             intent=args.intent,
             telemetry=AshbyTelemetry(

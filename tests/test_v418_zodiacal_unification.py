@@ -190,9 +190,77 @@ def test_zodiacal_round_pipeline_e2e_and_cli():
 
     # CLI smoke test
     proc = subprocess.run(
-        [sys.executable, str(ZODIAC_BIN), "step", "--intent", "kvm-exec"],
+        [sys.executable, str(ZODIAC_BIN), "--db", str(Path("/tmp/wm_zodiac_cli_smoke.db")), "step", "--intent", "kvm-exec"],
         capture_output=True,
         text=True,
         check=True,
     )
     assert '"ok": true' in proc.stdout
+
+
+def test_stateful_sqlite_persistence_sim_sync_and_causal_ganying_watch(tmp_path: Path):
+    z = _load_zodiac()
+    zdb = tmp_path / "zodiac.db"
+    sim_ledger = tmp_path / "sim_ledger.jsonl"
+    sim_ledger.write_text(
+        '{"event":"experiment","problem_group":"kvm-vsock-egress","domain":"mandala","status":"kept"}\n'
+        '{"event":"experiment","problem_group":"ganying-wal-contention","domain":"unify","status":"kept"}\n',
+        encoding="utf-8",
+    )
+
+    p1 = z.ZodiacalRoundPipeline(db_path=zdb)
+    sres = p1.sync_engram_from_sim(sim_ledger)
+    assert sres["ok"] is True
+    assert sres["sim_groups_synced"] == 2
+    assert p1.engram.lookup("kvm-vsock-egress")["hit"] is True
+    p1.step(intent="kvm-vsock-egress", tension_boost=0.70)
+    prev_step = p1.agni.step_count
+    prev_probes = len(p1.curiosity.probes)
+    assert prev_probes >= 1
+
+    # Reload from SQLite WAL in fresh pipeline instance
+    p2 = z.ZodiacalRoundPipeline(db_path=zdb)
+    assert p2.agni.step_count == prev_step
+    assert len(p2.curiosity.probes) == prev_probes
+    assert p2.engram.lookup("ganying-wal-contention")["hit"] is True
+
+    # Causal Gan Ying v2 watch: consume anomaly -> emit hop=1 parent=seq probe -> ignore self on 2nd watch
+    gy = z._load_ganying_module()
+    assert gy is not None
+    bus_db = tmp_path / "ganying.db"
+    bus_sock = tmp_path / "none.sock"
+    bus = gy.GanYingBus(db_path=bus_db, sock_path=bus_sock)
+    e1 = bus.emit(topic="verify", src="mandala-ctl", msg="kvm fail anomaly detected", sutra="證")
+    e2 = bus.emit(topic="verify", src="mandala-ctl", msg="second fail anomaly detected", sutra="證")
+    assert e1["ok"] and e2["ok"]
+    bus.close()
+
+    w1 = p2.watch_ganying(bus_db=bus_db, bus_sock=bus_sock, limit=10, emit_back=True)
+    assert w1["ok"] is True
+    assert w1["processed"] == 2
+    # Verify any emitted causal frames carry hop=1 and valid parent seq
+    for ce in w1["causal_emits"]:
+        assert ce["hop"] == 1
+        assert ce["parent_seq"] in (e1["seq"], e2["seq"])
+        assert ce["emit"]["ok"] is True
+        assert ce["emit"]["frame"]["hop"] == 1
+        assert ce["emit"]["frame"]["parent"] == ce["parent_seq"]
+
+    # Second watch skips self-emitted wm-zodiac frames (no self-loop!)
+    w2 = p2.watch_ganying(bus_db=bus_db, bus_sock=bus_sock, limit=10, emit_back=True)
+    assert w2["ok"] is True
+    assert w2["processed"] == 0
+    assert w2["causal_emits"] == []
+
+
+def test_ganying_ashby_host_scope_isolated_from_ide_vitals(monkeypatch):
+    z = _load_zodiac()
+    gy = z._load_ganying_module()
+    assert gy is not None
+    monkeypatch.delenv("WM_LAKSHMI_VITALS", raising=False)
+    monkeypatch.delenv("AGY_CONVERSATION_ID", raising=False)
+    monkeypatch.delenv("WM_CONVERSATION_ID", raising=False)
+    regime, meta = gy.read_lakshmi_regime(vitals_path=None)
+    assert regime in ("nominal", "conserving", "stressed", "critical")
+    assert meta.get("scope") == "host"
+

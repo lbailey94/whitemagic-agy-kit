@@ -112,6 +112,30 @@ def cmd_log(args):
     append_entry(entry)
     extra = f" priority={priority_score}" if priority_score is not None else ""
     print(f"Logged {entry['id']} [{entry['domain']}/{entry['problem_group']}] status={entry['status']}{extra}")
+    # Best-effort Gan Ying v2 resonance emit (fire-and-forget, skipped in tests)
+    if os.environ.get("WM_GANYING_DISABLE") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
+        gy_bin = Path.home() / ".local" / "bin" / "wm-ganying"
+        if not gy_bin.is_file():
+            gy_bin = Path(__file__).resolve().parent / "wm-ganying"
+        if gy_bin.is_file():
+            try:
+                st_slug = re.sub(r"[^a-z0-9_-]", "", str(entry["status"]).lower())[:16] or "log"
+                subprocess.Popen(
+                    [
+                        str(gy_bin), "emit",
+                        "--topic", f"sim.{st_slug}",
+                        "--src", "wm-sim",
+                        "--sutra", "鏡",
+                        "--prov", "computed",
+                        "--truncate",
+                        "--msg", f"{entry['id']} [{entry['domain']}/{entry['problem_group']}] {str(entry['target'])[:90]}",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
 
 
 def _print_sim_items(entries, total_matched, limit, as_json=False):
