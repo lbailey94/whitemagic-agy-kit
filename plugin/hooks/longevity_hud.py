@@ -356,6 +356,8 @@ def main():
         try:
             _write_json_atomic(handoff_dir / f"vitals_{san_id}.json", vitals)
             _write_json_atomic(handoff_dir / "vitals.json", vitals)
+            from stop_telemetry import gc_stale_vitals
+            gc_stale_vitals(handoff_dir, active_conv_id=conv_id, now_epoch=float(now_epoch))
         except Exception:
             pass
 

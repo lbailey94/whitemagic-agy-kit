@@ -27,6 +27,105 @@ HANDOFF_CACHE_DIR = Path(
     os.environ.get("WM_HANDOFF_CACHE_DIR") or str(Path.home() / ".cache" / "wm-handoff")
 )
 _CONV_ID_SANITIZE_RE = re.compile(r"[^a-zA-Z0-9_-]")
+DEFAULT_VITALS_TTL_SECS = 86_400
+VITALS_GC_INTERVAL_SECS = 300
+VITALS_GC_MAX_ENTRIES = 512
+VITALS_GC_MAX_DELETES = 128
+
+
+def resolve_vitals_ttl_secs() -> int | None:
+    raw = os.environ.get("WM_VITALS_TTL_SECS", "").strip()
+    if not raw:
+        return DEFAULT_VITALS_TTL_SECS
+    if raw.lower() in ("0", "off", "false"):
+        return None
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return DEFAULT_VITALS_TTL_SECS
+
+
+def gc_stale_vitals(
+    cache_dir: Path,
+    active_conv_id: str | None = None,
+    *,
+    now_epoch: float | None = None,
+    ttl_secs: int | None = None,
+    rate_limit_secs: int = VITALS_GC_INTERVAL_SECS,
+) -> int:
+    """Bounded, fail-safe TTL GC for stale per-conv vitals_<cid>.json files."""
+    eff_ttl = resolve_vitals_ttl_secs() if ttl_secs is None else ttl_secs
+    if not eff_ttl or eff_ttl <= 0 or not cache_dir.is_dir():
+        return 0
+    now = float(time.time() if now_epoch is None else now_epoch)
+    stamp = cache_dir / ".vitals_gc_stamp"
+    if rate_limit_secs > 0:
+        try:
+            prev_ts = float(stamp.read_text(encoding="utf-8").strip() or 0)
+            if prev_ts <= 0:
+                prev_ts = stamp.stat().st_mtime
+            if (now - prev_ts) < rate_limit_secs and prev_ts <= now:
+                return 0
+        except (FileNotFoundError, ValueError, OSError):
+            pass
+        try:
+            tmp_s = cache_dir / f".vitals_gc_stamp.tmp.{os.getpid()}"
+            tmp_s.write_text(f"{int(now)}\n", encoding="utf-8")
+            os.replace(tmp_s, stamp)
+        except OSError:
+            pass
+
+    active_san = _CONV_ID_SANITIZE_RE.sub("", str(active_conv_id or ""))[:20] if active_conv_id else ""
+    active_fname = f"vitals_{active_san}.json" if active_san else ""
+    inspected = 0
+    removed = 0
+    try:
+        it = os.scandir(cache_dir)
+    except OSError:
+        return 0
+    with it:
+        for ent in it:
+            if inspected >= VITALS_GC_MAX_ENTRIES or removed >= VITALS_GC_MAX_DELETES:
+                break
+            inspected += 1
+            fname = ent.name
+            if not (fname.startswith("vitals_") and fname.endswith(".json") and len(fname) > len("vitals_.json")):
+                continue
+            if active_fname and fname == active_fname:
+                continue
+            try:
+                if not ent.is_file(follow_symlinks=False):
+                    continue
+                raw = Path(ent.path).read_text(encoding="utf-8", errors="replace")
+            except (FileNotFoundError, OSError):
+                continue
+            ts_val: float | None = None
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    if active_san:
+                        fcid = str(data.get("conv_id") or data.get("conversation_id") or "")
+                        if fcid and (_CONV_ID_SANITIZE_RE.sub("", fcid)[:20] == active_san):
+                            continue
+                    raw_ts = data.get("ts_epoch")
+                    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+                        ts_val = float(raw_ts)
+            except Exception:
+                ts_val = None
+            if ts_val is None:
+                try:
+                    ts_val = ent.stat(follow_symlinks=False).st_mtime
+                except (FileNotFoundError, OSError):
+                    continue
+            if ts_val > 0 and (now - ts_val) >= eff_ttl:
+                try:
+                    os.unlink(ent.path)
+                    removed += 1
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    continue
+    return removed
 
 
 def _detect_surface(transcript_path: str) -> str:
@@ -115,6 +214,10 @@ def _write_vitals(
     }
     _write_json_atomic(cache_dir / f"vitals_{san}.json", vitals)
     _write_json_atomic(cache_dir / "vitals.json", vitals)
+    try:
+        gc_stale_vitals(cache_dir, active_conv_id=raw_conv, now_epoch=now)
+    except Exception:
+        pass
 
 
 def summarize_tail(transcript_path):

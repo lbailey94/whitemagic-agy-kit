@@ -688,6 +688,288 @@ elif cmd == "export":
             self.assertEqual(receipt["missing_paths"], ["missing/does-not-exist.ts"])
             self.assertEqual(receipt["receipt_sha256"], mod.sha256_canonical(receipt["hashes"]))
 
+    def test_10_hybrid_fast_fail_on_missing_slice_skips_llm_judge(self) -> None:
+        mod = _load_duel_module()
+        with tempfile.TemporaryDirectory(prefix="v417-fastfail-") as tmp:
+            td = Path(tmp)
+            repo = td / "repo"
+            _make_git_repo(repo)
+            adv = td / "adv.md"
+            adv.write_text(
+                "## Claims\n"
+                "1. **C1:** Bug in `missing/nonexistent.ts:10-20` leaks secrets.\n",
+                encoding="utf-8",
+            )
+            sentinel = td / "llm_called.txt"
+            judge_cmd = (
+                f"python3 -c 'from pathlib import Path; Path({str(sentinel)!r}).write_text(\"called\"); "
+                "print(\"{\\\"overall_verdict\\\":\\\"SURVIVES\\\"}\")'"
+            )
+            out_dir = td / "out"
+            stdout_buf = io.StringIO()
+            with mock.patch("sys.stdout", stdout_buf):
+                rc = mod.main(
+                    [
+                        "--advisory",
+                        str(adv),
+                        "--repo",
+                        str(repo),
+                        "--output-dir",
+                        str(out_dir),
+                        "--judge-mode",
+                        "hybrid",
+                        "--judge-cmd",
+                        judge_cmd,
+                        "--dry-run",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertFalse(sentinel.exists(), "Hybrid fast-fail must skip LLM judge on missing slices")
+            summary = json.loads(stdout_buf.getvalue())
+            self.assertTrue(summary["fast_fail_triggered"])
+            self.assertIsNone(summary["llm_score"])
+            self.assertLessEqual(summary["fused_score"], 0.35)
+            self.assertEqual(summary["verdict"], "NEEDS_STRENGTHENING")
+
+            receipt = json.loads((out_dir / "violet_duel_receipt.json").read_text(encoding="utf-8"))
+            self.assertTrue(receipt["fast_fail_triggered"])
+            self.assertEqual(receipt["receipt_sha256"], mod.sha256_canonical(receipt["hashes"]))
+
+    def test_11_hybrid_score_fusion_and_disagreement_in_receipt(self) -> None:
+        mod = _load_duel_module()
+        with tempfile.TemporaryDirectory(prefix="v417-fusion-") as tmp:
+            td = Path(tmp)
+            repo = td / "repo"
+            _make_git_repo(repo)
+            adv = td / "adv.md"
+            adv.write_text(
+                "## Claims\n"
+                "1. **C1:** `POST /change-password` at `src/routes.ts:9-14` calls `createSession`.\n",
+                encoding="utf-8",
+            )
+            mock_json = td / "mock.json"
+            mock_json.write_text(
+                json.dumps(
+                    {
+                        "skeptic": {
+                            "role": "skeptic",
+                            "overall_assessment": "SURVIVES",
+                            "summary": "Valid",
+                            "claims": [
+                                {
+                                    "claim_id": "C1",
+                                    "stance": "SURVIVED",
+                                    "argument": "Confirmed at src/routes.ts:9-14",
+                                    "evidence_refs": ["src/routes.ts:9-14"],
+                                    "http_endpoints": ["POST /change-password"],
+                                    "symbols": ["createSession"],
+                                }
+                            ],
+                            "hardening_recommendations": [],
+                        },
+                        "red": {
+                            "role": "red",
+                            "overall_assessment": "SURVIVES",
+                            "summary": "Valid",
+                            "claims": [
+                                {
+                                    "claim_id": "C1",
+                                    "stance": "SURVIVED",
+                                    "argument": "Confirmed at src/routes.ts:9-14",
+                                    "evidence_refs": ["src/routes.ts:9-14"],
+                                    "http_endpoints": ["POST /change-password"],
+                                    "symbols": ["createSession"],
+                                }
+                            ],
+                            "hardening_recommendations": [],
+                        },
+                        "judge": {
+                            "overall_verdict": "FALSIFIED",
+                            "score": 0.1,
+                            "claims": [
+                                {
+                                    "claim_id": "C1",
+                                    "verdict": "FALSIFIED",
+                                    "source_verification": "Semantic check: sessionMiddleware blocks unauthenticated callers",
+                                }
+                            ],
+                            "hardening_recommendations": ["Verify auth middleware preconditions"],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = td / "out"
+            rc = mod.main(
+                [
+                    "--advisory",
+                    str(adv),
+                    "--repo",
+                    str(repo),
+                    "--output-dir",
+                    str(out_dir),
+                    "--offline-mock",
+                    str(mock_json),
+                    "--judge-mode",
+                    "hybrid",
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            receipt = json.loads((out_dir / "violet_duel_receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["judge_mode"], "hybrid")
+            self.assertEqual(receipt["static_score"], 1.0)
+            self.assertEqual(receipt["llm_score"], 0.1)
+            # 0.5*1.0 + 0.5*0.1 - 0.05*2 disagreements (overall + C1) = 0.45
+            self.assertEqual(receipt["fused_score"], 0.45)
+            self.assertEqual(receipt["disagreements_count"], 2)
+            self.assertEqual(receipt["verdict"], "FALSIFIED")
+            self.assertEqual(receipt["receipt_sha256"], mod.sha256_canonical(receipt["hashes"]))
+
+            report_txt = (out_dir / "VIOLET_DUEL_REPORT.md").read_text(encoding="utf-8")
+            self.assertIn("Static vs LLM Judge Disagreements", report_txt)
+            self.assertIn("fused=0.45", report_txt)
+
+    def test_12_llm_only_judge_mode(self) -> None:
+        mod = _load_duel_module()
+        with tempfile.TemporaryDirectory(prefix="v417-llm-") as tmp:
+            td = Path(tmp)
+            repo = td / "repo"
+            _make_git_repo(repo)
+            adv = td / "adv.md"
+            adv.write_text(
+                "## Claims\n"
+                "1. **C1:** `POST /change-password` at `src/routes.ts:9-14` calls `createSession`.\n",
+                encoding="utf-8",
+            )
+            judge_cmd = (
+                "python3 -c 'import json,sys; json.load(sys.stdin); "
+                "print(json.dumps({\"overall_verdict\":\"SURVIVES\",\"score\":0.92,"
+                "\"claims\":[{\"claim_id\":\"C1\",\"verdict\":\"SURVIVED\"}],"
+                "\"hardening_recommendations\":[\"From LLM judge\"]}))'"
+            )
+            out_dir = td / "out"
+            rc = mod.main(
+                [
+                    "--advisory",
+                    str(adv),
+                    "--repo",
+                    str(repo),
+                    "--output-dir",
+                    str(out_dir),
+                    "--dry-run",
+                    "--judge-mode",
+                    "llm",
+                    "--judge-cmd",
+                    judge_cmd,
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            receipt = json.loads((out_dir / "violet_duel_receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["judge_mode"], "llm")
+            self.assertIsNone(receipt["static_score"])
+            self.assertEqual(receipt["llm_score"], 0.92)
+            self.assertEqual(receipt["fused_score"], 0.92)
+            self.assertEqual(receipt["verdict"], "SURVIVES")
+            self.assertEqual(receipt["receipt_sha256"], mod.sha256_canonical(receipt["hashes"]))
+
+    def test_13_citadel_policy_audit_markdown_and_yaml(self) -> None:
+        mod = _load_duel_module()
+        with tempfile.TemporaryDirectory(prefix="v417-citadel-") as tmp:
+            td = Path(tmp)
+            repo = td / "repo"
+            _make_git_repo(repo)
+            (repo / "hooks").mkdir(parents=True)
+            (repo / "hooks" / "guard.py").write_text("def check_policy():\n    return True\n", encoding="utf-8")
+
+            # 1. Markdown policy with contradiction, numeric conflict, ungrounded path/symbol, and enforcement gap
+            bad_md = td / "AGENTS.md"
+            bad_md.write_text(
+                "# Bad Citadel Policy\n\n"
+                "## Rules\n"
+                "- NEVER use `legacy_eval` in tool calls; enforced by `hooks/guard.py` (`check_policy()`).\n"
+                "- ALWAYS use `legacy_eval` in tool calls; enforced by `hooks/guard.py`.\n"
+                "- Context limit MUST have ctx <= 80k (`hooks/guard.py`).\n"
+                "- Context limit MUST have ctx >= 150k (`hooks/guard.py`).\n"
+                "- MUST verify via `hooks/missing_hook.py` and `src/routes.ts` (`ghostSymbol()`).\n"
+                "- NEVER write secrets to disk.\n",
+                encoding="utf-8",
+            )
+            out_bad = td / "out_bad"
+            rc_bad = mod.main(
+                [
+                    "--citadel-policy",
+                    str(bad_md),
+                    "--repo",
+                    str(repo),
+                    "--output-dir",
+                    str(out_bad),
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_bad, 0)
+            bad_rcpt = json.loads((out_bad / "citadel_audit_receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(bad_rcpt["schema"], "wm-citadel-audit-receipt/1.0")
+            self.assertEqual(bad_rcpt["verdict"], "FALSIFIED")
+            self.assertGreaterEqual(bad_rcpt["contradictions_count"], 2)
+            self.assertGreaterEqual(bad_rcpt["ungrounded_claims_count"], 2)
+            self.assertGreaterEqual(bad_rcpt["enforcement_gaps_count"], 1)
+            self.assertEqual(bad_rcpt["receipt_sha256"], mod.sha256_canonical(bad_rcpt["hashes"]))
+            self.assertTrue((out_bad / "CITADEL_AUDIT_REPORT.md").is_file())
+
+            # 2. Clean Citadel YAML spec using `citadel-audit` subcommand + hybrid judge
+            clean_yaml = td / "citadel.yaml"
+            clean_yaml.write_text(
+                "rules:\n"
+                "  - id: R_GUARD_1\n"
+                "    name: Enforce guard check\n"
+                "    effect: enforce\n"
+                "    target: [src/routes.ts]\n"
+                "    description: MUST run `check_policy()` in `hooks/guard.py` before deploy.\n"
+                "    hook: hooks/guard.py\n"
+                "  - id: R_GUARD_2\n"
+                "    name: Block dangerous eval\n"
+                "    effect: deny\n"
+                "    target: [unsafe_eval]\n"
+                "    description: NEVER allow `unsafe_eval`.\n"
+                "    enforced_by: hooks/guard.py\n",
+                encoding="utf-8",
+            )
+            out_good = td / "out_good"
+            judge_cmd = (
+                "python3 -c 'import json,sys; json.load(sys.stdin); "
+                "print(json.dumps({\"overall_verdict\":\"PASS\",\"score\":0.98,\"hardening_recommendations\":[]}))'"
+            )
+            rc_good = mod.main(
+                [
+                    "citadel-audit",
+                    "--policy",
+                    str(clean_yaml),
+                    "--repo",
+                    str(repo),
+                    "--output-dir",
+                    str(out_good),
+                    "--judge-mode",
+                    "hybrid",
+                    "--judge-cmd",
+                    judge_cmd,
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_good, 0)
+            good_rcpt = json.loads((out_good / "citadel_audit_receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(good_rcpt["format"], "yaml")
+            self.assertEqual(good_rcpt["verdict"], "PASS")
+            self.assertEqual(good_rcpt["contradictions_count"], 0)
+            self.assertEqual(good_rcpt["ungrounded_claims_count"], 0)
+            self.assertEqual(good_rcpt["enforcement_gaps_count"], 0)
+            self.assertEqual(good_rcpt["static_score"], 1.0)
+            self.assertEqual(good_rcpt["llm_score"], 0.98)
+            self.assertEqual(good_rcpt["fused_score"], 0.99)
+            self.assertEqual(good_rcpt["receipt_sha256"], mod.sha256_canonical(good_rcpt["hashes"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -412,6 +412,75 @@ class V415LakshmiWaterfallTests(unittest.TestCase):
             self.assertFalse(j_leg.get("waterfall_enabled"))
             self.assertEqual(j_leg["crystal_path"], str(cache_dir / "latest_conv_rst.md"))
 
+    def test_04_lakshmi_per_conv_vitals_ttl_gc_and_enoent_safety(self) -> None:
+        loader = SourceFileLoader("stop_telemetry_mod", str(KIT / "plugin" / "hooks" / "stop_telemetry.py"))
+        spec = importlib.util.spec_from_loader("stop_telemetry_mod", loader)
+        assert spec is not None
+        st_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(st_mod)
+
+        with tempfile.TemporaryDirectory(prefix="v417-vitals-gc-") as tmp:
+            td = Path(tmp)
+            now = 200_000.0
+            ttl = 86_400
+            active_cid = "active_conv_1234567890_extra"
+            active_san = st_mod._CONV_ID_SANITIZE_RE.sub("", active_cid)[:20]
+
+            # Global vitals.json (ancient) -> preserved
+            (td / "vitals.json").write_text(json.dumps({"ts_epoch": 100}), encoding="utf-8")
+            # Active session's own vitals_<san>.json (ancient) -> preserved
+            (td / f"vitals_{active_san}.json").write_text(
+                json.dumps({"ts_epoch": 100, "conv_id": active_cid}), encoding="utf-8"
+            )
+            # Fresh sibling (< TTL) -> preserved
+            (td / "vitals_fresh_tab.json").write_text(
+                json.dumps({"ts_epoch": int(now - 300), "conv_id": "fresh_tab"}), encoding="utf-8"
+            )
+            # Stale sibling (>= TTL) -> pruned
+            (td / "vitals_stale_tab.json").write_text(
+                json.dumps({"ts_epoch": int(now - ttl - 60), "conv_id": "stale_tab"}), encoding="utf-8"
+            )
+
+            removed = st_mod.gc_stale_vitals(td, active_conv_id=active_cid, now_epoch=now, ttl_secs=ttl)
+            self.assertEqual(removed, 1)
+            self.assertTrue((td / "vitals.json").is_file())
+            self.assertTrue((td / f"vitals_{active_san}.json").is_file())
+            self.assertTrue((td / "vitals_fresh_tab.json").is_file())
+            self.assertFalse((td / "vitals_stale_tab.json").exists())
+
+            # Rate-limited: second call within 300s skips GC
+            (td / "vitals_stale_2.json").write_text(json.dumps({"ts_epoch": 100}), encoding="utf-8")
+            self.assertEqual(
+                st_mod.gc_stale_vitals(td, active_conv_id=active_cid, now_epoch=now + 10, ttl_secs=ttl),
+                0,
+            )
+            self.assertTrue((td / "vitals_stale_2.json").is_file())
+
+            # After interval elapses (and honoring WM_VITALS_TTL_SECS=600 -> fresh_tab age 505<600 stays, stale_2 pruned)
+            with mock.patch.dict(os.environ, {"WM_VITALS_TTL_SECS": "700"}, clear=False):
+                self.assertEqual(
+                    st_mod.gc_stale_vitals(td, active_conv_id=active_cid, now_epoch=now + 305),
+                    1,
+                )
+            self.assertTrue((td / "vitals_fresh_tab.json").is_file())
+            self.assertFalse((td / "vitals_stale_2.json").exists())
+
+            # ENOENT race resilience: unlinking a file mid-iteration does not crash
+            race_p = td / "vitals_race_tab.json"
+            race_p.write_text(json.dumps({"ts_epoch": 100}), encoding="utf-8")
+            orig_unlink = os.unlink
+
+            def _racy_unlink(path):
+                orig_unlink(path)
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+
+            with mock.patch("os.unlink", side_effect=_racy_unlink):
+                rc_race = st_mod.gc_stale_vitals(
+                    td, active_conv_id=active_cid, now_epoch=now + 700, ttl_secs=60, rate_limit_secs=0
+                )
+            self.assertEqual(rc_race, 0)
+            self.assertFalse(race_p.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,9 +26,14 @@ type HmacSha256 = Hmac<Sha256>;
 const VERSION: &str = "4.9.0";
 const MAX_RECEIPT_BYTES: usize = 16_384;
 const MAX_CUA_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const DEFAULT_VITALS_TTL_SECS: u64 = 86_400;
+const VITALS_GC_INTERVAL_SECS: u64 = 300;
+const VITALS_GC_MAX_ENTRIES: usize = 512;
+const VITALS_GC_MAX_DELETES: usize = 128;
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static LAST_VITALS_GC_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn home_dir() -> PathBuf {
     env::var("HOME")
@@ -1132,6 +1137,123 @@ fn find_crystal_path_for_conv(conv_id: &str) -> Value {
     }
 }
 
+fn resolve_vitals_ttl_secs() -> Option<u64> {
+    match env::var("WM_VITALS_TTL_SECS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Some(DEFAULT_VITALS_TTL_SECS);
+            }
+            if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false") {
+                return None;
+            }
+            Some(trimmed.parse::<u64>().unwrap_or(DEFAULT_VITALS_TTL_SECS))
+        }
+        Err(_) => Some(DEFAULT_VITALS_TTL_SECS),
+    }
+}
+
+fn gc_stale_vitals_in_dir(
+    dir: &Path,
+    active_conv_id: Option<&str>,
+    now_epoch: u64,
+    ttl_secs: u64,
+) -> usize {
+    if ttl_secs == 0 {
+        return 0;
+    }
+    let active_san = active_conv_id
+        .map(sanitize_conv_id)
+        .filter(|s| !s.is_empty());
+    let active_fname = active_san.as_ref().map(|s| format!("vitals_{s}.json"));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut inspected = 0usize;
+    let mut removed = 0usize;
+    for ent in entries.flatten() {
+        if inspected >= VITALS_GC_MAX_ENTRIES || removed >= VITALS_GC_MAX_DELETES {
+            break;
+        }
+        inspected += 1;
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("vitals_")
+            || !fname.ends_with(".json")
+            || fname.len() <= "vitals_.json".len()
+        {
+            continue;
+        }
+        if active_fname.as_deref() == Some(fname) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let parsed: Option<Value> = serde_json::from_str(&raw).ok();
+        if let (Some(a_san), Some(v)) = (active_san.as_deref(), parsed.as_ref()) {
+            let f_san = v
+                .get("conv_id")
+                .or_else(|| v.get("conversation_id"))
+                .and_then(|x| x.as_str())
+                .map(sanitize_conv_id)
+                .unwrap_or_default();
+            if !f_san.is_empty() && f_san == a_san {
+                continue;
+            }
+        }
+        let ts_opt = parsed.as_ref().and_then(|v| {
+            v.get("ts_epoch")
+                .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64)))
+        });
+        let age = if let Some(ts) = ts_opt.filter(|&t| t > 0) {
+            now_epoch.saturating_sub(ts)
+        } else if let Some(mt) = fs::metadata(&p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .filter(|&t| t > 0)
+        {
+            now_epoch.saturating_sub(mt)
+        } else {
+            continue;
+        };
+        if age >= ttl_secs && fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn maybe_gc_stale_vitals_with_gate(
+    dir: &Path,
+    active_conv_id: Option<&str>,
+    now_epoch: u64,
+    ttl_secs: u64,
+    gate: &AtomicU64,
+) -> usize {
+    let last = gate.load(Ordering::Relaxed);
+    if last != 0 && now_epoch.saturating_sub(last) < VITALS_GC_INTERVAL_SECS {
+        return 0;
+    }
+    if gate
+        .compare_exchange(last, now_epoch.max(1), Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return 0;
+    }
+    gc_stale_vitals_in_dir(dir, active_conv_id, now_epoch, ttl_secs)
+}
+
 fn maybe_write_vitals_file_at(path: &Path, vitals: &Value, write_lock: &Mutex<()>) {
     let _g = write_lock.lock();
     let stale = match fs::metadata(path).and_then(|m| m.modified()) {
@@ -1262,14 +1384,23 @@ fn build_vitals_payload(shared: &AppShared, conv_filter: Option<&str>) -> Value 
         })
     };
 
-    if let Some(cid) = vitals
-        .get("conv_id")
-        .and_then(|x| x.as_str())
+    let active_conv_raw = vitals.get("conv_id").and_then(|x| x.as_str());
+    if let Some(cid) = active_conv_raw
         .map(sanitize_conv_id)
         .filter(|s| !s.is_empty())
     {
         let per_conv = handoff_cache_dir().join(format!("vitals_{cid}.json"));
         maybe_write_vitals_file_at(&per_conv, &vitals, &shared.vitals_write_lock);
+    }
+
+    if let Some(ttl_secs) = resolve_vitals_ttl_secs() {
+        maybe_gc_stale_vitals_with_gate(
+            &handoff_cache_dir(),
+            active_conv_raw,
+            now_ts as u64,
+            ttl_secs,
+            &LAST_VITALS_GC_EPOCH,
+        );
     }
 
     if conv_filter.is_none() {
@@ -2375,5 +2506,34 @@ mod tests {
         let tools = wm["tools"].as_array().unwrap();
         assert!(tools.iter().any(|t| t["name"] == "wm_sidecar_vitals" && t["path"] == "/api/vitals"));
         assert!(tools.iter().any(|t| t["name"] == "wm_sidecar_army_status" && t["path"] == "/api/army"));
+    }
+
+    #[test]
+    fn test_sidecar_vitals_ttl_gc_preserves_active_fresh_global_and_rate_limits() {
+        let dir = env::temp_dir().join(format!("wm_sidecar_gc_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = 300_000u64;
+        let ttl = 86_400u64;
+        let gate = AtomicU64::new(0);
+
+        fs::write(dir.join("vitals.json"), r#"{"ts_epoch":100}"#).unwrap();
+        fs::write(dir.join("vitals_active_tab.json"), r#"{"ts_epoch":100,"conv_id":"active_tab"}"#).unwrap();
+        fs::write(dir.join("vitals_fresh_tab.json"), format!(r#"{{"ts_epoch":{}}}"#, now - 100)).unwrap();
+        fs::write(dir.join("vitals_stale_tab.json"), format!(r#"{{"ts_epoch":{}}}"#, now - ttl - 5)).unwrap();
+
+        let removed = maybe_gc_stale_vitals_with_gate(&dir, Some("active_tab"), now, ttl, &gate);
+        assert_eq!(removed, 1);
+        assert!(dir.join("vitals.json").is_file());
+        assert!(dir.join("vitals_active_tab.json").is_file());
+        assert!(dir.join("vitals_fresh_tab.json").is_file());
+        assert!(!dir.join("vitals_stale_tab.json").exists());
+
+        // Rate-limited second pass within 300s does not remove newly stale file
+        fs::write(dir.join("vitals_stale_2.json"), format!(r#"{{"ts_epoch":{}}}"#, now - ttl - 5)).unwrap();
+        assert_eq!(maybe_gc_stale_vitals_with_gate(&dir, Some("active_tab"), now + 50, ttl, &gate), 0);
+        assert!(dir.join("vitals_stale_2.json").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

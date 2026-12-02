@@ -1202,6 +1202,135 @@ fn write_atomic_str(path: &Path, body: &str) {
     }
 }
 
+const DEFAULT_VITALS_TTL_SECS: u64 = 86_400;
+const VITALS_GC_INTERVAL_SECS: u64 = 300;
+const VITALS_GC_MAX_ENTRIES: usize = 512;
+const VITALS_GC_MAX_DELETES: usize = 128;
+
+fn sanitize_vitals_conv_id(conv_id: &str) -> String {
+    conv_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(20)
+        .collect()
+}
+
+fn resolve_vitals_ttl_secs() -> Option<u64> {
+    match env::var("WM_VITALS_TTL_SECS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Some(DEFAULT_VITALS_TTL_SECS);
+            }
+            if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false") {
+                return None;
+            }
+            Some(trimmed.parse::<u64>().unwrap_or(DEFAULT_VITALS_TTL_SECS))
+        }
+        Err(_) => Some(DEFAULT_VITALS_TTL_SECS),
+    }
+}
+
+fn gc_stale_vitals_in_dir(
+    dir: &Path,
+    active_conv_san: Option<&str>,
+    now_epoch: u64,
+    ttl_secs: u64,
+) -> usize {
+    if ttl_secs == 0 {
+        return 0;
+    }
+    let active_san = active_conv_san
+        .map(sanitize_vitals_conv_id)
+        .filter(|s| !s.is_empty());
+    let active_fname = active_san.as_ref().map(|s| format!("vitals_{s}.json"));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut inspected = 0usize;
+    let mut removed = 0usize;
+    for ent in entries.flatten() {
+        if inspected >= VITALS_GC_MAX_ENTRIES || removed >= VITALS_GC_MAX_DELETES {
+            break;
+        }
+        inspected += 1;
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("vitals_")
+            || !fname.ends_with(".json")
+            || fname.len() <= "vitals_.json".len()
+        {
+            continue;
+        }
+        if active_fname.as_deref() == Some(fname) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let fields = extract_top_level_fields(&raw, &["ts_epoch", "conv_id", "conversation_id"]);
+        if let Some(a_san) = active_san.as_deref() {
+            let f_raw = fields
+                .get("conv_id")
+                .or_else(|| fields.get("conversation_id"))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let f_san = sanitize_vitals_conv_id(f_raw);
+            if !f_san.is_empty() && f_san == a_san {
+                continue;
+            }
+        }
+        let ts_opt = fields
+            .get("ts_epoch")
+            .and_then(|s| s.parse::<u64>().ok().or_else(|| s.parse::<f64>().ok().map(|f| f.max(0.0) as u64)));
+        let age = if let Some(ts) = ts_opt.filter(|&t| t > 0) {
+            now_epoch.saturating_sub(ts)
+        } else if let Some(mt) = fs::metadata(&p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .filter(|&t| t > 0)
+        {
+            now_epoch.saturating_sub(mt)
+        } else {
+            continue;
+        };
+        if age >= ttl_secs && fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn maybe_gc_stale_vitals_stamped(
+    dir: &Path,
+    active_conv_san: Option<&str>,
+    now_epoch: u64,
+    ttl_secs: u64,
+) -> usize {
+    let stamp = dir.join(".vitals_gc_stamp");
+    if let Ok(meta) = fs::metadata(&stamp) {
+        if let Ok(mt) = meta.modified() {
+            if let Ok(d) = mt.duration_since(UNIX_EPOCH) {
+                if now_epoch.saturating_sub(d.as_secs()) < VITALS_GC_INTERVAL_SECS {
+                    return 0;
+                }
+            }
+        }
+    }
+    write_atomic_str(&stamp, &format!("{now_epoch}\n"));
+    gc_stale_vitals_in_dir(dir, active_conv_san, now_epoch, ttl_secs)
+}
+
 fn save_hud_state(sf: &Path, st: &HudState) {
     let body = format!(
         "{{\"path\":\"{}\",\"sz\":{},\"mtime_ns\":{},\"epoch\":{},\"warned_120k\":{},\"warned_200k\":{},\"warned_budget\":{},\"last_flip_step\":\"{}\",\"last_cold_inv\":{},\"flip_count\":{},\"flip_unc_total\":{},\"last_regime\":\"{}\",\"pulsed_regimes\":\"{}\"}}",
@@ -1627,6 +1756,9 @@ fn run_hud() {
     );
     write_atomic_str(&handoff_dir.join(format!("vitals_{}.json", san)), &vitals_json);
     write_atomic_str(&handoff_dir.join("vitals.json"), &vitals_json);
+    if let Some(ttl_secs) = resolve_vitals_ttl_secs() {
+        maybe_gc_stale_vitals_stamped(&handoff_dir, Some(&san), now_epoch.max(0) as u64, ttl_secs);
+    }
     if is_neon && matches!(regime, "stressed" | "critical") && cur_ctx >= 150_000 {
         let hint = build_handoff_ready_hint(conv_id, &san, regime, cur_ctx, cwd);
         write_atomic_str(&handoff_dir.join(format!("handoff_ready_{}.txt", san)), &hint);
@@ -5149,5 +5281,33 @@ mod tests {
         assert!(should_delegate_write_to_py(25_601, ""));
         assert!(should_delegate_write_to_py(0, "/tmp/lease"));
         assert!(should_delegate_write_to_py(10, "  /a  "));
+    }
+
+    #[test]
+    fn test_squeeze_vitals_ttl_gc_and_rate_limit() {
+        let dir = env::temp_dir().join(format!("wm_squeeze_gc_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let now = now_secs().max(200_000);
+        let ttl = 86_400u64;
+
+        fs::write(dir.join("vitals.json"), r#"{"ts_epoch":100}"#).unwrap();
+        fs::write(dir.join("vitals_my_conv.json"), r#"{"ts_epoch":100,"conv_id":"my_conv"}"#).unwrap();
+        fs::write(dir.join("vitals_fresh.json"), format!(r#"{{"ts_epoch":{}}}"#, now - 60)).unwrap();
+        fs::write(dir.join("vitals_stale.json"), format!(r#"{{"ts_epoch":{}}}"#, now - ttl - 10)).unwrap();
+
+        let removed = maybe_gc_stale_vitals_stamped(&dir, Some("my_conv"), now, ttl);
+        assert_eq!(removed, 1);
+        assert!(dir.join("vitals.json").is_file());
+        assert!(dir.join("vitals_my_conv.json").is_file());
+        assert!(dir.join("vitals_fresh.json").is_file());
+        assert!(!dir.join("vitals_stale.json").exists());
+
+        // Stamp rate limit blocks immediate repeat GC
+        fs::write(dir.join("vitals_stale2.json"), format!(r#"{{"ts_epoch":{}}}"#, now - ttl - 10)).unwrap();
+        assert_eq!(maybe_gc_stale_vitals_stamped(&dir, Some("my_conv"), now + 10, ttl), 0);
+        assert!(dir.join("vitals_stale2.json").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

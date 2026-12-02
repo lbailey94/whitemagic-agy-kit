@@ -7,12 +7,19 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_INLINE_MAX_BYTES: usize = 8_800;
 pub const MCP_CALL_BUDGET_SEC: usize = 170;
+pub const DEFAULT_VITALS_TTL_SECS: u64 = 86_400;
+pub const VITALS_GC_INTERVAL_SECS: u64 = 300;
+pub const VITALS_GC_MAX_ENTRIES: usize = 512;
+pub const VITALS_GC_MAX_DELETES: usize = 128;
+
+static LAST_VITALS_GC_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub fn home_dir() -> PathBuf {
     env::var("HOME")
@@ -1209,6 +1216,148 @@ pub fn lakshmi_suffix_trailer_in_dir(
     lakshmi_suffix_trailer_from_path(&dir.join("vitals.json"), now_epoch)
 }
 
+pub fn resolve_vitals_ttl_secs() -> Option<u64> {
+    match env::var("WM_VITALS_TTL_SECS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Some(DEFAULT_VITALS_TTL_SECS);
+            }
+            if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false") {
+                return None;
+            }
+            Some(trimmed.parse::<u64>().unwrap_or(DEFAULT_VITALS_TTL_SECS))
+        }
+        Err(_) => Some(DEFAULT_VITALS_TTL_SECS),
+    }
+}
+
+fn is_per_conv_vitals_filename(fname: &str) -> bool {
+    fname.starts_with("vitals_") && fname.ends_with(".json") && fname.len() > "vitals_.json".len()
+}
+
+fn extract_vitals_ts_and_conv(path: &Path) -> Option<(Option<u64>, Option<String>)> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return None,
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return Some((None, None));
+    };
+    let ts_epoch = v
+        .get("ts_epoch")
+        .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64)));
+    let conv_id = v
+        .get("conv_id")
+        .or_else(|| v.get("conversation_id"))
+        .and_then(|x| x.as_str())
+        .map(sanitize_conv_id)
+        .filter(|s| !s.is_empty());
+    Some((ts_epoch, conv_id))
+}
+
+fn vitals_file_age_secs(path: &Path, parsed_ts: Option<u64>, now_epoch: u64) -> Option<u64> {
+    if let Some(ts) = parsed_ts {
+        if ts > 0 {
+            return Some(now_epoch.saturating_sub(ts));
+        }
+    }
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let mtime_epoch = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    if mtime_epoch > 0 {
+        Some(now_epoch.saturating_sub(mtime_epoch))
+    } else {
+        None
+    }
+}
+
+/// Bounded, fail-safe TTL garbage collection for stale per-conversation `vitals_<cid>.json` files.
+/// Never deletes global `vitals.json`, active session's `vitals_<active>.json`, or files younger than `ttl_secs`.
+pub fn gc_stale_vitals_in_dir(
+    dir: &Path,
+    active_conv_id: Option<&str>,
+    now_epoch: u64,
+    ttl_secs: u64,
+) -> usize {
+    if ttl_secs == 0 {
+        return 0;
+    }
+    let active_san = active_conv_id
+        .map(sanitize_conv_id)
+        .filter(|s| !s.is_empty());
+    let active_fname = active_san.as_ref().map(|s| format!("vitals_{s}.json"));
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+
+    let mut inspected = 0usize;
+    let mut removed = 0usize;
+    for ent in entries.flatten() {
+        if inspected >= VITALS_GC_MAX_ENTRIES || removed >= VITALS_GC_MAX_DELETES {
+            break;
+        }
+        inspected += 1;
+        let Ok(ft) = ent.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let p = ent.path();
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_per_conv_vitals_filename(fname) {
+            continue;
+        }
+        if active_fname.as_deref() == Some(fname) {
+            continue;
+        }
+
+        // Best-effort read; if another worker deleted the file concurrently (ENOENT), skip quietly.
+        let Some((parsed_ts, file_conv_san)) = extract_vitals_ts_and_conv(&p) else {
+            continue;
+        };
+        if let (Some(a_san), Some(f_san)) = (active_san.as_deref(), file_conv_san.as_deref()) {
+            if a_san == f_san {
+                continue;
+            }
+        }
+
+        let Some(age) = vitals_file_age_secs(&p, parsed_ts, now_epoch) else {
+            continue;
+        };
+        if age >= ttl_secs {
+            if fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Rate-limited wrapper around `gc_stale_vitals_in_dir` using `gate` to avoid scanning on every hot-path call.
+pub fn maybe_gc_stale_vitals_with_gate(
+    dir: &Path,
+    active_conv_id: Option<&str>,
+    now_epoch: u64,
+    ttl_secs: u64,
+    gate: &AtomicU64,
+) -> usize {
+    let last = gate.load(Ordering::Relaxed);
+    if last != 0 && now_epoch.saturating_sub(last) < VITALS_GC_INTERVAL_SECS {
+        return 0;
+    }
+    if gate
+        .compare_exchange(last, now_epoch.max(1), Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return 0;
+    }
+    gc_stale_vitals_in_dir(dir, active_conv_id, now_epoch, ttl_secs)
+}
+
 pub fn lakshmi_suffix_trailer() -> Option<String> {
     if env::var("WM_AGY_BENCH_VANILLA").ok().as_deref() == Some("1")
         || env::var("WM_LAKSHMI_TRAILER_OFF").ok().as_deref() == Some("1")
@@ -1225,6 +1374,15 @@ pub fn lakshmi_suffix_trailer() -> Option<String> {
         .ok()?
         .as_secs();
     let conv_id = resolve_env_conv_id();
+    if let Some(ttl_secs) = resolve_vitals_ttl_secs() {
+        maybe_gc_stale_vitals_with_gate(
+            &dir,
+            conv_id.as_deref(),
+            now_epoch,
+            ttl_secs,
+            &LAST_VITALS_GC_EPOCH,
+        );
+    }
     lakshmi_suffix_trailer_in_dir(&dir, conv_id.as_deref(), now_epoch)
 }
 
@@ -1445,6 +1603,121 @@ mod tests {
             lakshmi_suffix_trailer_in_dir(&dir, None, 1010),
             Some("\n[lakshmi:critical ctx=214k hit=85% ttl=110s action=STOP_AND_RESET]".to_string())
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lakshmi_vitals_ttl_gc_preserves_fresh_active_and_global() {
+        let dir = env::temp_dir().join(format!("wm_lakshmi_gc_ut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let now = 200_000u64;
+        let ttl = 86_400u64;
+
+        // Global vitals.json (very old) -> MUST never be deleted
+        fs::write(
+            dir.join("vitals.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"regime":"nominal"}"#,
+        )
+        .unwrap();
+
+        // Active session's own vitals_<cid>.json (very old ts_epoch) -> MUST never be deleted
+        let active_cid = "active_conv_9999";
+        let active_san = sanitize_conv_id(active_cid);
+        fs::write(
+            dir.join(format!("vitals_{active_san}.json")),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"conv_id":"active_conv_9999","regime":"nominal"}"#,
+        )
+        .unwrap();
+
+        // Fresh sibling (<24h) -> MUST be preserved
+        fs::write(
+            dir.join("vitals_fresh_sib.json"),
+            format!(r#"{{"schema":"lakshmi-vitals/1.0","ts_epoch":{},"conv_id":"fresh_sib","regime":"nominal"}}"#, now - 3600),
+        )
+        .unwrap();
+
+        // Stale sibling (>=24h) -> MUST be pruned
+        fs::write(
+            dir.join("vitals_stale_sib.json"),
+            format!(r#"{{"schema":"lakshmi-vitals/1.0","ts_epoch":{},"conv_id":"stale_sib","regime":"nominal"}}"#, now - ttl - 10),
+        )
+        .unwrap();
+
+        // Unrelated file -> MUST be preserved
+        fs::write(dir.join("army_state.json"), "{}").unwrap();
+
+        let removed = gc_stale_vitals_in_dir(&dir, Some(active_cid), now, ttl);
+        assert_eq!(removed, 1);
+        assert!(dir.join("vitals.json").is_file());
+        assert!(dir.join(format!("vitals_{active_san}.json")).is_file());
+        assert!(dir.join("vitals_fresh_sib.json").is_file());
+        assert!(!dir.join("vitals_stale_sib.json").exists());
+        assert!(dir.join("army_state.json").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lakshmi_vitals_ttl_gc_rate_limit_and_enoent_race() {
+        let dir = env::temp_dir().join(format!("wm_lakshmi_gc_race_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let ttl = 60u64;
+        let now = 50_000u64;
+        let gate = AtomicU64::new(0);
+
+        fs::write(
+            dir.join("vitals_old_1.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000}"#,
+        )
+        .unwrap();
+
+        // First call runs GC
+        assert_eq!(maybe_gc_stale_vitals_with_gate(&dir, None, now, ttl, &gate), 1);
+        assert!(!dir.join("vitals_old_1.json").exists());
+
+        // Second call within VITALS_GC_INTERVAL_SECS is rate-limited (0 removals even with new stale file)
+        fs::write(
+            dir.join("vitals_old_2.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            maybe_gc_stale_vitals_with_gate(&dir, None, now + 10, ttl, &gate),
+            0
+        );
+        assert!(dir.join("vitals_old_2.json").is_file());
+
+        // After interval elapses, GC runs again
+        assert_eq!(
+            maybe_gc_stale_vitals_with_gate(
+                &dir,
+                None,
+                now + VITALS_GC_INTERVAL_SECS + 1,
+                ttl,
+                &gate
+            ),
+            1
+        );
+        assert!(!dir.join("vitals_old_2.json").exists());
+
+        // Concurrent ENOENT race stress: two threads creating/unlinking/GCing same dir never crash
+        for idx in 0..40 {
+            let p = dir.join(format!("vitals_race_{idx}.json"));
+            let _ = fs::write(&p, r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000}"#);
+        }
+        let dir_clone = dir.clone();
+        let deleter = thread::spawn(move || {
+            for idx in 0..40 {
+                let _ = fs::remove_file(dir_clone.join(format!("vitals_race_{idx}.json")));
+            }
+        });
+        let _ = gc_stale_vitals_in_dir(&dir, None, now + 1000, ttl);
+        deleter.join().unwrap();
 
         let _ = fs::remove_dir_all(&dir);
     }
