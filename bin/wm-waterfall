@@ -1,0 +1,1376 @@
+#!/usr/bin/env python3
+"""wm-waterfall v2.0 — Endless Crystal Waterfall Infinite-Context & Hot-Cache Rollover System.
+
+Upgrades over v1.0:
+  1. Split-Horizon 3-Layer Crystals:
+       - Layer A (LATEST_EPOCH_SPINE.md): SHA-locked immutable spine for maximal Turn-0 cache hits
+       - Layer B (LATEST_TURN0_CRYSTAL.md): Spine + sliding pool delta + [DO_NOT_REPEAT] + sibling bus (zero volatile log tails!)
+       - Layer C (`pulse`): Dynamic post-Turn-0 live log tails, Lakshmi telemetry & probe status
+  2. Typed Lifecycle Invariants + Anti-Stale-Leak `SUPERSEDED` Ledger + `<10 ms` Reality Probes:
+       - `immutable:KEY=VAL`, `versioned:KEY=VAL`, `ephemeral(N):KEY=VAL`, `KEY=__UNPIN__`
+       - `--probe KEY=exists:/path | sha256:/path:<prefix> | socket:/path` verified via `verify --probe`
+  3. `[DO_NOT_REPEAT]` Negative-Knowledge Ledger (from explicit `--anti-pattern` pins + `wm-sim` failures)
+  4. Hot Local SQLite FTS5 + BM25 Index (`~/.local/share/whitemagic/waterfall/index.sqlite`, `<5 ms` recall)
+  5. Live Lakshmi Telemetry (`agy_telemetry.jsonl`) + Proactive Pre-Cliff `watch` (`85k` draft -> `105k` seal)
+  6. Cross-Track Sibling Bus (`--include-siblings`) for collision-free multi-tab orchestration
+
+Subcommands:
+  wm-waterfall status  --track <slug> [--conv <cid>]
+  wm-waterfall pour    --track <slug> [--conv <cid>] [--pin ...] [--probe ...] [--anti-pattern ...] [--live-log ...] [--next "..."]
+  wm-waterfall pulse   --track <slug> [--conv <cid>] [--probe]
+  wm-waterfall recall  --track <slug> <query> [--limit 5] [--gen3] [--include-superseded]
+  wm-waterfall verify  --track <slug> [--probe]
+  wm-waterfall watch   --track <slug> [--conv <cid>] [--once] [--soft-tok 85000] [--hard-tok 105000]
+  wm-waterfall bench   --track <slug> [--conv <cid>] [--hops 5] [--out-md PATH] [--out-json PATH]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+BIN_DIR = HOME / ".local" / "bin"
+WM_SHARE = HOME / ".local" / "share" / "whitemagic"
+GEN3_STORE = Path(os.environ.get("WM3_STORE") or str(WM_SHARE / "gen3"))
+WF_ROOT = Path(os.environ.get("WM_WATERFALL_DIR") or os.environ.get("WM_WATERFALL_ROOT") or str(WM_SHARE / "waterfall"))
+TELEMETRY_LOG = Path(os.environ.get("WM_AGY_TELEMETRY") or str(WM_SHARE / "agy_telemetry.jsonl"))
+BRAIN_DIR = HOME / ".gemini" / "antigravity" / "brain"
+
+
+def _resolve_tool(env_key: str, *names: str) -> Path:
+    explicit = os.environ.get(env_key, "").strip()
+    if explicit:
+        return Path(explicit)
+    here = Path(__file__).resolve().parent
+    for name in names:
+        sib = here / name
+        if sib.is_file():
+            return sib
+    for name in names:
+        w = shutil.which(name)
+        if w:
+            return Path(w)
+    return BIN_DIR / names[0]
+
+
+WM_HANDOFF = _resolve_tool("WM_HANDOFF_BIN", "wm-handoff")
+WM_SIM = _resolve_tool("WM_SIM_BIN", "wm-sim")
+WM3 = _resolve_tool("WM3_BIN", "wm3", "wm-gen3")
+
+SOFT_ROLLOVER_TOK = 85_000
+HARD_ROLLOVER_TOK = 105_000
+TURN0_MAX_TOKENS = 2_200
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sha256_file_prefix(path: Path, prefix_len: int = 16) -> str:
+    st = path.stat()
+    key_path = str(path.resolve())
+    try:
+        conn = _open_fts_db()
+        try:
+            row = conn.execute(
+                "SELECT sha256 FROM probe_sha_cache WHERE path=? AND size=? AND mtime_ns=?",
+                (key_path, st.st_size, st.st_mtime_ns),
+            ).fetchone()
+            if row:
+                return str(row[0])[:prefix_len]
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    digest = h.hexdigest()
+    try:
+        conn = _open_fts_db()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO probe_sha_cache (path, size, mtime_ns, sha256) VALUES (?, ?, ?, ?)",
+                (key_path, st.st_size, st.st_mtime_ns, digest),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception:
+        pass
+    return digest[:prefix_len]
+
+
+def _est_tokens(text: str) -> int:
+    return max(1, len(text.encode("utf-8")) // 4)
+
+
+def _track_dir(track: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", track.strip()) or "default"
+    d = WF_ROOT / safe
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _index_db_path() -> Path:
+    WF_ROOT.mkdir(parents=True, exist_ok=True)
+    return WF_ROOT / "index.sqlite"
+
+
+def _load_chain(track_dir: Path) -> list[dict[str, Any]]:
+    cp = track_dir / "chain.jsonl"
+    if not cp.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in cp.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if line:
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    return out
+
+
+def _find_transcript(conv_prefix: str | None) -> tuple[str | None, Path | None]:
+    if not BRAIN_DIR.is_dir():
+        return None, None
+    cands: list[tuple[float, str, Path]] = []
+    for d in BRAIN_DIR.iterdir():
+        if not d.is_dir():
+            continue
+        if conv_prefix and not d.name.startswith(conv_prefix):
+            continue
+        t = d / ".system_generated" / "logs" / "transcript.jsonl"
+        if t.is_file():
+            cands.append((t.stat().st_mtime, d.name, t))
+    if not cands:
+        return None, None
+    cands.sort(key=lambda x: x[0], reverse=True)
+    _, cid, path = cands[0]
+    return cid, path
+
+
+def _measure_transcript(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.is_file():
+        return {"exists": False, "bytes": 0, "est_tokens": 0, "steps": 0}
+    raw = path.read_bytes()
+    return {
+        "exists": True,
+        "path": str(path),
+        "bytes": len(raw),
+        "est_tokens": len(raw) // 4,
+        "steps": raw.count(b"\n"),
+    }
+
+
+def _read_lakshmi_telemetry(conv_id: str | None) -> dict[str, Any] | None:
+    """Read newest matching live Lakshmi telemetry entry from agy_telemetry.jsonl."""
+    if not TELEMETRY_LOG.is_file():
+        return None
+    try:
+        # Read tail (~256 KB max) so lookup is <3 ms even on large telemetry logs
+        sz = TELEMETRY_LOG.stat().st_size
+        with open(TELEMETRY_LOG, "rb") as f:
+            if sz > 262_144:
+                f.seek(sz - 262_144)
+                f.readline()
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+        prefix = (conv_id or "")[:14]
+        latest_any: dict[str, Any] | None = None
+        for ln in reversed(lines):
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if "last_ctx" not in rec:
+                continue
+            if latest_any is None:
+                latest_any = rec
+            if prefix and str(rec.get("conv_id", "")).startswith(prefix):
+                return rec
+        return latest_any if not prefix else None
+    except Exception:
+        return None
+
+
+def _run_cmd(cmd: list[str], timeout_s: int = 30, env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, env=env)
+        return p.returncode, p.stdout, p.stderr
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+# ---------------------------------------------------------------------------
+# Typed Lifecycle Invariants, Supersession Ledger & On-Disk Reality Probes
+# ---------------------------------------------------------------------------
+
+def _normalize_invariants(raw_inv: dict[str, Any] | None, default_pool: int = 1) -> dict[str, dict[str, Any]]:
+    """Upgrade v1 flat {k: str} invariants to v2 typed lifecycle dicts cleanly."""
+    out: dict[str, dict[str, Any]] = {}
+    if not raw_inv:
+        return out
+    for k, v in raw_inv.items():
+        if isinstance(v, dict) and "value" in v:
+            out[k] = dict(v)
+        else:
+            out[k] = {
+                "value": str(v),
+                "lifecycle": "immutable",
+                "set_pool": default_pool,
+                "expires_after_pool": None,
+                "probe": None,
+            }
+    return out
+
+
+def _parse_typed_pin(spec: str) -> tuple[str, str, str, int | None]:
+    """Parse `[immutable:|versioned:|ephemeral(N):]KEY=VALUE` -> (lifecycle, key, val, ttl_pools)."""
+    if "=" not in spec:
+        return "immutable", "", "", None
+    lhs, val = spec.split("=", 1)
+    lhs, val = lhs.strip(), val.strip()
+    lifecycle = "immutable"
+    ttl: int | None = None
+    m_eph = re.match(r"^ephemeral\((\d+)\):(.+)$", lhs, flags=re.IGNORECASE)
+    if m_eph:
+        lifecycle = "ephemeral"
+        ttl = max(1, int(m_eph.group(1)))
+        key = m_eph.group(2).strip()
+    elif ":" in lhs and lhs.split(":", 1)[0].lower() in ("immutable", "versioned", "ephemeral"):
+        lc, key = lhs.split(":", 1)
+        lifecycle = lc.lower()
+        key = key.strip()
+        if lifecycle == "ephemeral":
+            ttl = 2
+    else:
+        key = lhs
+    return lifecycle, key, val, ttl
+
+
+def _merge_typed_invariants(
+    prev_inv_raw: dict[str, Any] | None,
+    prev_superseded: list[dict[str, Any]] | None,
+    new_pins: list[str],
+    new_probes: list[str],
+    pool_seq: int,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """Merge typed pins, auto-prune expired ephemerals, and archive superseded values."""
+    inv = _normalize_invariants(prev_inv_raw, default_pool=max(1, pool_seq - 1))
+    superseded = list(prev_superseded or [])
+    pruned_keys: list[str] = []
+
+    # 1. Auto-prune expired ephemeral invariants from prior pools
+    for k in list(inv.keys()):
+        meta = inv[k]
+        exp = meta.get("expires_after_pool")
+        if meta.get("lifecycle") == "ephemeral" and exp is not None and pool_seq > int(exp):
+            pruned_keys.append(k)
+            superseded.append({
+                "key": k,
+                "old_value": meta.get("value", ""),
+                "reason": f"ephemeral_ttl_expired_after_pool_{exp}",
+                "set_pool": meta.get("set_pool"),
+                "superseded_at_pool": pool_seq,
+                "timestamp_utc": _now_iso(),
+            })
+            inv.pop(k, None)
+
+    # 2. Apply new pins (recording supersession whenever value changes)
+    for spec in new_pins:
+        lc, k, val, ttl = _parse_typed_pin(spec)
+        if not k:
+            continue
+        if val.upper() == "__UNPIN__":
+            if k in inv:
+                superseded.append({
+                    "key": k,
+                    "old_value": inv[k].get("value", ""),
+                    "reason": "explicit_unpin",
+                    "set_pool": inv[k].get("set_pool"),
+                    "superseded_at_pool": pool_seq,
+                    "timestamp_utc": _now_iso(),
+                })
+                inv.pop(k, None)
+            continue
+
+        prev_meta = inv.get(k)
+        if prev_meta and prev_meta.get("value") != val:
+            superseded.append({
+                "key": k,
+                "old_value": prev_meta.get("value", ""),
+                "new_value": val,
+                "reason": "superseded_update",
+                "set_pool": prev_meta.get("set_pool"),
+                "superseded_at_pool": pool_seq,
+                "timestamp_utc": _now_iso(),
+            })
+        existing_probe = prev_meta.get("probe") if prev_meta else None
+        inv[k] = {
+            "value": val,
+            "lifecycle": lc,
+            "set_pool": pool_seq,
+            "expires_after_pool": (pool_seq + ttl - 1) if (lc == "ephemeral" and ttl is not None) else None,
+            "probe": existing_probe,
+        }
+
+    # 3. Attach reality probes (`KEY=exists:/path | sha256:/path:prefix | socket:/path`)
+    for pspec in new_probes:
+        if "=" not in pspec:
+            continue
+        k, probe_expr = pspec.split("=", 1)
+        k, probe_expr = k.strip(), probe_expr.strip()
+        if k in inv:
+            inv[k]["probe"] = probe_expr
+        elif k:
+            inv[k] = {
+                "value": probe_expr,
+                "lifecycle": "immutable",
+                "set_pool": pool_seq,
+                "expires_after_pool": None,
+                "probe": probe_expr,
+            }
+
+    return inv, superseded[-60:], pruned_keys
+
+
+def run_reality_probes(invariants: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Execute all registered `<10 ms` on-disk probes (`exists`, `sha256`, `socket`)."""
+    t0 = time.perf_counter()
+    results: list[dict[str, Any]] = []
+    passed = 0
+    failed = 0
+    for k, meta in invariants.items():
+        expr = meta.get("probe")
+        if not expr:
+            continue
+        ok = False
+        detail = ""
+        try:
+            if expr.startswith("exists:"):
+                p = Path(expr[len("exists:"):].strip())
+                ok = p.exists()
+                detail = f"exists={ok} ({p})"
+            elif expr.startswith("socket:"):
+                p = Path(expr[len("socket:"):].strip())
+                if p.exists() and stat.S_ISSOCK(p.stat().st_mode):
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(0.25)
+                    try:
+                        s.connect(str(p))
+                        ok = True
+                        detail = f"socket_alive=True ({p})"
+                    except OSError as exc:
+                        detail = f"socket_connect_err={exc} ({p})"
+                    finally:
+                        s.close()
+                else:
+                    detail = f"socket_missing ({p})"
+            elif expr.startswith("sha256:"):
+                rest = expr[len("sha256:"):].strip()
+                p_str, expected = rest.rsplit(":", 1)
+                p = Path(p_str.strip())
+                expected = expected.strip().lower()
+                if not p.is_file():
+                    detail = f"file_missing ({p})"
+                else:
+                    actual = _sha256_file_prefix(p, max(8, len(expected)))
+                    ok = actual.startswith(expected)
+                    detail = f"actual={actual} expected={expected}"
+            else:
+                detail = f"unknown_probe_syntax: {expr}"
+        except Exception as exc:
+            detail = f"probe_exception: {exc}"
+        if ok:
+            passed += 1
+        else:
+            failed += 1
+        results.append({"key": k, "probe": expr, "ok": ok, "detail": detail})
+
+    return {
+        "total": len(results),
+        "passed": passed,
+        "failed": failed,
+        "all_ok": (failed == 0),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Negative-Knowledge Ledger (`[DO_NOT_REPEAT]`) & Cross-Track Sibling Bus
+# ---------------------------------------------------------------------------
+
+def _merge_anti_patterns(
+    prev_ap: dict[str, str] | None,
+    new_ap: list[str],
+    auto_sim_query: str | None = None,
+) -> dict[str, str]:
+    merged = dict(prev_ap or {})
+    for item in new_ap:
+        item_s = item.strip()
+        if not item_s:
+            continue
+        if "=" in item_s:
+            k, v = item_s.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k:
+                if v.upper() == "__CLEAR__":
+                    merged.pop(k, None)
+                else:
+                    merged[k] = v
+        else:
+            tag = f"AP_{_sha256_text(item_s)[:6]}"
+            merged[tag] = item_s[:200]
+    # Optionally pull up to 2 recent SIM failure lines if not already present
+    if auto_sim_query and WM_SIM.is_file() and len(merged) < 6:
+        rc, out, _ = _run_cmd([str(WM_SIM), "query", auto_sim_query, "--include-failures"], timeout_s=5)
+        if rc == 0 and out.strip():
+            for ln in out.splitlines():
+                low = ln.lower()
+                if any(tok in low for tok in ("fail", "revert", "blocked", "error", "avoid")) and len(merged) < 6:
+                    tag = f"SIM_{_sha256_text(ln)[:6]}"
+                    if tag not in merged:
+                        merged[tag] = ln.strip()[:160]
+    return merged
+
+
+def _collect_sibling_tracks(current_track: str) -> list[dict[str, Any]]:
+    siblings: list[dict[str, Any]] = []
+    if not WF_ROOT.is_dir():
+        return siblings
+    safe_cur = re.sub(r"[^a-zA-Z0-9._-]+", "_", current_track.strip()) or "default"
+    for d in sorted(WF_ROOT.iterdir()):
+        if not d.is_dir() or d.name == safe_cur or d.name.startswith("bench_"):
+            continue
+        ch = _load_chain(d)
+        if not ch:
+            continue
+        last = ch[-1]
+        siblings.append({
+            "track": d.name,
+            "pool_seq": last.get("pool_seq", len(ch)),
+            "sha": str(last.get("crystal_sha256", ""))[:12],
+            "timestamp_utc": str(last.get("timestamp_utc", ""))[:19],
+            "latest_crystal": str(d / "LATEST_TURN0_CRYSTAL.md"),
+        })
+    return siblings
+
+
+# ---------------------------------------------------------------------------
+# Hot Local SQLite FTS5 + BM25 Sidecar Index (`<5 ms` Deep Recall)
+# ---------------------------------------------------------------------------
+
+def _open_fts_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(_index_db_path()), timeout=5.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS pool_docs (
+            doc_id TEXT PRIMARY KEY,
+            track TEXT NOT NULL,
+            pool_seq INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            path TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            timestamp_utc TEXT NOT NULL,
+            content TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS probe_sha_cache (
+            path TEXT PRIMARY KEY,
+            size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            sha256 TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE VIRTUAL TABLE IF NOT EXISTS pool_fts USING fts5(
+            doc_id UNINDEXED,
+            track UNINDEXED,
+            pool_seq UNINDEXED,
+            kind UNINDEXED,
+            content,
+            tokenize='porter unicode61 tokenchars ''_.-:'''
+        );
+        """
+    )
+    return conn
+
+
+def _index_pool_docs(
+    track: str,
+    pool_seq: int,
+    docs: list[tuple[str, str, str, str]],  # (kind, path, sha256, content)
+    timestamp_utc: str,
+) -> float:
+    t0 = time.perf_counter()
+    conn = _open_fts_db()
+    try:
+        for kind, path, sha, content in docs:
+            if not content.strip():
+                continue
+            doc_id = f"{track}::p{pool_seq}::{kind}"
+            conn.execute("DELETE FROM pool_fts WHERE doc_id = ?", (doc_id,))
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO pool_docs
+                (doc_id, track, pool_seq, kind, path, sha256, timestamp_utc, content)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (doc_id, track, pool_seq, kind, path, sha, timestamp_utc, content),
+            )
+            conn.execute(
+                "INSERT INTO pool_fts (doc_id, track, pool_seq, kind, content) VALUES (?, ?, ?, ?, ?)",
+                (doc_id, track, pool_seq, kind, content),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    return round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+def _sync_track_index(track: str) -> None:
+    """Backfill any unindexed legacy pools for `track` into SQLite FTS5."""
+    tdir = _track_dir(track)
+    chain = _load_chain(tdir)
+    if not chain:
+        return
+    conn = _open_fts_db()
+    try:
+        existing = {
+            row[0] for row in conn.execute("SELECT doc_id FROM pool_docs WHERE track = ?", (track,))
+        }
+    finally:
+        conn.close()
+    for ent in chain:
+        pseq = int(ent.get("pool_seq", 0))
+        ts = str(ent.get("timestamp_utc", ""))
+        docs: list[tuple[str, str, str, str]] = []
+        for kind, key in (("turn0", "crystal_path"), ("raw", "raw_handoff_path")):
+            doc_id = f"{track}::p{pseq}::{kind}"
+            if doc_id in existing:
+                continue
+            p = Path(ent.get(key, ""))
+            if p.is_file():
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                docs.append((kind, str(p), _sha256_text(txt), txt))
+        sup = ent.get("superseded_ledger") or []
+        if sup and f"{track}::p{pseq}::superseded" not in existing:
+            sup_txt = "\n".join(json.dumps(s) for s in sup)
+            docs.append(("superseded", str(tdir / "chain.jsonl"), _sha256_text(sup_txt), sup_txt))
+        if docs:
+            _index_pool_docs(track, pseq, docs, ts)
+
+
+def _fts_search(track: str, query: str, limit: int = 5, include_superseded: bool = False) -> list[dict[str, Any]]:
+    _sync_track_index(track)
+    terms = [re.sub(r"[^A-Za-z0-9_.:-]+", "", t) for t in re.split(r"\s+", query.strip()) if len(t) >= 2]
+    terms = [t for t in terms if t]
+    if not terms:
+        return []
+    fts_expr = " OR ".join(f'"{t}"*' for t in terms[:12])
+    conn = _open_fts_db()
+    hits: list[dict[str, Any]] = []
+    try:
+        kind_clause = "" if include_superseded else "AND f.kind != 'superseded'"
+        sql = f"""
+            SELECT d.doc_id, d.pool_seq, d.kind, d.path, bm25(pool_fts) AS rank_score,
+                   snippet(pool_fts, 4, '[', ']', ' ... ', 24) AS snip
+            FROM pool_fts f
+            JOIN pool_docs d ON d.doc_id = f.doc_id
+            WHERE pool_fts MATCH ? AND f.track = ? {kind_clause}
+            ORDER BY rank_score ASC, d.pool_seq DESC
+            LIMIT ?
+        """
+        for doc_id, pseq, kind, path, rank_score, snip in conn.execute(sql, (fts_expr, track, limit)):
+            hits.append({
+                "source": f"fts5_pool_{pseq}_{kind}",
+                "pool_seq": int(pseq),
+                "kind": kind,
+                "bm25_score": round(float(-rank_score), 4),
+                "path": path,
+                "snippet": snip.strip(),
+            })
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return hits
+
+
+# ---------------------------------------------------------------------------
+# Split-Horizon Crystal Builders (Layer A Epoch Spine + Layer B Turn-0 Crystal)
+# ---------------------------------------------------------------------------
+
+def _build_epoch_spine(
+    track: str,
+    invariants: dict[str, dict[str, Any]],
+    anti_patterns: dict[str, str],
+) -> str:
+    """Layer A: Strictly deterministic, timestamp-free Epoch Spine for maximum Turn-0 prefix cache stability."""
+    lines: list[str] = [
+        f"# [EPOCH_SPINE] Track: `{track}` (Immutable Cache Prefix)",
+        "",
+        "## [WATERFALL_INVARIANTS] Verbatim Typed Pins",
+    ]
+    for k in sorted(invariants.keys()):
+        meta = invariants[k]
+        lc = meta.get("lifecycle", "immutable")
+        tag = f"{lc}" if lc != "ephemeral" else f"ephemeral<=p{meta.get('expires_after_pool')}"
+        probe_s = f" | probe=`{meta['probe']}`" if meta.get("probe") else ""
+        lines.append(f"- `{k}` [`{tag}`] = `{meta.get('value', '')}`{probe_s}")
+    lines.append("")
+    if anti_patterns:
+        lines.append("## [DO_NOT_REPEAT] Negative-Knowledge Ledger")
+        for k in sorted(anti_patterns.keys()):
+            lines.append(f"- `{k}`: {anti_patterns[k]}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _build_turn0_crystal(
+    track: str,
+    pool_seq: int,
+    conv_id: str,
+    prev_sha: str,
+    epoch_spine_md: str,
+    epoch_spine_sha: str,
+    superseded_recent: list[dict[str, Any]],
+    next_action: str,
+    raw_handoff_md: str,
+    history_index: list[dict[str, Any]],
+    siblings: list[dict[str, Any]],
+) -> str:
+    """Layer A (Immutable Spine) + Layer B (Sliding Pool Delta). Zero volatile live-log tails in Turn-0!"""
+    lines: list[str] = [
+        epoch_spine_md.rstrip(),
+        "",
+        "---",
+        f"## [POOL_DELTA] Pool `#{pool_seq}` · Spine SHA `{epoch_spine_sha[:12]}` · Prev Pool `{prev_sha[:12]}`",
+        f"- **Timestamp (UTC):** `{_now_iso()}` · **Source Conv:** `{conv_id}`",
+        f"- **Cache & Pulse Protocol:** Keep Turn 0 immutable; fetch live log tails & vitals via `wm-waterfall pulse --track {track}` (`<10 ms`); deep history via `wm-waterfall recall --track {track} \"<query>\"` (`<5 ms` FTS5).",
+        "",
+    ]
+
+    if superseded_recent:
+        lines.append("### Recently Superseded / Retired Facts (DO NOT USE OLD VALUES)")
+        for s in superseded_recent[-5:]:
+            nv = f" -> `{s['new_value']}`" if s.get("new_value") else f" ({s.get('reason')})"
+            lines.append(f"- ~~`{s['key']}={s['old_value']}`~~{nv} *(Pool `#{s.get('superseded_at_pool')}`)*")
+        lines.append("")
+
+    if next_action.strip():
+        lines.append("### Immediate Next Action")
+        lines.append(next_action.strip())
+        lines.append("")
+
+    if siblings:
+        lines.append("### Sibling Tracks (Read-Only Non-Collision Bus)")
+        for sb in siblings[:5]:
+            lines.append(
+                f"- `{sb['track']}`: Pool `#{sb['pool_seq']}` (`{sb['sha']}`, `{sb['timestamp_utc']}`) · "
+                f"[crystal](file://{sb['latest_crystal']})"
+            )
+        lines.append("")
+
+    if history_index:
+        lines.append("### Waterfall Chain Index (Last 5 Pools)")
+        for ent in history_index[-5:]:
+            lines.append(
+                f"- Pool `#{ent['pool_seq']}` (`{str(ent.get('conv_id', ''))[:8]}`, sha `{str(ent.get('crystal_sha256', ''))[:12]}`, "
+                f"`{ent.get('est_source_tokens', 0):,}` -> `{ent.get('turn0_tokens', 0):,}` tok): "
+                f"[{Path(ent['crystal_path']).name}](file://{ent['crystal_path']})"
+            )
+        lines.append("")
+
+    header_text = "\n".join(lines)
+    budget_bytes = max(1200, TURN0_MAX_TOKENS * 4 - len(header_text.encode("utf-8")) - 120)
+    raw_clean = raw_handoff_md.strip()
+    if len(raw_clean.encode("utf-8")) > budget_bytes:
+        half = budget_bytes // 2
+        raw_clean = (
+            raw_clean[:half].rstrip()
+            + "\n\n[... truncated for Turn-0 hot-cache cap; full raw crystal indexed in FTS5 ...]\n\n"
+            + raw_clean[-half:].lstrip()
+        )
+    if raw_clean:
+        lines.append("### Verbatim Session Delta (`wm-handoff`)")
+        lines.append(raw_clean)
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Verification, Status, Pulse, Pour, Recall, Watch, Bench
+# ---------------------------------------------------------------------------
+
+def verify_chain(track_dir: Path, run_probes: bool = False) -> tuple[bool, list[str], int, dict[str, Any] | None]:
+    chain = _load_chain(track_dir)
+    errs: list[str] = []
+    expected_prev = "GENESIS"
+    for idx, ent in enumerate(chain, start=1):
+        if ent.get("pool_seq") != idx:
+            errs.append(f"pool_seq mismatch at index {idx}: got {ent.get('pool_seq')}")
+        if ent.get("prev_pool_sha256") != expected_prev:
+            errs.append(f"broken Merkle link at pool #{idx}: expected {expected_prev}, got {ent.get('prev_pool_sha256')}")
+        cpath = Path(ent.get("crystal_path", ""))
+        if not cpath.is_file():
+            errs.append(f"missing crystal file for pool #{idx}: {cpath}")
+        else:
+            actual_sha = _sha256_text(cpath.read_text(encoding="utf-8"))
+            if actual_sha != ent.get("crystal_sha256"):
+                errs.append(f"SHA-256 tamper/drift at pool #{idx}: file={actual_sha[:12]} ledger={str(ent.get('crystal_sha256'))[:12]}")
+        expected_prev = str(ent.get("crystal_sha256") or "")
+
+    probe_report = None
+    if run_probes and chain:
+        latest_inv = _normalize_invariants(chain[-1].get("invariants"), default_pool=len(chain))
+        probe_report = run_reality_probes(latest_inv)
+        if not probe_report["all_ok"]:
+            for r in probe_report["results"]:
+                if not r["ok"]:
+                    errs.append(f"reality_probe_failed[{r['key']}]: {r['detail']}")
+
+    return (len(errs) == 0), errs, len(chain), probe_report
+
+
+def _compute_status(track: str, conv_prefix: str | None, soft_tok: int = SOFT_ROLLOVER_TOK, hard_tok: int = HARD_ROLLOVER_TOK) -> dict[str, Any]:
+    tdir = _track_dir(track)
+    chain = _load_chain(tdir)
+    ok_chain, errs, n_pools, _ = verify_chain(tdir, run_probes=False)
+    cid, tpath = _find_transcript(conv_prefix)
+    tinfo = _measure_transcript(tpath)
+    telem = _read_lakshmi_telemetry(cid or conv_prefix)
+
+    # Prefer true live Lakshmi `last_ctx` over raw cumulative transcript bytes!
+    live_ctx = int(telem["last_ctx"]) if (telem and telem.get("last_ctx") is not None) else int(tinfo["est_tokens"])
+    rollover_rec = bool(telem.get("neon_rollover_recommended")) if telem else False
+
+    if live_ctx >= hard_tok or rollover_rec:
+        zone = "RED_ROLLOVER_NOW"
+    elif live_ctx >= soft_tok:
+        zone = "YELLOW_POUR_READY"
+    else:
+        zone = "GREEN_CACHE_HOT"
+
+    pending_p = WM_SHARE / "pending_crystals.jsonl"
+    pending_cnt = len(pending_p.read_text(encoding="utf-8", errors="replace").splitlines()) if pending_p.is_file() else 0
+
+    return {
+        "track": track,
+        "waterfall_dir": str(tdir),
+        "pools_sealed": n_pools,
+        "chain_integrity_ok": ok_chain,
+        "chain_errors": errs,
+        "active_conv": cid,
+        "live_ctx_tokens": live_ctx,
+        "live_ctx_source": "agy_telemetry.jsonl" if telem else "transcript_est",
+        "lakshmi_telemetry": {
+            "regime": telem.get("regime"),
+            "model": telem.get("model"),
+            "last_hit_pct": telem.get("last_hit_pct"),
+            "compactions": telem.get("compactions"),
+            "model_flips": telem.get("model_flips"),
+            "neon_rollover_recommended": rollover_rec,
+            "ts": telem.get("ts"),
+        } if telem else None,
+        "transcript_cum_est_tokens": int(tinfo["est_tokens"]),
+        "transcript_steps": int(tinfo["steps"]),
+        "rollover_zone": zone,
+        "pending_crystals_queued": pending_cnt,
+        "latest_epoch_spine": str(tdir / "LATEST_EPOCH_SPINE.md") if (tdir / "LATEST_EPOCH_SPINE.md").is_file() else None,
+        "latest_crystal": str(tdir / "LATEST_TURN0_CRYSTAL.md") if (tdir / "LATEST_TURN0_CRYSTAL.md").is_file() else None,
+        "last_pool_sha256": str(chain[-1]["crystal_sha256"])[:16] if chain else None,
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    out = _compute_status(args.track, args.conv)
+    print(json.dumps(out, indent=2))
+    return 0 if out["chain_integrity_ok"] else 1
+
+
+def cmd_pulse(args: argparse.Namespace) -> int:
+    """Layer C (Dynamic Post-Turn-0 Volatile Pulse): live log tails, vitals & optional reality probes."""
+    t0 = time.perf_counter()
+    tdir = _track_dir(args.track)
+    chain = _load_chain(tdir)
+    last = chain[-1] if chain else {}
+    live_logs = list(last.get("live_logs") or [])
+    log_tails: list[dict[str, Any]] = []
+    for lp in live_logs:
+        p = Path(lp)
+        if p.is_file():
+            ls = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            log_tails.append({"path": lp, "lines": len(ls), "tail": ls[-3:]})
+        else:
+            log_tails.append({"path": lp, "exists": False, "tail": []})
+
+    probe_rep = None
+    if args.probe and last:
+        inv = _normalize_invariants(last.get("invariants"), default_pool=int(last.get("pool_seq", 1)))
+        probe_rep = run_reality_probes(inv)
+
+    st = _compute_status(args.track, args.conv)
+    out = {
+        "track": args.track,
+        "timestamp_utc": _now_iso(),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "rollover_zone": st["rollover_zone"],
+        "live_ctx_tokens": st["live_ctx_tokens"],
+        "lakshmi_telemetry": st["lakshmi_telemetry"],
+        "live_log_tails": log_tails,
+        "reality_probes": probe_rep,
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def do_pour(
+    track: str,
+    conv_prefix: str | None,
+    pins: list[str],
+    probes: list[str] | None = None,
+    anti_patterns: list[str] | None = None,
+    live_logs: list[str] | None = None,
+    next_action: str = "",
+    cwd: str | None = None,
+    save_gen3: bool = True,
+    include_siblings: bool = True,
+    auto_sim_failures: bool = False,
+    synthetic_raw_md: str | None = None,
+    synthetic_src_tokens: int | None = None,
+    raw_file: str | None = None,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    tdir = _track_dir(track)
+    chain = _load_chain(tdir)
+    pool_seq = len(chain) + 1
+    prev_ent = chain[-1] if chain else {}
+    prev_sha = str(prev_ent.get("crystal_sha256") or "GENESIS")
+    prev_spine_sha = str(prev_ent.get("epoch_spine_sha256") or "")
+
+    invariants, superseded_ledger, pruned_keys = _merge_typed_invariants(
+        prev_ent.get("invariants"),
+        prev_ent.get("superseded_ledger"),
+        pins,
+        probes or [],
+        pool_seq,
+    )
+    ap_dict = _merge_anti_patterns(
+        prev_ent.get("anti_patterns"),
+        anti_patterns or [],
+        auto_sim_query=(track if auto_sim_failures else None),
+    )
+
+    cid, tpath = _find_transcript(conv_prefix)
+    cid_str = cid or (conv_prefix or f"pool_{pool_seq}")
+    tinfo = _measure_transcript(tpath)
+    src_tokens = synthetic_src_tokens if synthetic_src_tokens is not None else int(tinfo["est_tokens"])
+
+    raw_md_path = tdir / f"pool_{pool_seq:03d}_raw_handoff.md"
+    rec_path = tdir / f"pool_{pool_seq:03d}_handoff_receipt.json"
+    raw_handoff_md = ""
+
+    if synthetic_raw_md is not None:
+        raw_handoff_md = synthetic_raw_md
+        raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
+    elif raw_file and Path(raw_file).is_file():
+        raw_handoff_md = Path(raw_file).read_text(encoding="utf-8", errors="replace")
+        raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
+    elif WM_HANDOFF.is_file():
+        inner_env = {**os.environ, "WM_WATERFALL_INNER": "1"}
+        if save_gen3:
+            _run_cmd([sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--flush-wm3"], timeout_s=15, env=inner_env)
+        cmd = [sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--out", str(raw_md_path), "--emit-receipt", str(rec_path)]
+        if conv_prefix:
+            cmd.extend(["--conv", conv_prefix])
+        if cwd:
+            cmd.extend(["--cwd", cwd])
+        if save_gen3:
+            cmd.append("--save-wm3")
+        rc, out, err = _run_cmd(cmd, timeout_s=45, env=inner_env)
+        if rc == 0 and raw_md_path.is_file():
+            raw_handoff_md = raw_md_path.read_text(encoding="utf-8", errors="replace")
+        elif rc == 0 and out.strip():
+            raw_handoff_md = out.strip()
+            raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
+        else:
+            raw_handoff_md = f"(wm-handoff fallback: rc={rc}, err={err[:200]})"
+            raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
+
+    # Layer A: Immutable Epoch Spine
+    epoch_spine_md = _build_epoch_spine(track, invariants, ap_dict)
+    epoch_spine_sha = _sha256_text(epoch_spine_md)
+    spine_unchanged = bool(prev_spine_sha and prev_spine_sha == epoch_spine_sha)
+    (tdir / "LATEST_EPOCH_SPINE.md").write_text(epoch_spine_md, encoding="utf-8")
+
+    siblings = _collect_sibling_tracks(track) if include_siblings else []
+    sup_this_pool = [s for s in superseded_ledger if s.get("superseded_at_pool", 0) >= max(1, pool_seq - 1)]
+
+    # Layer A + B: Turn-0 Crystal (zero volatile live-log tails!)
+    crystal_md = _build_turn0_crystal(
+        track=track,
+        pool_seq=pool_seq,
+        conv_id=cid_str,
+        prev_sha=prev_sha,
+        epoch_spine_md=epoch_spine_md,
+        epoch_spine_sha=epoch_spine_sha,
+        superseded_recent=sup_this_pool,
+        next_action=next_action,
+        raw_handoff_md=raw_handoff_md,
+        history_index=chain,
+        siblings=siblings,
+    )
+    crystal_path = tdir / f"pool_{pool_seq:03d}_turn0_crystal.md"
+    crystal_path.write_text(crystal_md, encoding="utf-8")
+    latest_path = tdir / "LATEST_TURN0_CRYSTAL.md"
+    latest_path.write_text(crystal_md, encoding="utf-8")
+    crystal_sha = _sha256_text(crystal_md)
+    turn0_tok = _est_tokens(crystal_md)
+    spine_tok = _est_tokens(epoch_spine_md)
+
+    # Index into hot SQLite FTS5 sidecar (`<5 ms`)
+    ts_utc = _now_iso()
+    docs_to_index = [
+        ("turn0", str(crystal_path), crystal_sha, crystal_md),
+        ("raw", str(raw_md_path), _sha256_text(raw_handoff_md), raw_handoff_md),
+    ]
+    if superseded_ledger:
+        sup_txt = "\n".join(json.dumps(s) for s in superseded_ledger)
+        docs_to_index.append(("superseded", str(tdir / "chain.jsonl"), _sha256_text(sup_txt), sup_txt))
+    fts_index_ms = _index_pool_docs(track, pool_seq, docs_to_index, ts_utc)
+
+    # Optional on-disk reality probe pass
+    probe_report = run_reality_probes(invariants)
+
+    gen3_ok = False
+    if save_gen3 and WM3.is_file():
+        summary = (
+            f"Waterfall v2 Pool #{pool_seq} sealed for track={track} (sha={crystal_sha[:16]}, "
+            f"spine={epoch_spine_sha[:12]}, invariants={len(invariants)}, anti_patterns={len(ap_dict)}, "
+            f"turn0_tok={turn0_tok}). Crystal: {crystal_path}"
+        )
+        rc3, _, _ = _run_cmd([
+            str(WM3), "--store", str(GEN3_STORE), "session", "checkpoint",
+            "--session-id", cid_str,
+            "--agent-id", "wm-waterfall-v2",
+            "--checkpoint-type", "handoff",
+            "--track", track,
+            "--summary", summary,
+            "--next-queue", next_action or f"Resume from {latest_path}",
+        ], timeout_s=20)
+        gen3_ok = (rc3 == 0)
+
+    merged_logs = live_logs if (live_logs is not None and len(live_logs) > 0) else list(prev_ent.get("live_logs") or [])
+    entry = {
+        "schema_version": "waterfall/2.0",
+        "pool_seq": pool_seq,
+        "timestamp_utc": ts_utc,
+        "track": track,
+        "conv_id": cid_str,
+        "prev_pool_sha256": prev_sha,
+        "epoch_spine_sha256": epoch_spine_sha,
+        "epoch_spine_unchanged": spine_unchanged,
+        "epoch_spine_tokens": spine_tok,
+        "crystal_sha256": crystal_sha,
+        "crystal_path": str(crystal_path),
+        "raw_handoff_path": str(raw_md_path),
+        "est_source_tokens": src_tokens,
+        "turn0_tokens": turn0_tok,
+        "compression_ratio_x": round(src_tokens / max(1, turn0_tok), 2),
+        "invariants": invariants,
+        "pruned_ephemerals": pruned_keys,
+        "superseded_ledger": superseded_ledger,
+        "anti_patterns": ap_dict,
+        "live_logs": merged_logs,
+        "next_action": next_action,
+        "reality_probes": probe_report,
+        "fts_index_ms": fts_index_ms,
+        "gen3_checkpoint_ok": gen3_ok,
+        "pour_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+    }
+    with open(tdir / "chain.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+    return entry
+
+
+def cmd_pour(args: argparse.Namespace) -> int:
+    entry = do_pour(
+        track=args.track,
+        conv_prefix=args.conv,
+        pins=args.pin or [],
+        probes=args.probe or [],
+        anti_patterns=args.anti_pattern or [],
+        live_logs=args.live_log or [],
+        next_action=args.next or "",
+        cwd=args.cwd,
+        save_gen3=not args.no_gen3,
+        include_siblings=not args.no_siblings,
+        auto_sim_failures=args.auto_sim_failures,
+        synthetic_src_tokens=args.src_tokens,
+        raw_file=args.raw_file,
+    )
+    print(json.dumps(entry, indent=2))
+    return 0
+
+
+def do_recall(
+    track: str,
+    query: str,
+    limit: int = 5,
+    query_gen3: bool = False,
+    query_sim: bool = True,
+    include_superseded: bool = False,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    fts_hits = _fts_search(track, query, limit=limit, include_superseded=include_superseded)
+    fts_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    sim_snip = ""
+    if query_sim and WM_SIM.is_file():
+        rc, out, _ = _run_cmd([str(WM_SIM), "query", query, "--include-failures"], timeout_s=5)
+        if rc == 0:
+            sim_snip = out[:700].strip()
+
+    gen3_snip = ""
+    if query_gen3 and WM3.is_file():
+        rc, out, _ = _run_cmd(
+            [str(WM3), "--store", str(GEN3_STORE), "recall", "--limit", "3",
+             "--inspect-promise", "strict-zero-write", query],
+            timeout_s=35,
+        )
+        if rc == 0:
+            gen3_snip = out[:900].strip()
+
+    return {
+        "track": track,
+        "query": query,
+        "fts5_ms": fts_ms,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "waterfall_hits": fts_hits,
+        "sim_recall_preview": sim_snip,
+        "gen3_recall_preview": gen3_snip,
+        "note": "Use MCP memory_recall for <50ms warm Gen3 recall inside an active agent session; pass --gen3 here for cold CLI LMDB lookup.",
+    }
+
+
+def cmd_recall(args: argparse.Namespace) -> int:
+    res = do_recall(
+        args.track,
+        args.query,
+        limit=args.limit,
+        query_gen3=args.gen3,
+        query_sim=not args.no_sim,
+        include_superseded=args.include_superseded,
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    ok, errs, n, probes = verify_chain(_track_dir(args.track), run_probes=args.probe)
+    out = {"track": args.track, "pools": n, "merkle_chain_valid": ok, "errors": errs}
+    if probes is not None:
+        out["reality_probes"] = probes
+    print(json.dumps(out, indent=2))
+    return 0 if ok else 1
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    """Proactive Lakshmi Pre-Cliff Auto-Pour (`85k` draft -> `105k` seal + 1-line rollover banner)."""
+    tdir = _track_dir(args.track)
+    st = _compute_status(args.track, args.conv, soft_tok=args.soft_tok, hard_tok=args.hard_tok)
+    zone = st["rollover_zone"]
+    action = "NOOP_GREEN"
+    artifact = st["latest_crystal"]
+
+    if zone == "YELLOW_POUR_READY":
+        # Non-intrusive draft crystal pre-spool (does not advance Merkle chain)
+        draft_path = tdir / "DRAFT_PRECLIFF_CRYSTAL.md"
+        cid, _ = _find_transcript(args.conv)
+        if WM_HANDOFF.is_file():
+            cmd = [sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--out", str(draft_path)]
+            if cid:
+                cmd.extend(["--conv", cid])
+            _run_cmd(cmd, timeout_s=30, env={**os.environ, "WM_WATERFALL_INNER": "1"})
+        action = "PREPOURED_DRAFT"
+        artifact = str(draft_path)
+    elif zone == "RED_ROLLOVER_NOW":
+        if args.auto_seal:
+            ent = do_pour(
+                track=args.track,
+                conv_prefix=args.conv,
+                pins=[],
+                next_action="Auto-sealed at Lakshmi RED pre-cliff threshold; continue from LATEST_TURN0_CRYSTAL.md.",
+                save_gen3=not args.no_gen3,
+            )
+            action = f"AUTO_SEALED_POOL_{ent['pool_seq']}"
+            artifact = ent["crystal_path"]
+        else:
+            action = "ROLLOVER_RECOMMENDED"
+
+    out = {
+        "track": args.track,
+        "rollover_zone": zone,
+        "live_ctx_tokens": st["live_ctx_tokens"],
+        "live_ctx_source": st["live_ctx_source"],
+        "action": action,
+        "crystal_path": artifact,
+        "rollover_prompt": (
+            f"Read {tdir / 'LATEST_TURN0_CRYSTAL.md'}, run `wm-waterfall pulse --track {args.track} --probe`, "
+            f"and continue cleanly from Immediate Next Action."
+        ),
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_bench(args: argparse.Namespace) -> int:
+    """Delegate quick quantitative bench on isolated temp store (full A/B eval lives in waterfall_eval_v1.py)."""
+    t_all = time.perf_counter()
+    cid, tpath = _find_transcript(args.conv)
+    real_tinfo = _measure_transcript(tpath)
+
+    with tempfile.TemporaryDirectory(prefix="wm_wf2_bench_") as td:
+        global WF_ROOT
+        old_root = WF_ROOT
+        WF_ROOT = Path(td)
+        try:
+            # Create a real probe target file to verify <10ms on-disk SHA probing
+            probe_f = Path(td) / "ckpt_probe.bin"
+            probe_f.write_bytes(b"VALKYRIE_M4_LEG3_264M_WEIGHTS_CANARY")
+            probe_sha = _sha256_file_prefix(probe_f, 16)
+
+            real_entry = do_pour(
+                track="bench_real_live",
+                conv_prefix=cid,
+                pins=[
+                    "immutable:LEG3_264M_SHA=9e4940c73cfb0a21",
+                    "versioned:ACTIVE_METRIC=FineMath_6.695_GSM8K_10.94pct",
+                    "ephemeral(2):TEMP_JOB=WaveF7_T4_running",
+                ],
+                probes=[f"LEG3_264M_SHA=sha256:{probe_f}:{probe_sha}"],
+                anti_patterns=[
+                    "WM_HANDOFF_FLUSH=Never combine --flush-wm3 with --out (exits early)",
+                    "T4_BF16_EMU=Gate bfloat16 on device_capability >= 8 (T4 emulates bf16)",
+                ],
+                live_logs=["/tmp/wave_f7_live.log"],
+                next_action="Run local Safe-Rust parity & CPU tok/s via valkyrie-m4-engine.",
+                save_gen3=False,
+                include_siblings=False,
+            )
+
+            seed_probes = {f"INV_{i:02d}": f"sha_{hashlib.sha256(f'p_{i}'.encode()).hexdigest()[:16]}" for i in range(1, 21)}
+            hop_metrics: list[dict[str, Any]] = []
+            cum_tok = 0
+            for hop in range(1, args.hops + 1):
+                pins_h = (
+                    [f"immutable:{k}={v}" for k, v in seed_probes.items()]
+                    + ["versioned:FLAGSHIP_GSM8K=9.38pct", "ephemeral(2):WAVE_F7_LOCK=active"]
+                    if hop == 1
+                    else ([f"versioned:FLAGSHIP_GSM8K={9.38 + 1.56 * (hop - 1):.2f}pct"] if hop in (2, 5) else [])
+                )
+                syn_raw = f"### Pool #{hop}\n- HOP_{hop}_UNIQUE_FACT=val_{hop:04x}cafe\n"
+                ent = do_pour(
+                    track="bench_multihop",
+                    conv_prefix=f"sim-pool-{hop}",
+                    pins=pins_h,
+                    probes=([f"INV_01=sha256:{probe_f}:{probe_sha}"] if hop == 1 else []),
+                    anti_patterns=(["NO_WS_SANDBOX=Sandbox blocks WS upgrades; use colab MCP HTTPS"] if hop == 1 else []),
+                    next_action=f"Proceed to Wave F{6 + hop}",
+                    save_gen3=False,
+                    include_siblings=False,
+                    synthetic_raw_md=syn_raw,
+                    synthetic_src_tokens=105_000,
+                )
+                cum_tok += 105_000
+                ctxt = Path(ent["crystal_path"]).read_text(encoding="utf-8")
+                retained = sum(1 for k, v in seed_probes.items() if (k in ctxt and v in ctxt))
+                hop_metrics.append({
+                    "hop": hop,
+                    "cumulative_effective_tokens": cum_tok,
+                    "turn0_tokens": ent["turn0_tokens"],
+                    "spine_tokens": ent["epoch_spine_tokens"],
+                    "spine_unchanged": ent["epoch_spine_unchanged"],
+                    "hot_window_headroom_pct": round(100.0 * (1.0 - ent["turn0_tokens"] / 120_000.0), 2),
+                    "invariants_retained": f"{retained}/{len(seed_probes)}",
+                    "invariants_retention_pct": round(100.0 * retained / len(seed_probes), 2),
+                    "pruned_ephemerals": ent["pruned_ephemerals"],
+                    "fts_index_ms": ent["fts_index_ms"],
+                    "pour_ms": ent["pour_ms"],
+                })
+
+            merkle_ok, merkle_errs, _, probe_rep = verify_chain(_track_dir("bench_multihop"), run_probes=True)
+            rec_fts = do_recall("bench_multihop", "HOP_1_UNIQUE_FACT 0001cafe", query_gen3=False, query_sim=False)
+            rec_sup = do_recall("bench_multihop", "FLAGSHIP_GSM8K 9.38pct", query_gen3=False, query_sim=False, include_superseded=True)
+
+            # Tamper test: mutate probe file and verify reality probe catches it
+            probe_f.write_bytes(b"TAMPERED_WEIGHTS")
+            ok_after_tamper, _, _, tamper_rep = verify_chain(_track_dir("bench_multihop"), run_probes=True)
+
+            rep = {
+                "schema_version": "waterfall/2.0",
+                "timestamp_utc": _now_iso(),
+                "source_conv_id": cid,
+                "real_transcript_est_tokens": real_tinfo["est_tokens"],
+                "real_turn0_crystal_tokens": real_entry["turn0_tokens"],
+                "real_compression_ratio_x": real_entry["compression_ratio_x"],
+                "real_pour_ms": real_entry["pour_ms"],
+                "real_hot_window_headroom_pct": round(100.0 * (1.0 - real_entry["turn0_tokens"] / 120_000.0), 2),
+                "multihop_hops": args.hops,
+                "multihop_cumulative_effective_tokens": cum_tok,
+                "multihop_merkle_chain_valid": merkle_ok,
+                "multihop_merkle_errors": merkle_errs,
+                "multihop_final_retention_pct": hop_metrics[-1]["invariants_retention_pct"],
+                "ephemeral_ttl_auto_pruned": any("WAVE_F7_LOCK" in h["pruned_ephemerals"] for h in hop_metrics),
+                "spine_cache_lock_hops": sum(1 for h in hop_metrics if h["spine_unchanged"]),
+                "fts5_deep_recall_pool1_found": any(h["pool_seq"] == 1 for h in rec_fts["waterfall_hits"]),
+                "fts5_deep_recall_ms": rec_fts["fts5_ms"],
+                "superseded_history_recall_found": any(h["kind"] == "superseded" for h in rec_sup["waterfall_hits"]),
+                "reality_probe_clean_pass": bool(probe_rep and probe_rep["all_ok"]),
+                "reality_probe_ms": probe_rep["elapsed_ms"] if probe_rep else None,
+                "reality_probe_tamper_caught": (not ok_after_tamper and bool(tamper_rep and tamper_rep["failed"] == 1)),
+                "hops": hop_metrics,
+                "total_bench_ms": round((time.perf_counter() - t_all) * 1000.0, 1),
+            }
+        finally:
+            WF_ROOT = old_root
+
+    md = [
+        "# Crystal Waterfall v2.0 (`wm-waterfall`) — Quantitative Benchmark Report",
+        "",
+        f"- **Timestamp (UTC):** `{rep['timestamp_utc']}` · **Total Runtime:** `{rep['total_bench_ms']} ms` (`$0.00` local CPU)",
+        f"- **Real Active Session (`{str(cid)[:8]}`):** **`{rep['real_transcript_est_tokens']:,}` → `{rep['real_turn0_crystal_tokens']:,}` Turn-0 tok** (**`{rep['real_compression_ratio_x']}×`** compression, **`{rep['real_hot_window_headroom_pct']}%`** hot-cache headroom, pour `{rep['real_pour_ms']} ms`)",
+        f"- **5-Hop Cascade (`{rep['multihop_cumulative_effective_tokens']:,}` Effective Tokens):**",
+        f"  - Verbatim Immutable Pin Retention (`20/20` at Hop `#{args.hops}`): **`{rep['multihop_final_retention_pct']}%`**",
+        f"  - Ephemeral TTL Auto-Pruning (`WAVE_F7_LOCK` pruned on Hop `#3`): **`{rep['ephemeral_ttl_auto_pruned']}`**",
+        f"  - Layer-A Immutable Spine Byte-Identical Cache-Lock Hops: **`{rep['spine_cache_lock_hops']}/{args.hops - 1}`**",
+        f"  - SQLite FTS5 + BM25 Pool `#1` Recall from Pool `#{args.hops}`: **`Found={rep['fts5_deep_recall_pool1_found']}`** in **`{rep['fts5_deep_recall_ms']} ms`**",
+        f"  - Superseded-Value History Recall (`--include-superseded`): **`Found={rep['superseded_history_recall_found']}`**",
+        f"  - On-Disk SHA-256 Reality Probe: **Clean=`{rep['reality_probe_clean_pass']}` (`{rep['reality_probe_ms']} ms`), Tamper Caught=`{rep['reality_probe_tamper_caught']}`**",
+        "",
+        "| Hop | Cumulative Context | Turn-0 Tok | Spine Tok | Spine Cache-Lock | Pin Retention | FTS5 Write | Pour Latency |",
+        "| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for h in rep["hops"]:
+        md.append(
+            f"| Pool `#{h['hop']}` | `{h['cumulative_effective_tokens']:,}` tok | `{h['turn0_tokens']}` | "
+            f"`{h['spine_tokens']}` | `{'LOCKED' if h['spine_unchanged'] else 'UPDATED'}` | "
+            f"**`{h['invariants_retained']} ({h['invariants_retention_pct']}%)`** | `{h['fts_index_ms']} ms` | `{h['pour_ms']} ms` |"
+        )
+    md.append("")
+    md_text = "\n".join(md)
+    if args.out_md:
+        Path(args.out_md).write_text(md_text, encoding="utf-8")
+    if args.out_json:
+        Path(args.out_json).write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    print(md_text)
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="wm-waterfall", description="WhiteMagic Endless Crystal Waterfall v2.0 CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_st = sub.add_parser("status", help="Inspect live Lakshmi telemetry, rollover zone, and chain integrity")
+    p_st.add_argument("--track", default="nextgen_models_valkyrie_m4")
+    p_st.add_argument("--conv", default=None)
+
+    p_pl = sub.add_parser("pulse", help="Layer-C dynamic post-Turn-0 volatile pulse (live log tails, vitals, probes)")
+    p_pl.add_argument("--track", default="nextgen_models_valkyrie_m4")
+    p_pl.add_argument("--conv", default=None)
+    p_pl.add_argument("--probe", action="store_true")
+
+    p_pr = sub.add_parser("pour", help="Seal current pool into Split-Horizon Turn-0 Crystal + FTS5 + Gen3 checkpoint")
+    p_pr.add_argument("--track", default="nextgen_models_valkyrie_m4")
+    p_pr.add_argument("--conv", default=None)
+    p_pr.add_argument("--cwd", default=None)
+    p_pr.add_argument("--pin", action="append", default=[], help="[immutable:|versioned:|ephemeral(N):]KEY=VALUE")
+    p_pr.add_argument("--probe", action="append", default=[], help="KEY=exists:/p | sha256:/p:<hex> | socket:/p")
+    p_pr.add_argument("--anti-pattern", action="append", default=[], help="KEY=Negative-knowledge lesson to never repeat")
+    p_pr.add_argument("--live-log", action="append", default=[], help="Active background log path (surfaced in Layer-C pulse)")
+    p_pr.add_argument("--next", default="")
+    p_pr.add_argument("--no-gen3", action="store_true")
+    p_pr.add_argument("--no-siblings", action="store_true")
+    p_pr.add_argument("--auto-sim-failures", action="store_true")
+    p_pr.add_argument("--raw-file", default=None, help="Pre-built raw CliffCompaction markdown path (skips re-running wm-handoff)")
+    p_pr.add_argument("--src-tokens", type=int, default=None, help="Optional source context token count override")
+
+    p_rc = sub.add_parser("recall", help="<5 ms SQLite FTS5+BM25 recall across all pools + SIM (+ optional --gen3)")
+    p_rc.add_argument("--track", default="nextgen_models_valkyrie_m4")
+    p_rc.add_argument("query")
+    p_rc.add_argument("--limit", type=int, default=5)
+    p_rc.add_argument("--gen3", action="store_true", help="Also run cold CLI wm3 recall (~25s); default uses FTS5+SIM")
+    p_rc.add_argument("--no-sim", action="store_true")
+    p_rc.add_argument("--include-superseded", action="store_true")
+
+    p_vf = sub.add_parser("verify", help="Verify SHA-256 Merkle chain integrity + optional --probe reality checks")
+    p_vf.add_argument("--track", default="nextgen_models_valkyrie_m4")
+    p_vf.add_argument("--probe", action="store_true")
+
+    p_wt = sub.add_parser("watch", help="Proactive Lakshmi pre-cliff guard (85k draft -> 105k seal/rollover banner)")
+    p_wt.add_argument("--track", default="nextgen_models_valkyrie_m4")
+    p_wt.add_argument("--conv", default=None)
+    p_wt.add_argument("--soft-tok", type=int, default=SOFT_ROLLOVER_TOK)
+    p_wt.add_argument("--hard-tok", type=int, default=HARD_ROLLOVER_TOK)
+    p_wt.add_argument("--auto-seal", action="store_true")
+    p_wt.add_argument("--no-gen3", action="store_true")
+
+    p_bn = sub.add_parser("bench", help="Run quantitative Waterfall v2.0 benchmark")
+    p_bn.add_argument("--track", default="nextgen_models_valkyrie_m4")
+    p_bn.add_argument("--conv", default=None)
+    p_bn.add_argument("--hops", type=int, default=5)
+    p_bn.add_argument("--out-md", default="")
+    p_bn.add_argument("--out-json", default="")
+
+    args = ap.parse_args()
+    dispatch = {
+        "status": cmd_status,
+        "pulse": cmd_pulse,
+        "pour": cmd_pour,
+        "recall": cmd_recall,
+        "verify": cmd_verify,
+        "watch": cmd_watch,
+        "bench": cmd_bench,
+    }
+    return dispatch[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

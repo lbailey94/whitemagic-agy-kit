@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -568,6 +569,121 @@ def build_receipt_v12(st: dict, gs, surf: str, digest: str, crystal: str, tp: Pa
     return core
 
 
+def _resolve_waterfall_bin() -> Path | None:
+    env_bin = os.environ.get("WM_WATERFALL_BIN", "").strip()
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file():
+            return p
+    sibling = Path(__file__).resolve().parent / "wm-waterfall"
+    if sibling.is_file():
+        return sibling
+    which_bin = shutil.which("wm-waterfall")
+    if which_bin:
+        return Path(which_bin)
+    local_bin = Path.home() / ".local" / "bin" / "wm-waterfall"
+    if local_bin.is_file():
+        return local_bin
+    return None
+
+
+def _derive_track_slug(cwd: str) -> str:
+    name = ""
+    if cwd and Path(cwd).is_dir():
+        try:
+            r = subprocess.run(
+                ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                name = Path(r.stdout.strip()).name
+        except Exception:
+            pass
+        if not name:
+            name = Path(cwd).resolve().name
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", name.strip()).strip("_")
+    return slug or "default"
+
+
+def _pour_crystal_waterfall(
+    args,
+    st: dict,
+    raw_crystal: str,
+) -> tuple[str, dict | None]:
+    """Pour raw CliffCompaction crystal into a Split-Horizon Crystal Waterfall v2 pool."""
+    wf_bin = _resolve_waterfall_bin()
+    if wf_bin is None:
+        if args.track or args.waterfall:
+            sys.stderr.write("wm-handoff: wm-waterfall binary not found; falling back to raw CliffCompaction\n")
+        return raw_crystal, None
+
+    track = re.sub(r"[^a-zA-Z0-9._-]+", "_", (args.track or "").strip()).strip("_") or _derive_track_slug(args.cwd)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix="wm_ho_raw_",
+            suffix=".md",
+            delete=False,
+        ) as tf:
+            tf.write(raw_crystal)
+            tmp_path = Path(tf.name)
+
+        cmd = [
+            sys.executable,
+            "-S",
+            str(wf_bin),
+            "pour",
+            "--track",
+            track,
+            "--conv",
+            str(st["conv_id"]),
+            "--cwd",
+            args.cwd,
+            "--raw-file",
+            str(tmp_path),
+            "--src-tokens",
+            str(int(st.get("last_ctx") or 0)),
+        ]
+        for pin in (args.pin or []):
+            cmd.extend(["--pin", pin])
+        for ap_item in (args.anti_pattern or []):
+            cmd.extend(["--anti-pattern", ap_item])
+        if args.next:
+            cmd.extend(["--next", args.next])
+        if args.save_wm3:
+            cmd.append("--no-gen3")
+
+        env = {**os.environ, "WM_WATERFALL_INNER": "1"}
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=45, env=env)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:200]
+            sys.stderr.write(f"wm-handoff: wm-waterfall pour warning ({err}); using raw CliffCompaction\n")
+            return raw_crystal, None
+
+        entry = json.loads(proc.stdout)
+        cpath = Path(str(entry.get("crystal_path") or ""))
+        latest = cpath.parent / "LATEST_TURN0_CRYSTAL.md" if cpath.name else Path()
+        target = latest if latest.is_file() else cpath
+        if target.is_file():
+            sys.stderr.write(
+                f"[wm-waterfall] Poured Pool #{entry.get('pool_seq')} track={track} -> {target}\n"
+            )
+            return target.read_text(encoding="utf-8"), entry
+    except Exception as exc:
+        sys.stderr.write(f"wm-handoff: wm-waterfall pour warning ({exc}); using raw CliffCompaction\n")
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+    return raw_crystal, None
+
+
 def main():
     ap = argparse.ArgumentParser(description="Emit a zero-paraphrase CliffCompaction handoff crystal for clean session resets.")
     ap.add_argument("--conv", help="Conversation ID prefix (defaults to newest transcript)")
@@ -586,6 +702,12 @@ def main():
     ap.add_argument("--flush-wm3", action="store_true", help="Flush pending_crystals.jsonl into WhiteMagic Gen3 LMDB safely and exit")
     ap.add_argument("--dry-run", action="store_true", help="Preview --flush-wm3 without mutating Gen3 LMDB or spool")
     ap.add_argument("--json", action="store_true", help="Emit JSON output (for --flush-wm3)")
+    ap.add_argument("--track", default=None, help="Crystal Waterfall v2 track slug (triggers waterfall pool compaction)")
+    ap.add_argument("--pin", action="append", default=[], help="Typed Waterfall v2 pin ([immutable:|versioned:|ephemeral(N):]KEY=VAL)")
+    ap.add_argument("--anti-pattern", action="append", default=[], help="Waterfall v2 negative-knowledge entry ([KEY=]TEXT)")
+    ap.add_argument("--next", default="", help="Immediate next action for Waterfall v2 crystal")
+    ap.add_argument("--waterfall", action="store_true", help="Force Crystal Waterfall v2 pool compaction")
+    ap.add_argument("--no-waterfall", "--legacy", dest="no_waterfall", action="store_true", help="Bypass Crystal Waterfall v2 and emit raw CliffCompaction")
     args = ap.parse_args()
 
     if args.flush_wm3:
@@ -670,6 +792,21 @@ def main():
         body = body[:6750] + "\n... [verbatim truncation cap reached]"
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
     crystal = f"{body}\n\n`crystal_sha256={digest} | est_tokens~{len(body)//4}`\n"
+
+    inner_guard = os.environ.get("WM_WATERFALL_INNER") == "1"
+    want_waterfall = (
+        not args.no_waterfall
+        and not args.spool
+        and not inner_guard
+        and (
+            bool(args.track)
+            or args.waterfall
+            or int(st.get("last_ctx") or 0) >= 85_000
+            or os.environ.get("WM_HANDOFF_WATERFALL") == "1"
+        )
+    )
+    if want_waterfall:
+        crystal, _ = _pour_crystal_waterfall(args, st, crystal)
 
     receipt_path = None
     if args.emit_receipt:

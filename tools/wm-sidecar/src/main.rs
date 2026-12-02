@@ -96,6 +96,14 @@ fn vitals_cache_path() -> PathBuf {
     handoff_cache_dir().join("vitals.json")
 }
 
+fn sanitize_conv_id(conv_id: &str) -> String {
+    conv_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(20)
+        .collect()
+}
+
 fn load_fleet_summary() -> Value {
     let lp = fleet_ledger_path();
     let sp = handoff_cache_dir().join("fleet_state.json");
@@ -1136,7 +1144,11 @@ fn maybe_write_vitals_file_at(path: &Path, vitals: &Value, write_lock: &Mutex<()
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = path.with_file_name(format!(".vitals.json.tmp.{}", std::process::id()));
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("vitals.json");
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
     if let Ok(body) = serde_json::to_string_pretty(vitals) {
         if fs::write(&tmp, format!("{body}\n")).is_ok() {
             let _ = fs::rename(&tmp, path);
@@ -1250,8 +1262,24 @@ fn build_vitals_payload(shared: &AppShared, conv_filter: Option<&str>) -> Value 
         })
     };
 
+    if let Some(cid) = vitals
+        .get("conv_id")
+        .and_then(|x| x.as_str())
+        .map(sanitize_conv_id)
+        .filter(|s| !s.is_empty())
+    {
+        let per_conv = handoff_cache_dir().join(format!("vitals_{cid}.json"));
+        maybe_write_vitals_file_at(&per_conv, &vitals, &shared.vitals_write_lock);
+    }
+
     if conv_filter.is_none() {
-        maybe_write_vitals_file_at(&vitals_cache_path(), &vitals, &shared.vitals_write_lock);
+        let recent_tabs = cands
+            .iter()
+            .filter(|(mt, _, _)| (now_ts - *mt) < 120.0)
+            .count();
+        if recent_tabs < 2 {
+            maybe_write_vitals_file_at(&vitals_cache_path(), &vitals, &shared.vitals_write_lock);
+        }
     }
     vitals
 }

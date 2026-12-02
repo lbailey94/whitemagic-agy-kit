@@ -33,6 +33,44 @@ def _resolve_handoff_bin() -> str:
     return str(local_bin)
 
 
+def _resolve_waterfall_bin() -> Path | None:
+    env_bin = os.environ.get("WM_WATERFALL_BIN", "").strip()
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file():
+            return p
+    sibling = Path(__file__).resolve().parent / "wm-waterfall"
+    if sibling.is_file():
+        return sibling
+    which_bin = shutil.which("wm-waterfall")
+    if which_bin:
+        return Path(which_bin)
+    local_bin = Path.home() / ".local" / "bin" / "wm-waterfall"
+    if local_bin.is_file():
+        return local_bin
+    return None
+
+
+def _derive_track_slug(cwd: str) -> str:
+    name = ""
+    if cwd and Path(cwd).is_dir():
+        try:
+            r = subprocess.run(
+                ["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                name = Path(r.stdout.strip()).name
+        except Exception:
+            pass
+        if not name:
+            name = Path(cwd).resolve().name
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", name.strip()).strip("_")
+    return slug or "default"
+
+
 def _normalize_model(model: str, effort: str) -> str:
     m = model.strip()
     if not m:
@@ -108,6 +146,7 @@ def load_or_build_crystal(args, cache_dir: Path) -> tuple[str, dict | None, Path
             sys.executable,
             "-S",
             handoff_bin,
+            "--no-waterfall",
             "--surface",
             args.surface,
             "--cwd",
@@ -121,7 +160,13 @@ def load_or_build_crystal(args, cache_dir: Path) -> tuple[str, dict | None, Path
             cmd.extend(["--transcript", cached_tp])
         elif args.conv:
             cmd.extend(["--conv", args.conv])
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, "WM_WATERFALL_INNER": "1"},
+        )
         if proc.returncode == 0 and out_md.is_file():
             crystal = out_md.read_text(encoding="utf-8")
             try:
@@ -176,17 +221,90 @@ def main():
     ap.add_argument("--print-crystal", action="store_true", help="Print resolved crystal markdown and exit")
     ap.add_argument("--dry-run", action="store_true", help="Print resolved launch command + receipt metadata without starting launcher")
     ap.add_argument("--print", dest="print_mode", action="store_true", help="Launch in non-interactive --print / exec mode")
+    ap.add_argument("--track", default=None, help="Crystal Waterfall v2 track slug (defaults to git repo / cwd basename)")
+    ap.add_argument("--pin", action="append", default=[], help="Typed Waterfall v2 pin ([immutable:|versioned:|ephemeral(N):]KEY=VAL)")
+    ap.add_argument("--anti-pattern", action="append", default=[], help="Waterfall v2 negative-knowledge entry ([KEY=]TEXT)")
+    ap.add_argument("--next", default="", help="Immediate next action for Waterfall v2 crystal")
+    ap.add_argument("--waterfall", action="store_true", help="Pour Crystal Waterfall v2 pool (default when wm-waterfall is available)")
+    ap.add_argument("--no-waterfall", "--legacy", dest="no_waterfall", action="store_true", help="Disable Crystal Waterfall v2 and use raw CliffCompaction")
     args = ap.parse_args()
 
     cache_dir = Path(os.environ.get("WM_HANDOFF_CACHE_DIR") or str(Path.home() / ".cache" / "wm-handoff"))
     crystal, rec_data, crystal_path = load_or_build_crystal(args, cache_dir)
+
+    wf_entry = None
+    wf_track = ""
+    wf_pulse_cmd = ""
+    wf_recall_cmd = ""
+    wf_bin = _resolve_waterfall_bin()
+    use_waterfall = (
+        not args.no_waterfall
+        and wf_bin is not None
+        and (args.waterfall or bool(args.track) or os.environ.get("WM_RESET_WATERFALL", "1") != "0")
+    )
+    if use_waterfall and wf_bin is not None:
+        wf_track = re.sub(r"[^a-zA-Z0-9._-]+", "_", (args.track or "").strip()).strip("_") or _derive_track_slug(args.cwd)
+        wf_cmd = [
+            sys.executable,
+            "-S",
+            str(wf_bin),
+            "pour",
+            "--track",
+            wf_track,
+            "--cwd",
+            args.cwd,
+            "--raw-file",
+            str(crystal_path),
+        ]
+        conv_ref = args.conv or (rec_data or {}).get("conv_id")
+        if conv_ref:
+            wf_cmd.extend(["--conv", str(conv_ref)])
+        if rec_data and rec_data.get("last_ctx"):
+            wf_cmd.extend(["--src-tokens", str(int(rec_data["last_ctx"]))])
+        for pin in (args.pin or []):
+            wf_cmd.extend(["--pin", pin])
+        for ap_item in (args.anti_pattern or []):
+            wf_cmd.extend(["--anti-pattern", ap_item])
+        if args.next:
+            wf_cmd.extend(["--next", args.next])
+        if args.dry_run or args.print_mode or args.print_crystal:
+            wf_cmd.append("--no-gen3")
+        try:
+            wf_proc = subprocess.run(
+                wf_cmd,
+                capture_output=True,
+                text=True,
+                timeout=45,
+                env={**os.environ, "WM_WATERFALL_INNER": "1"},
+            )
+            if wf_proc.returncode == 0 and wf_proc.stdout.strip():
+                wf_entry = json.loads(wf_proc.stdout)
+                cpath = Path(str(wf_entry.get("crystal_path") or ""))
+                latest = cpath.parent / "LATEST_TURN0_CRYSTAL.md" if cpath.name else Path()
+                target = latest if latest.is_file() else cpath
+                if target.is_file():
+                    crystal = target.read_text(encoding="utf-8")
+                    crystal_path = target
+                wf_pulse_cmd = f"wm-waterfall pulse --track {wf_track} --probe"
+                wf_recall_cmd = f'wm-waterfall recall --track {wf_track} "<query>"'
+                hint = (
+                    f"[wm-waterfall] Turn-0 Crystal: {crystal_path}\n"
+                    f"[wm-waterfall] Pulse:  {wf_pulse_cmd}\n"
+                    f"[wm-waterfall] Recall: {wf_recall_cmd}\n"
+                )
+                sys.stderr.write(hint)
+            else:
+                err = (wf_proc.stderr or wf_proc.stdout or f"rc={wf_proc.returncode}").strip()[:200]
+                sys.stderr.write(f"wm-reset: wm-waterfall pour warning ({err}); using raw CliffCompaction\n")
+        except Exception as exc:
+            sys.stderr.write(f"wm-reset: wm-waterfall pour warning ({exc}); using raw CliffCompaction\n")
 
     if args.print_crystal:
         sys.stdout.write(crystal)
         return
 
     seed_parts = [
-        "Resume cleanly from this verbatim CliffCompaction handoff crystal (stay pinned on this single model; inspect files directly with bounded slices):",
+        "Resume cleanly from this verbatim Crystal Waterfall / CliffCompaction handoff crystal (stay pinned on this single model; inspect files directly with bounded slices):",
         "",
         crystal.strip(),
     ]
@@ -230,6 +348,11 @@ def main():
             "est_tokens": len(crystal) // 4,
             "receipt_schema": (rec_data or {}).get("schema"),
             "crystal_sha256": (rec_data or {}).get("crystal_sha256"),
+            "waterfall_enabled": bool(wf_entry),
+            "waterfall_track": wf_track or None,
+            "waterfall_crystal_path": str(crystal_path) if wf_entry else None,
+            "waterfall_pulse_cmd": wf_pulse_cmd or None,
+            "waterfall_recall_cmd": wf_recall_cmd or None,
             "model": model_id,
             "effort": args.effort if args.launcher == "agy" else None,
             "cwd": args.cwd,
@@ -237,6 +360,14 @@ def main():
         }
         sys.stdout.write(json.dumps(summary, indent=2) + "\n")
         return
+
+    if wf_entry:
+        sys.stdout.write(
+            f"Turn-0 Crystal: {crystal_path}\n"
+            f"Pulse:  {wf_pulse_cmd}\n"
+            f"Recall: {wf_recall_cmd}\n"
+        )
+        sys.stdout.flush()
 
     os.chdir(args.cwd)
     os.execvp(cmd[0], cmd)

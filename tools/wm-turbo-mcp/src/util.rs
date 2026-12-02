@@ -1081,9 +1081,42 @@ pub fn find_executable(name: &str, env_override: Option<&str>) -> Option<PathBuf
     None
 }
 
-pub fn lakshmi_suffix_trailer_from_path(vitals_path: &Path, now_epoch: u64) -> Option<String> {
+pub fn sanitize_conv_id(conv_id: &str) -> String {
+    conv_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(20)
+        .collect()
+}
+
+pub fn resolve_env_conv_id() -> Option<String> {
+    for key in [
+        "WM_CONVERSATION_ID",
+        "AGY_CONVERSATION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_fresh_vitals_json(vitals_path: &Path, now_epoch: u64) -> Option<Value> {
     let raw = fs::read_to_string(vitals_path).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
+    let ts_epoch = v.get("ts_epoch").and_then(|x| x.as_u64())?;
+    let elapsed = now_epoch.saturating_sub(ts_epoch);
+    if elapsed >= 120 {
+        return None;
+    }
+    Some(v)
+}
+
+fn format_lakshmi_trailer_from_value(v: &Value, now_epoch: u64) -> Option<String> {
     let ts_epoch = v.get("ts_epoch").and_then(|x| x.as_u64())?;
     let elapsed = now_epoch.saturating_sub(ts_epoch);
     if elapsed >= 120 {
@@ -1120,6 +1153,62 @@ pub fn lakshmi_suffix_trailer_from_path(vitals_path: &Path, now_epoch: u64) -> O
     ))
 }
 
+pub fn lakshmi_suffix_trailer_from_path(vitals_path: &Path, now_epoch: u64) -> Option<String> {
+    let v = read_fresh_vitals_json(vitals_path, now_epoch)?;
+    format_lakshmi_trailer_from_value(&v, now_epoch)
+}
+
+pub fn lakshmi_suffix_trailer_in_dir(
+    dir: &Path,
+    conv_id: Option<&str>,
+    now_epoch: u64,
+) -> Option<String> {
+    let san = conv_id.map(sanitize_conv_id).unwrap_or_default();
+    if !san.is_empty() {
+        let per_conv = dir.join(format!("vitals_{san}.json"));
+        if let Some(v) = read_fresh_vitals_json(&per_conv, now_epoch) {
+            return format_lakshmi_trailer_from_value(&v, now_epoch);
+        }
+        let global = dir.join("vitals.json");
+        let v = read_fresh_vitals_json(&global, now_epoch)?;
+        if let Some(g_cid) = v
+            .get("conv_id")
+            .or_else(|| v.get("conversation_id"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let g_san = sanitize_conv_id(g_cid);
+            if !g_san.is_empty() && g_san != san {
+                return None;
+            }
+        }
+        return format_lakshmi_trailer_from_value(&v, now_epoch);
+    }
+
+    // Unknown conv_id: if >= 2 distinct fresh vitals_*.json sibling files exist,
+    // global vitals.json is ambiguous across tabs — suppress to prevent false bleed.
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut fresh_tabs = HashSet::new();
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname.starts_with("vitals_") && fname.ends_with(".json") && fname.len() > "vitals_.json".len() {
+                if read_fresh_vitals_json(&p, now_epoch).is_some() {
+                    fresh_tabs.insert(fname.to_string());
+                    if fresh_tabs.len() >= 2 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    lakshmi_suffix_trailer_from_path(&dir.join("vitals.json"), now_epoch)
+}
+
 pub fn lakshmi_suffix_trailer() -> Option<String> {
     if env::var("WM_AGY_BENCH_VANILLA").ok().as_deref() == Some("1")
         || env::var("WM_LAKSHMI_TRAILER_OFF").ok().as_deref() == Some("1")
@@ -1135,7 +1224,8 @@ pub fn lakshmi_suffix_trailer() -> Option<String> {
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_secs();
-    lakshmi_suffix_trailer_from_path(&dir.join("vitals.json"), now_epoch)
+    let conv_id = resolve_env_conv_id();
+    lakshmi_suffix_trailer_in_dir(&dir, conv_id.as_deref(), now_epoch)
 }
 
 pub fn append_trailer_capped(text: String, trailer: &str, max_bytes: usize) -> String {
@@ -1219,6 +1309,142 @@ mod tests {
         let capped = append_trailer_capped(big, &tr, DEFAULT_INLINE_MAX_BYTES);
         assert!(capped.len() <= DEFAULT_INLINE_MAX_BYTES);
         assert!(capped.ends_with(&tr));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lakshmi_conv_id_prefers_per_conv_over_critical_global() {
+        let dir = env::temp_dir().join(format!("wm_lakshmi_ut_pref_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Critical global vitals.json from another tab
+        fs::write(
+            dir.join("vitals.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"conv_id":"tab_crit_999","regime":"critical","ctx_tok":214000,"cache_hit_pct":85.0,"ttl_remaining_sec":120,"recommended_action":"STOP_AND_RESET"}"#,
+        )
+        .unwrap();
+
+        // Per-conv file is nominal -> must return None (NOT critical global)
+        let cid = "tab_fresh_0123456789_extra";
+        let san = sanitize_conv_id(cid);
+        assert_eq!(san, "tab_fresh_0123456789");
+        fs::write(
+            dir.join(format!("vitals_{san}.json")),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"conv_id":"tab_fresh_0123456789_extra","regime":"nominal","ctx_tok":12000,"cache_hit_pct":96.0,"ttl_remaining_sec":290,"recommended_action":"CONTINUE"}"#,
+        )
+        .unwrap();
+        assert_eq!(lakshmi_suffix_trailer_in_dir(&dir, Some(cid), 1010), None);
+
+        // Per-conv file is stressed -> must return per-conv stressed trailer, not critical global
+        fs::write(
+            dir.join(format!("vitals_{san}.json")),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"conv_id":"tab_fresh_0123456789_extra","regime":"stressed","ctx_tok":130000,"cache_hit_pct":91.0,"ttl_remaining_sec":200,"recommended_action":"WRAP_AND_HANDOFF"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lakshmi_suffix_trailer_in_dir(&dir, Some(cid), 1010),
+            Some("\n[lakshmi:stressed ctx=130k hit=91% ttl=190s action=WRAP_AND_HANDOFF]".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lakshmi_conv_id_rejects_mismatched_global_fallback() {
+        let dir = env::temp_dir().join(format!("wm_lakshmi_ut_rej_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Global vitals.json belongs to sibling tab_other -> rejected for tab_mine
+        fs::write(
+            dir.join("vitals.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"conv_id":"tab_other_1234","regime":"critical","ctx_tok":214000,"cache_hit_pct":85.0,"ttl_remaining_sec":120,"recommended_action":"STOP_AND_RESET"}"#,
+        )
+        .unwrap();
+        assert_eq!(lakshmi_suffix_trailer_in_dir(&dir, Some("tab_mine_5678"), 1010), None);
+
+        // Matching conversation_id in global vitals.json -> accepted
+        fs::write(
+            dir.join("vitals.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"conversation_id":"tab_mine_5678","regime":"critical","ctx_tok":214000,"cache_hit_pct":85.0,"ttl_remaining_sec":120,"recommended_action":"STOP_AND_RESET"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lakshmi_suffix_trailer_in_dir(&dir, Some("tab_mine_5678"), 1010),
+            Some("\n[lakshmi:critical ctx=214k hit=85% ttl=110s action=STOP_AND_RESET]".to_string())
+        );
+
+        // Empty conv_id in global vitals.json -> accepted
+        fs::write(
+            dir.join("vitals.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"regime":"stressed","ctx_tok":140000,"cache_hit_pct":90.0,"ttl_remaining_sec":210,"recommended_action":"WRAP_AND_HANDOFF"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            lakshmi_suffix_trailer_in_dir(&dir, Some("tab_mine_5678"), 1010),
+            Some("\n[lakshmi:stressed ctx=140k hit=90% ttl=200s action=WRAP_AND_HANDOFF]".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lakshmi_unknown_conv_id_suppresses_critical_global_on_multitab() {
+        let dir = env::temp_dir().join(format!("wm_lakshmi_ut_multi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("vitals.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"conv_id":"tab_a","regime":"critical","ctx_tok":214000,"cache_hit_pct":85.0,"ttl_remaining_sec":120,"recommended_action":"STOP_AND_RESET"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vitals_tab_a.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"regime":"critical","ctx_tok":214000,"cache_hit_pct":85.0,"ttl_remaining_sec":120}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vitals_tab_b.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1005,"regime":"nominal","ctx_tok":8000,"cache_hit_pct":97.0,"ttl_remaining_sec":295}"#,
+        )
+        .unwrap();
+
+        // >=2 distinct fresh vitals_*.json files -> global vitals.json is ambiguous -> None
+        assert_eq!(lakshmi_suffix_trailer_in_dir(&dir, None, 1010), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_lakshmi_unknown_conv_id_preserves_single_tab_global() {
+        let dir = env::temp_dir().join(format!("wm_lakshmi_ut_single_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("vitals.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"regime":"critical","ctx_tok":214000,"cache_hit_pct":85.0,"ttl_remaining_sec":120,"recommended_action":"STOP_AND_RESET"}"#,
+        )
+        .unwrap();
+        // 1 fresh tab + 1 stale tab (>=120s old) -> <= 1 fresh tab -> preserves global fallback
+        fs::write(
+            dir.join("vitals_tab_a.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":1000,"regime":"critical","ctx_tok":214000}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("vitals_tab_old.json"),
+            r#"{"schema":"lakshmi-vitals/1.0","ts_epoch":800,"regime":"nominal","ctx_tok":5000}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            lakshmi_suffix_trailer_in_dir(&dir, None, 1010),
+            Some("\n[lakshmi:critical ctx=214k hit=85% ttl=110s action=STOP_AND_RESET]".to_string())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

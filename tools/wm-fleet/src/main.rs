@@ -89,6 +89,22 @@ pub(crate) fn vitals_path_for(conv: Option<&str>) -> PathBuf {
     vitals_path_in(&handoff_cache_dir(), conv)
 }
 
+pub(crate) fn resolve_env_conv_id() -> Option<String> {
+    for key in [
+        "WM_CONVERSATION_ID",
+        "AGY_CONVERSATION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ] {
+        if let Ok(val) = env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[allow(dead_code)]
 fn vitals_path() -> PathBuf {
     vitals_path_for(None)
@@ -1111,6 +1127,66 @@ pub(crate) fn read_vitals_from_path(path: &Path) -> VitalsSnapshot {
         model_flips,
         source: path.display().to_string(),
     }
+}
+
+pub(crate) fn read_vitals_for_conv_in(cache_dir: &Path, conv: Option<&str>) -> VitalsSnapshot {
+    let san = conv.map(sanitize_conv_id).unwrap_or_default();
+    if !san.is_empty() {
+        let per_conv = cache_dir.join(format!("vitals_{san}.json"));
+        if per_conv.is_file() {
+            return read_vitals_from_path(&per_conv);
+        }
+        let global = cache_dir.join("vitals.json");
+        if let Ok(raw) = fs::read_to_string(&global) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(g_cid) = v
+                    .get("conv_id")
+                    .or_else(|| v.get("conversation_id"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let g_san = sanitize_conv_id(g_cid);
+                    if !g_san.is_empty() && g_san != san {
+                        return VitalsSnapshot::default();
+                    }
+                }
+            }
+        }
+        return read_vitals_from_path(&global);
+    }
+
+    // Unknown conv_id: if >= 2 fresh vitals_*.json files exist, global vitals.json is ambiguous.
+    let now = unix_now_secs();
+    if let Ok(entries) = fs::read_dir(cache_dir) {
+        let mut fresh_tabs = std::collections::HashSet::new();
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname.starts_with("vitals_") && fname.ends_with(".json") && fname.len() > "vitals_.json".len() {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(ts_ep) = v.get("ts_epoch").and_then(|x| x.as_u64()) {
+                            if ts_ep > 0 && now.saturating_sub(ts_ep) < 120 {
+                                fresh_tabs.insert(fname.to_string());
+                                if fresh_tabs.len() >= 2 {
+                                    return VitalsSnapshot::default();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    read_vitals_from_path(&cache_dir.join("vitals.json"))
+}
+
+pub(crate) fn read_vitals_for_conv(conv: Option<&str>) -> VitalsSnapshot {
+    read_vitals_for_conv_in(&handoff_cache_dir(), conv)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2392,10 +2468,7 @@ fn extract_global_conv_flag(raw_args: &[String]) -> Result<(Option<String>, Vec<
         idx += 1;
     }
     if conv_id.as_deref().map(str::trim).unwrap_or("").is_empty() {
-        conv_id = env::var("WM_CONVERSATION_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| env::var("AGY_CONVERSATION_ID").ok().filter(|s| !s.trim().is_empty()));
+        conv_id = resolve_env_conv_id();
     }
     Ok((conv_id, filtered))
 }
@@ -2545,7 +2618,7 @@ fn main() {
         i += 1;
     }
 
-    let mut vitals = read_vitals_from_path(&vitals_path_for(conv_id.as_deref()));
+    let mut vitals = read_vitals_for_conv(conv_id.as_deref());
     if let Some(c) = ctx_tok_override {
         vitals.ctx_tok = c;
         if c >= CRITICAL_CTX_TOK {
@@ -3932,6 +4005,34 @@ lanes:
         assert_eq!(vitals_path_in(&td, Some("other_missing_conv")), global_p);
         let global_vitals = read_vitals_from_path(&vitals_path_in(&td, Some("other_missing_conv")));
         assert!(global_vitals.is_critical());
+
+        // Cross-tab conv_id mismatch in global vitals.json is rejected by read_vitals_for_conv_in
+        let now_ep = unix_now_secs();
+        fs::write(
+            &global_p,
+            format!(
+                r#"{{"ts_epoch":{now_ep},"conv_id":"sibling_tab_1","regime":"critical","ctx_tok":220000,"current_model":"gemini-4-neon-high","model_flips":2}}"#
+            ),
+        )
+        .unwrap();
+        let rejected = read_vitals_for_conv_in(&td, Some("other_missing_conv"));
+        assert!(!rejected.present);
+        assert!(!rejected.is_critical());
+
+        // Multi-tab (>=2 fresh vitals_*.json) suppresses ambiguous global vitals.json when conv_id is None
+        fs::write(
+            td.join("vitals_tab_one.json"),
+            format!(r#"{{"ts_epoch":{now_ep},"regime":"critical","ctx_tok":220000}}"#),
+        )
+        .unwrap();
+        fs::write(
+            td.join("vitals_tab_two.json"),
+            format!(r#"{{"ts_epoch":{now_ep},"regime":"nominal","ctx_tok":8000}}"#),
+        )
+        .unwrap();
+        let suppressed = read_vitals_for_conv_in(&td, None);
+        assert!(!suppressed.present);
+        assert!(!suppressed.is_critical());
 
         let _ = fs::remove_dir_all(&td);
     }

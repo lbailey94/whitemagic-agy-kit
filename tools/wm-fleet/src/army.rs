@@ -1003,7 +1003,8 @@ fn execute_one_tick(
     let recon_ms = t0.elapsed().as_millis() as u64;
 
     // Step 2: Self-organizing Qin Merit dispatch
-    let vitals = crate::read_vitals_from_path(&crate::vitals_path_for(None));
+    let env_conv = crate::resolve_env_conv_id();
+    let vitals = crate::read_vitals_for_conv(env_conv.as_deref());
     let plan = choose_dispatch_plan(&edicts[idx], &vitals);
 
     update_army_state(

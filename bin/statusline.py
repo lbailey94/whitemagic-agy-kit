@@ -163,17 +163,24 @@ def read_vitals_flips_and_regime(conv_id):
     try:
         hdir = Path(os.environ.get("WM_HANDOFF_CACHE_DIR") or str(Path.home() / ".cache" / "wm-handoff"))
         cands = []
+        san = ""
         if conv_id:
             san = _CONV_SAN_RE.sub("", str(conv_id))[:20] or "default"
-            cands.append(hdir / f"vitals_{san}.json")
-        cands.append(hdir / "vitals.json")
+            cands.append((hdir / f"vitals_{san}.json", True))
+        cands.append((hdir / "vitals.json", False))
         now = time.time()
-        for cp in cands:
+        for cp, is_specific in cands:
             if not cp.is_file():
                 continue
             v = json.loads(cp.read_text(encoding="utf-8"))
             ts = float(v.get("ts_epoch") or 0)
             if (now - ts) < 120.0:
+                if not is_specific and san:
+                    v_cid = str(v.get("conv_id") or v.get("conversation_id") or "").strip()
+                    if v_cid:
+                        v_san = _CONV_SAN_RE.sub("", v_cid)[:20] or "default"
+                        if v_san != san:
+                            continue
                 return int(v.get("model_flips") or 0), str(v.get("regime") or "")
     except Exception:
         pass
