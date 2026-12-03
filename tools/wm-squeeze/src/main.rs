@@ -1134,12 +1134,14 @@ struct HudState {
     warned_120k: bool,
     warned_200k: bool,
     warned_budget: bool,
+    warned_rollover: bool,
     last_flip_step: String,
     last_cold_inv: i64,
     flip_count: u64,
     flip_unc_total: u64,
     last_regime: String,
     pulsed_regimes: String,
+    pulsed_rollover: bool,
 }
 
 fn load_hud_state(sf: &Path) -> HudState {
@@ -1159,12 +1161,14 @@ fn load_hud_state(sf: &Path) -> HudState {
             "warned_120k",
             "warned_200k",
             "warned_budget",
+            "warned_rollover",
             "last_flip_step",
             "last_cold_inv",
             "flip_count",
             "flip_unc_total",
             "last_regime",
             "pulsed_regimes",
+            "pulsed_rollover",
         ],
     );
     if let Some(v) = fields.get("path") { st.path = v.clone(); }
@@ -1174,6 +1178,7 @@ fn load_hud_state(sf: &Path) -> HudState {
     if let Some(v) = fields.get("warned_120k") { st.warned_120k = v == "true"; }
     if let Some(v) = fields.get("warned_200k") { st.warned_200k = v == "true"; }
     if let Some(v) = fields.get("warned_budget") { st.warned_budget = v == "true"; }
+    if let Some(v) = fields.get("warned_rollover") { st.warned_rollover = v == "true"; }
     if let Some(v) = fields.get("last_flip_step") { st.last_flip_step = v.clone(); }
     if let Some(v) = fields.get("last_cold_inv") { st.last_cold_inv = v.parse().unwrap_or(-99); }
     if let Some(v) = fields.get("flip_count") { st.flip_count = v.parse().unwrap_or(0); }
@@ -1184,6 +1189,7 @@ fn load_hud_state(sf: &Path) -> HudState {
         }
     }
     if let Some(v) = fields.get("pulsed_regimes") { st.pulsed_regimes = v.clone(); }
+    if let Some(v) = fields.get("pulsed_rollover") { st.pulsed_rollover = v == "true"; }
     st
 }
 
@@ -1333,7 +1339,7 @@ fn maybe_gc_stale_vitals_stamped(
 
 fn save_hud_state(sf: &Path, st: &HudState) {
     let body = format!(
-        "{{\"path\":\"{}\",\"sz\":{},\"mtime_ns\":{},\"epoch\":{},\"warned_120k\":{},\"warned_200k\":{},\"warned_budget\":{},\"last_flip_step\":\"{}\",\"last_cold_inv\":{},\"flip_count\":{},\"flip_unc_total\":{},\"last_regime\":\"{}\",\"pulsed_regimes\":\"{}\"}}",
+        "{{\"path\":\"{}\",\"sz\":{},\"mtime_ns\":{},\"epoch\":{},\"warned_120k\":{},\"warned_200k\":{},\"warned_budget\":{},\"warned_rollover\":{},\"last_flip_step\":\"{}\",\"last_cold_inv\":{},\"flip_count\":{},\"flip_unc_total\":{},\"last_regime\":\"{}\",\"pulsed_regimes\":\"{}\",\"pulsed_rollover\":{}}}",
         json_escape(&st.path),
         st.sz,
         st.mtime_ns,
@@ -1341,12 +1347,14 @@ fn save_hud_state(sf: &Path, st: &HudState) {
         if st.warned_120k { "true" } else { "false" },
         if st.warned_200k { "true" } else { "false" },
         if st.warned_budget { "true" } else { "false" },
+        if st.warned_rollover { "true" } else { "false" },
         json_escape(&st.last_flip_step),
         st.last_cold_inv,
         st.flip_count,
         st.flip_unc_total,
         json_escape(&st.last_regime),
-        json_escape(&st.pulsed_regimes)
+        json_escape(&st.pulsed_regimes),
+        if st.pulsed_rollover { "true" } else { "false" }
     );
     write_atomic_str(sf, &body);
 }
@@ -1426,6 +1434,74 @@ fn build_handoff_ready_hint(conv_id: &str, san: &str, regime: &str, cur_ctx: u64
     format!(
         "regime={regime} ctx={cur_ctx}\nconv={conv_id}\nwm-handoff --conv {san} --cwd {cwd} --save-wm3 && wm-reset\n"
     )
+}
+
+fn detect_latest_waterfall_track_in(wf_root: &Path) -> String {
+    let mut best: Option<(std::time::SystemTime, String)> = None;
+    let Ok(entries) = fs::read_dir(wf_root) else {
+        return "sangha_army_firecracker".to_string();
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let crystal = p.join("LATEST_TURN0_CRYSTAL.md");
+        if let Ok(meta) = fs::metadata(&crystal) {
+            if let Ok(mtime) = meta.modified() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if !name.is_empty() && best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                    best = Some((mtime, name));
+                }
+            }
+        }
+    }
+    best.map(|(_, name)| name)
+        .unwrap_or_else(|| "sangha_army_firecracker".to_string())
+}
+
+fn detect_latest_waterfall_track() -> String {
+    let wf_root = env::var("WM_WATERFALL_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env::var("WM_WATERFALL_DIR").ok().filter(|s| !s.trim().is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+                .join(".local/share/whitemagic/waterfall")
+        });
+    detect_latest_waterfall_track_in(&wf_root)
+}
+
+fn build_self_rollover_cmd(san: &str, track: &str, cwd: &str) -> String {
+    let cid8: String = san.chars().take(8).collect();
+    let cid8_ref = if cid8.is_empty() { "default" } else { cid8.as_str() };
+    let track_ref = if track.trim().is_empty() {
+        "sangha_army_firecracker"
+    } else {
+        track.trim()
+    };
+    let ws = if cwd.trim().is_empty() {
+        env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ".".to_string())
+    } else {
+        cwd.trim().to_string()
+    };
+    format!("wm-sangha-dispatch self-rollover --source {cid8_ref} --track {track_ref} --workspace \"{ws}\"")
+}
+
+fn build_handoff_ready_hint_with_rollover(
+    conv_id: &str,
+    san: &str,
+    regime: &str,
+    cur_ctx: u64,
+    cwd: &str,
+    track: &str,
+) -> String {
+    let base = build_handoff_ready_hint(conv_id, san, regime, cur_ctx, cwd);
+    let rollover_cmd = build_self_rollover_cmd(san, track, cwd);
+    format!("{base}{rollover_cmd}\n")
 }
 
 struct PlannerTail {
@@ -1583,14 +1659,18 @@ fn run_hud() {
         state.warned_120k = false;
         state.warned_200k = false;
         state.warned_budget = false;
+        state.warned_rollover = false;
         state.flip_count = 0;
         state.flip_unc_total = 0;
         state.last_regime = "nominal".to_string();
         state.pulsed_regimes.clear();
+        state.pulsed_rollover = false;
     } else if cur_ctx < reset_thresh {
         state.warned_120k = false;
         state.warned_200k = false;
+        state.warned_rollover = false;
         state.pulsed_regimes.clear();
+        state.pulsed_rollover = false;
     }
     state.epoch = state.epoch.max(checkpoints);
 
@@ -1759,12 +1839,39 @@ fn run_hud() {
     if let Some(ttl_secs) = resolve_vitals_ttl_secs() {
         maybe_gc_stale_vitals_stamped(&handoff_dir, Some(&san), now_epoch.max(0) as u64, ttl_secs);
     }
-    if is_neon && matches!(regime, "stressed" | "critical") && cur_ctx >= 150_000 {
-        let hint = build_handoff_ready_hint(conv_id, &san, regime, cur_ctx, cwd);
+    let rollover_needed = cur_ctx >= 160_000 || regime == "critical";
+    let write_handoff_ready =
+        rollover_needed || (is_neon && matches!(regime, "stressed" | "critical") && cur_ctx >= 150_000);
+    let rollover_track = if write_handoff_ready {
+        detect_latest_waterfall_track()
+    } else {
+        String::new()
+    };
+    let rollover_full_cmd = if write_handoff_ready {
+        build_self_rollover_cmd(&san, &rollover_track, cwd)
+    } else {
+        String::new()
+    };
+    if write_handoff_ready {
+        let hint = build_handoff_ready_hint_with_rollover(
+            conv_id,
+            &san,
+            regime,
+            cur_ctx,
+            cwd,
+            &rollover_track,
+        );
         write_atomic_str(&handoff_dir.join(format!("handoff_ready_{}.txt", san)), &hint);
     }
+    if rollover_needed && (!is_cli || hud_cli_full) && !state.warned_rollover {
+        alerts.push(format!(
+            "🔄 **Self-Rollover Ready:** `self-rollover: {}` (run via native `run_command` w/ `ANTIGRAVITY_LS_ADDRESS`).",
+            rollover_full_cmd
+        ));
+        state.warned_rollover = true;
+    }
 
-    // 5. Cache-safe AI interoception pulse (only on regime transition, once per regime per epoch, never on nominal)
+    // 5. Cache-safe AI interoception pulse + autonomous self-rollover trigger at >=160k or critical
     let prev_regime = if state.last_regime.is_empty() {
         "nominal".to_string()
     } else {
@@ -1777,20 +1884,31 @@ fn run_hud() {
         .map(|s| s.to_string())
         .collect();
     let pulse_env = env::var("WM_LAKSHMI_AI_PULSE").ok();
+    let pulse_disabled = pulse_env.as_deref() == Some("0");
     let pulse_eligible = match pulse_env.as_deref() {
         Some("0") => false,
         Some("1") => matches!(regime, "conserving" | "stressed" | "critical"),
         _ => matches!(regime, "stressed" | "critical"),
     };
+    let need_regime_pulse =
+        pulse_eligible && regime != prev_regime && !pulsed_list.iter().any(|r| r == regime);
+    let need_rollover_pulse = rollover_needed && !state.pulsed_rollover;
+
     let mut ai_pulse = String::new();
-    if pulse_eligible && regime != prev_regime && !pulsed_list.iter().any(|r| r == regime) {
+    if !pulse_disabled && (need_regime_pulse || need_rollover_pulse) {
         let ctx_k = (cur_ctx + 500) / 1000;
         let hit_i = (hit_pct + 0.5).floor() as u64;
         ai_pulse = format!(
             "[lakshmi:{} ctx={}k hit={}% ttl={}s action={}]",
             regime, ctx_k, hit_i, ttl_rem, recommended_action
         );
-        pulsed_list.push(regime.to_string());
+        if rollover_needed && !rollover_full_cmd.is_empty() {
+            ai_pulse.push_str(&format!(" self-rollover: {}", rollover_full_cmd));
+            state.pulsed_rollover = true;
+        }
+        if regime != "nominal" {
+            pulsed_list.push(regime.to_string());
+        }
         pulsed_list.sort();
         pulsed_list.dedup();
         state.pulsed_regimes = pulsed_list.join(",");
@@ -5271,6 +5389,35 @@ mod tests {
         );
         assert!(hint.contains("stressed"));
         assert!(hint.contains("160000"));
+    }
+
+    #[test]
+    fn test_detect_latest_waterfall_track_and_rollover_hint() {
+        let dir = env::temp_dir().join(format!("wm_squeeze_wf_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(detect_latest_waterfall_track_in(&dir), "sangha_army_firecracker");
+
+        let t1 = dir.join("track_alpha");
+        let t2 = dir.join("track_beta");
+        fs::create_dir_all(&t1).unwrap();
+        fs::create_dir_all(&t2).unwrap();
+        fs::write(t1.join("LATEST_TURN0_CRYSTAL.md"), "alpha").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(t2.join("LATEST_TURN0_CRYSTAL.md"), "beta").unwrap();
+        assert_eq!(detect_latest_waterfall_track_in(&dir), "track_beta");
+
+        let hint = build_handoff_ready_hint_with_rollover(
+            "79ea19f1-11e2-445e-95f4-e23893f0c1f3",
+            "79ea19f1-11e2-445e-9",
+            "critical",
+            165_000,
+            "/work/repo",
+            "track_beta",
+        );
+        assert!(hint.contains(
+            "wm-sangha-dispatch self-rollover --source 79ea19f1 --track track_beta --workspace \"/work/repo\""
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

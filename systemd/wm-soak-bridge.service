@@ -1,6 +1,6 @@
 [Unit]
 Description=WhiteMagic VPS 72h Soak Heartbeat Bridge to Local Gan Ying v2
-After=wm-ganying.service
+After=wm-unifyd.service
 
 [Service]
 Type=oneshot

@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -170,7 +171,129 @@ def _is_remote_preflight(raw_text, local_free_gb, local_gen3_cnt):
     return False
 
 
-def build_brief():
+def _read_active_waterfall_and_ganying(conv_id: str = ""):
+    if os.environ.get("WM_SESSION_START_SKIP_WATERFALL") == "1":
+        return []
+    if (
+        "WM_PREFLIGHT_PATH" in os.environ
+        and "WM_WATERFALL_ROOT" not in os.environ
+        and "WM_WATERFALL_DIR" not in os.environ
+        and "WM_GANYING_DB" not in os.environ
+    ):
+        return []
+
+    out = []
+    wf_root = Path(
+        os.environ.get("WM_WATERFALL_ROOT")
+        or os.environ.get("WM_WATERFALL_DIR")
+        or str(DATA_DIR / "waterfall")
+    )
+    active_track = ""
+    if wf_root.is_dir():
+        best_cfile = None
+        best_mtime = -1.0
+        try:
+            for cfile in wf_root.glob("*/LATEST_TURN0_CRYSTAL.md"):
+                try:
+                    mt = cfile.stat().st_mtime
+                    if mt > best_mtime:
+                        best_mtime = mt
+                        best_cfile = cfile
+                except OSError:
+                    continue
+        except OSError:
+            best_cfile = None
+
+        if best_cfile is not None:
+            track_dir = best_cfile.parent
+            active_track = track_dir.name
+            pool_seq = None
+            spine_sha = ""
+            next_action = ""
+            inv_keys = []
+
+            chain_file = track_dir / "chain.jsonl"
+            if chain_file.is_file():
+                try:
+                    for raw_ln in reversed(chain_file.read_text(encoding="utf-8", errors="replace").splitlines()):
+                        raw_ln = raw_ln.strip()
+                        if not raw_ln:
+                            continue
+                        rec = json.loads(raw_ln)
+                        pool_seq = rec.get("pool_seq")
+                        spine_sha = str(rec.get("epoch_spine_sha256") or "")[:12]
+                        next_action = str(rec.get("next_action") or "").strip()
+                        invs = rec.get("invariants")
+                        if isinstance(invs, dict):
+                            inv_keys = [str(k).split()[0][:24] for k in list(invs.keys())[:3]]
+                        break
+                except Exception:
+                    pass
+
+            if pool_seq is None or not spine_sha:
+                try:
+                    ctext = best_cfile.read_text(encoding="utf-8", errors="replace")
+                    m_pool = re.search(r"Pool\s*`?#(\d+)`?", ctext)
+                    if m_pool and pool_seq is None:
+                        pool_seq = int(m_pool.group(1))
+                    m_sha = re.search(r"Spine SHA\s*`([0-9a-fA-F]+)`", ctext)
+                    if m_sha and not spine_sha:
+                        spine_sha = m_sha.group(1)[:12]
+                    if not next_action:
+                        m_next = re.search(r"###\s*Immediate Next Action\s*\n+(.+?)(?:\n###|\n---|\Z)", ctext, re.S)
+                        if m_next:
+                            next_action = m_next.group(1).strip()
+                    if not inv_keys:
+                        inv_keys = re.findall(r"^- `([A-Za-z0-9_.-]+)`", ctext, re.M)[:3]
+                except Exception:
+                    pass
+
+            wf_parts = [f"[Waterfall] {active_track}"]
+            if pool_seq is not None:
+                wf_parts.append(f"pool=#{pool_seq}")
+            if spine_sha:
+                wf_parts.append(f"spine={spine_sha}")
+            if inv_keys:
+                wf_parts.append(f"pins={','.join(inv_keys)}")
+            out.append(" ".join(wf_parts))
+            if next_action:
+                next_one = " ".join(next_action.split())
+                out.append(f"Next: {_trunc_word(next_one, 110)}")
+
+    gy_db = Path(os.environ.get("WM_GANYING_DB") or str(DATA_DIR / "ganying_v2.db"))
+    if gy_db.is_file():
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{gy_db}?mode=ro", uri=True, timeout=0.05)
+            rows = con.execute(
+                "SELECT seq, topic, src, msg FROM events ORDER BY seq DESC LIMIT 3"
+            ).fetchall()
+            if rows:
+                ev_snips = []
+                for seq, topic, _src, msg in rows:
+                    clean_msg = _trunc_word(" ".join(str(msg or "").split()), 34)
+                    ev_snips.append(f"#{seq} {topic}: {clean_msg}")
+                out.append(_trunc_word(f"[GanYing] {' | '.join(ev_snips)}", 165))
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+    if out:
+        cid8 = re.sub(r"[^a-zA-Z0-9_-]", "", str(conv_id or ""))[:8] or "<cid8>"
+        trk = active_track or "<track>"
+        out.append(
+            f"Self-rollover (native run_command w/ ANTIGRAVITY_LS_ADDRESS): "
+            f"wm-sangha-dispatch self-rollover --source {cid8} --track {trk}"
+        )
+    return out
+
+
+def build_brief(conv_id: str = ""):
     preflight_lines = []
     local_line, local_free_gb, local_gen3_cnt = _local_host_telemetry()
     if local_line:
@@ -197,6 +320,8 @@ def build_brief():
             if claims:
                 preflight_lines.append("Recent Sangha Claims/Releases:")
                 preflight_lines.extend(f"  {_trunc_word(c, 115)}" for c in claims)
+
+    wf_gy_lines = _read_active_waterfall_and_ganying(conv_id=conv_id)
 
     sim_header = ""
     sim_lines = []
@@ -234,13 +359,17 @@ def build_brief():
         except Exception:
             pass
 
-    if not preflight_lines and not sim_header and not dream_lines:
+    if not preflight_lines and not wf_gy_lines and not sim_header and not dream_lines:
         return ""
 
     # Assemble within 1450-byte budget cleanly on whole-line boundaries (Dream Digest preserved intact)
     out_lines = list(preflight_lines)
     dream_block = "\n".join(dream_lines)
     reserve_dream = len(dream_block.encode("utf-8")) + (1 if dream_block else 0)
+    for wl in wf_gy_lines:
+        cand_w = "\n".join(out_lines + [wl])
+        if len(cand_w.encode("utf-8")) + reserve_dream <= 1450:
+            out_lines.append(wl)
     if sim_header:
         cand_h = "\n".join(out_lines + [sim_header])
         if len(cand_h.encode("utf-8")) + reserve_dream <= 1450:
@@ -390,7 +519,8 @@ def main():
     except Exception:
         payload = {}
 
-    brief = build_brief()
+    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "")
+    brief = build_brief(conv_id=conv_id)
     snap = build_workspace_snapshot(extract_workspace_dir(payload))
     msg = "\n\n".join(p for p in (brief, snap) if p)
 

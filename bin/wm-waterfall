@@ -683,6 +683,7 @@ def _build_turn0_crystal(
         f"## [POOL_DELTA] Pool `#{pool_seq}` · Spine SHA `{epoch_spine_sha[:12]}` · Prev Pool `{prev_sha[:12]}`",
         f"- **Timestamp (UTC):** `{_now_iso()}` · **Source Conv:** `{conv_id}`",
         f"- **Cache & Pulse Protocol:** Keep Turn 0 immutable; fetch live log tails & vitals via `wm-waterfall pulse --track {track}` (`<10 ms`); deep history via `wm-waterfall recall --track {track} \"<query>\"` (`<5 ms` FTS5).",
+        f"- **Autonomous Rollover:** Run via native `run_command` (`ANTIGRAVITY_LS_ADDRESS` set): `wm-sangha-dispatch self-rollover --source {conv_id[:8] or '<cid8>'} --track {track}`.",
         "",
     ]
 
@@ -791,6 +792,9 @@ def _compute_status(track: str, conv_prefix: str | None, soft_tok: int = SOFT_RO
     pending_p = WM_SHARE / "pending_crystals.jsonl"
     pending_cnt = len(pending_p.read_text(encoding="utf-8", errors="replace").splitlines()) if pending_p.is_file() else 0
 
+    cid8 = cid[:8] if cid else (conv_prefix[:8] if conv_prefix else "<cid8>")
+    self_rollover_cmd = f"wm-sangha-dispatch self-rollover --source {cid8} --track {track}"
+
     return {
         "track": track,
         "waterfall_dir": str(tdir),
@@ -812,6 +816,7 @@ def _compute_status(track: str, conv_prefix: str | None, soft_tok: int = SOFT_RO
         "transcript_cum_est_tokens": int(tinfo["est_tokens"]),
         "transcript_steps": int(tinfo["steps"]),
         "rollover_zone": zone,
+        "self_rollover_cmd": self_rollover_cmd,
         "pending_crystals_queued": pending_cnt,
         "latest_epoch_spine": str(tdir / "LATEST_EPOCH_SPINE.md") if (tdir / "LATEST_EPOCH_SPINE.md").is_file() else None,
         "latest_crystal": str(tdir / "LATEST_TURN0_CRYSTAL.md") if (tdir / "LATEST_TURN0_CRYSTAL.md").is_file() else None,
@@ -852,6 +857,7 @@ def cmd_pulse(args: argparse.Namespace) -> int:
         "timestamp_utc": _now_iso(),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "rollover_zone": st["rollover_zone"],
+        "self_rollover_cmd": st["self_rollover_cmd"],
         "live_ctx_tokens": st["live_ctx_tokens"],
         "lakshmi_telemetry": st["lakshmi_telemetry"],
         "live_log_tails": log_tails,

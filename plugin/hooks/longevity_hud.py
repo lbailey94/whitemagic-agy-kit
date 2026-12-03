@@ -36,6 +36,52 @@ def _write_json_atomic(path: Path, payload_obj) -> None:
     os.replace(tmp, path)
 
 
+def _write_text_atomic(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _resolve_active_track() -> str:
+    wf_root = Path(
+        os.environ.get("WM_WATERFALL_ROOT")
+        or os.environ.get("WM_WATERFALL_DIR")
+        or str(Path.home() / ".local" / "share" / "whitemagic" / "waterfall")
+    )
+    best_track = ""
+    best_mtime = -1.0
+    try:
+        if wf_root.is_dir():
+            for cfile in wf_root.glob("*/LATEST_TURN0_CRYSTAL.md"):
+                try:
+                    mt = cfile.stat().st_mtime
+                    if mt > best_mtime:
+                        best_mtime = mt
+                        best_track = cfile.parent.name
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return best_track or "sangha_army_firecracker"
+
+
+def _extract_cwd(payload: dict) -> str:
+    cwd = str(payload.get("cwd") or "").strip()
+    if cwd:
+        return cwd
+    for key in ("workspacePaths", "workspace_paths", "workspaceRoots", "workspace_roots"):
+        val = payload.get(key)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    return item.strip()
+    try:
+        return os.getcwd()
+    except OSError:
+        return "."
+
+
 def classify_regime(
     cur_ctx: int,
     is_neon: bool,
@@ -225,14 +271,18 @@ def main():
             state["warned_120k"] = False
             state["warned_200k"] = False
             state["warned_budget"] = False
+            state["warned_rollover"] = False
             state["flip_count"] = 0
             state["flip_unc_total"] = 0
             state["last_regime"] = "nominal"
             state["pulsed_regimes"] = ""
+            state["pulsed_rollover"] = False
         elif cur_ctx < reset_thresh:
             state["warned_120k"] = False
             state["warned_200k"] = False
+            state["warned_rollover"] = False
             state["pulsed_regimes"] = ""
+            state["pulsed_rollover"] = False
         state["epoch"] = max(prev_epoch, checkpoints)
 
         is_cli = "antigravity-cli" in tp
@@ -361,7 +411,7 @@ def main():
         except Exception:
             pass
 
-        # 5. Cache-safe AI interoception pulse (only on regime transition, once per regime per epoch, never on nominal)
+        # 5. Cache-safe AI interoception pulse + autonomous self-rollover trigger at >=160k or critical
         prev_regime = str(state.get("last_regime") or "nominal")
         pulsed_set = {x for x in str(state.get("pulsed_regimes") or "").split(",") if x}
         pulse_env = os.environ.get("WM_LAKSHMI_AI_PULSE")
@@ -372,13 +422,34 @@ def main():
         else:
             pulse_eligible = regime in ("stressed", "critical")
 
+        rollover_ready = cur_ctx >= 160_000 or regime == "critical"
+        rollover_cmd = ""
+        if rollover_ready:
+            active_track = _resolve_active_track()
+            cwd_val = _extract_cwd(payload)
+            rollover_cmd = f'wm-sangha-dispatch self-rollover --source {san_id[:8]} --track {active_track} --workspace "{cwd_val}"'
+            try:
+                _write_text_atomic(handoff_dir / f"handoff_ready_{san_id}.txt", rollover_cmd + "\n")
+            except Exception:
+                pass
+            if ((not is_cli) or hud_cli_full) and not state.get("warned_rollover"):
+                alerts.append(
+                    f"🔄 **Self-Rollover Ready:** `self-rollover: {rollover_cmd}` (run via native `run_command` w/ `ANTIGRAVITY_LS_ADDRESS`)."
+                )
+                state["warned_rollover"] = True
+
         ai_pulse = ""
-        if pulse_eligible and regime != prev_regime and regime not in pulsed_set:
+        need_regime_pulse = pulse_eligible and regime != prev_regime and regime not in pulsed_set
+        need_rollover_pulse = rollover_ready and not state.get("pulsed_rollover")
+        if pulse_env != "0" and (need_regime_pulse or need_rollover_pulse):
             ctx_k = (cur_ctx + 500) // 1000
             hit_i = int(hit_pct + 0.5)
             ai_pulse = (
                 f"[lakshmi:{regime} ctx={ctx_k}k hit={hit_i}% ttl={ttl_rem}s action={recommended_action}]"
             )
+            if rollover_ready and rollover_cmd:
+                ai_pulse += f" self-rollover: {rollover_cmd}"
+                state["pulsed_rollover"] = True
             pulsed_set.add(regime)
             state["pulsed_regimes"] = ",".join(sorted(pulsed_set))
         state["last_regime"] = regime
