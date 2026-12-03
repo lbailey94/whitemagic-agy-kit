@@ -265,6 +265,85 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     s[..end].to_string()
 }
 
+#[derive(Debug, Clone, Default)]
+struct ZodiacRetryGuidance {
+    strategy_shift: String,
+    thrash_averted: bool,
+    lessons_count: usize,
+    prompt_injection: String,
+}
+
+fn fetch_zodiac_retry_advice(
+    attempt: usize,
+    task: &str,
+    last_error: &str,
+    cwd: &Path,
+) -> ZodiacRetryGuidance {
+    if attempt <= 1 && last_error.trim().is_empty() {
+        return ZodiacRetryGuidance::default();
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cand_bin = PathBuf::from(&home).join(".local/bin/wm-zodiac");
+    let err_short: String = squeeze_tail(last_error, 260).replace('\n', " ");
+    let task_short: String = task.chars().take(180).collect();
+
+    if cand_bin.is_file() {
+        let bin_s = cand_bin.to_string_lossy().into_owned();
+        let (ec, to, _, out) = run_process_timeout(
+            &bin_s,
+            &[
+                "retry-advice".into(),
+                "--intent".into(),
+                task_short.clone(),
+                "--attempt".into(),
+                attempt.to_string(),
+                "--last-error".into(),
+                err_short.clone(),
+            ],
+            cwd,
+            &[],
+            3,
+            16_384,
+        );
+        if ec == 0 && !to {
+            if let Ok(v) = serde_json::from_str::<Value>(&out) {
+                let strategy_shift = v["strategy_shift"].as_str().unwrap_or("").to_string();
+                let thrash_averted = v["agni"]["thrash_averted"].as_bool().unwrap_or(false);
+                let lessons_count = v["lessons"].as_array().map(|a| a.len()).unwrap_or(0);
+                let prompt_injection = v["prompt_injection"].as_str().unwrap_or("").to_string();
+                if !prompt_injection.is_empty() {
+                    return ZodiacRetryGuidance {
+                        strategy_shift,
+                        thrash_averted,
+                        lessons_count,
+                        prompt_injection,
+                    };
+                }
+            }
+        }
+    }
+    // Deterministic Safe-Rust fallback using Agni 360/7 prime stride
+    let agni_deg = ((attempt as f64) * (360.0 / 7.0)) % 360.0;
+    let shifts = [
+        "compress-scope-minimal-repro",
+        "verify-cpr-invariants-first",
+        "prune-failing-patch-invert-approach",
+        "audit-kekkai-and-input-boundaries",
+        "escalate-diagnosis-before-edit",
+        "apply-cached-engram-pattern",
+        "isolate-in-kvm-or-worktree-branch",
+    ];
+    let shift = format!("anti-thrash:{}", shifts[attempt % shifts.len()]);
+    ZodiacRetryGuidance {
+        strategy_shift: shift.clone(),
+        thrash_averted: attempt >= 2,
+        lessons_count: 0,
+        prompt_injection: format!(
+            "### Zodiac Retry Guidance (attempt={attempt}, agni={agni_deg:.1}deg, fallback)\n- Strategy shift: `{shift}` — do NOT repeat the prior failing edit pattern."
+        ),
+    }
+}
+
 fn build_stateless_prompt(
     attempt: usize,
     max_attempts: usize,
@@ -273,6 +352,7 @@ fn build_stateless_prompt(
     verify_cmd: &str,
     history: &[String],
     last_error: &str,
+    zodiac_guidance: &str,
 ) -> String {
     let hist_block = if history.is_empty() {
         "(none)".to_string()
@@ -284,12 +364,17 @@ fn build_stateless_prompt(
     } else {
         squeeze_tail(last_error, MAX_ERROR_TAIL_CHARS)
     };
+    let zodiac_block = if zodiac_guidance.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n## Zodiac Retry Guidance (SIM + Agni 360/7)\n{zodiac_guidance}\n")
+    };
     let full = format!(
         "# Immortal Attempt {attempt}/{max_attempts} ({})\n\n\
          ## Task\n{task}\n\n\
          ## Verify Command\n{verify_cmd}\n\n\
          ## Prior Attempts\n{hist_block}\n\n\
-         ## Last Error Tail\n{err_tail}\n",
+         ## Last Error Tail\n{err_tail}\n{zodiac_block}",
         tier.as_str()
     );
     truncate_utf8_bytes(&full, MAX_PROMPT_BYTES)
@@ -757,7 +842,16 @@ pub fn run_immortal(args: &[String]) -> i32 {
             break;
         }
         attempts_used = attempt;
-        let tier = escalate[(attempt - 1).min(escalate.len() - 1)];
+        let zodiac_adv = fetch_zodiac_retry_advice(attempt, &task, &last_error, &worktree_dir);
+        let mut tier_idx = (attempt - 1).min(escalate.len() - 1);
+        if attempt >= 2
+            && zodiac_adv.thrash_averted
+            && tier_idx + 1 < escalate.len()
+            && escalate[tier_idx] == escalate[tier_idx.saturating_sub(1)]
+        {
+            tier_idx += 1;
+        }
+        let tier = escalate[tier_idx];
         let prompt = build_stateless_prompt(
             attempt,
             max_attempts,
@@ -766,6 +860,7 @@ pub fn run_immortal(args: &[String]) -> i32 {
             &verify_cmd,
             &history,
             &last_error,
+            &zodiac_adv.prompt_injection,
         );
         let _ = fs::write(&prompt_path, &prompt);
 
@@ -776,6 +871,7 @@ pub fn run_immortal(args: &[String]) -> i32 {
             let attempt_s = attempt.to_string();
             let max_s = max_attempts.to_string();
             let last_err_s = squeeze_tail(&last_error, MAX_ERROR_TAIL_CHARS);
+            let thrash_s = if zodiac_adv.thrash_averted { "1" } else { "0" };
             let envs = [
                 ("WM_ATTEMPT", attempt_s.as_str()),
                 ("WM_MAX_ATTEMPTS", max_s.as_str()),
@@ -784,6 +880,8 @@ pub fn run_immortal(args: &[String]) -> i32 {
                 ("WM_LAST_ERROR", last_err_s.as_str()),
                 ("WM_WORKTREE", wt_str.as_str()),
                 ("WM_PROMPT_FILE", prompt_path_str.as_str()),
+                ("WM_ZODIAC_STRATEGY", zodiac_adv.strategy_shift.as_str()),
+                ("WM_ZODIAC_THRASH_AVERTED", thrash_s),
             ];
             let shell = if Path::new("/bin/bash").is_file() {
                 "/bin/bash"
@@ -859,6 +957,9 @@ pub fn run_immortal(args: &[String]) -> i32 {
                 "diff_lines": diff_lines,
                 "diff_sha256": diff_sha,
                 "error_tail": "",
+                "zodiac_strategy": zodiac_adv.strategy_shift,
+                "zodiac_thrash_averted": zodiac_adv.thrash_averted,
+                "zodiac_lessons_injected": zodiac_adv.lessons_count,
             }));
 
             ok = true;
@@ -913,6 +1014,9 @@ pub fn run_immortal(args: &[String]) -> i32 {
             "timed_out": timed_out,
             "wall_ms": att_wall_ms,
             "diff_lines": 0,
+            "zodiac_strategy": zodiac_adv.strategy_shift,
+            "zodiac_thrash_averted": zodiac_adv.thrash_averted,
+            "zodiac_lessons_injected": zodiac_adv.lessons_count,
             "diff_sha256": "",
             "error_tail": err_tail,
         }));

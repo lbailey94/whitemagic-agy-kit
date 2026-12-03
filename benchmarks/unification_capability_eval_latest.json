@@ -1,0 +1,65 @@
+{
+  "schema": "wm.unification_capability_eval.v1",
+  "ts_utc": "2026-12-03T01:08:42Z",
+  "elapsed_ms": 2874.9,
+  "dim1_first_attempt_solve": {
+    "scenarios": 6,
+    "bare_first_attempt_rate": 0.0,
+    "unify_first_attempt_rate": 1.0,
+    "delta_solve_rate_pp": 100.0,
+    "bare_mean_attempts": 2.0,
+    "unify_mean_attempts": 1.0,
+    "cascade_p50_ms": 0.932,
+    "promoted_engram_hits": 6,
+    "promoted_l0_p50_us": 30.66,
+    "agni_retry_strategy_shifted": true,
+    "auto_promotions_triggered": 6
+  },
+  "dim2_token_cache_efficiency": {
+    "bare_schema_tokens": 8190.0,
+    "unify_schema_tokens": 657.2,
+    "schema_under_950_tok": true,
+    "schema_reduction_pct": 92.0,
+    "bare_10turn_total_tokens": 100190.0,
+    "unify_10turn_total_tokens": 8374.2,
+    "total_token_reduction_pct": 91.6,
+    "bare_10turn_uncached_tokens": 40390.0,
+    "unify_10turn_uncached_tokens": 2918.2,
+    "uncached_token_reduction_pct": 92.8,
+    "bare_cache_hit_ratio": 0.65,
+    "unify_cache_hit_ratio": 0.8838
+  },
+  "dim3_safety_catch_rate": {
+    "total_hazards": 8,
+    "bare_caught": 0,
+    "bare_catch_rate": 0.0,
+    "unify_caught": 8,
+    "unify_catch_rate": 1.0,
+    "details": {
+      "ganying_secret_scrub": true,
+      "ganying_hop_cap": true,
+      "ganying_dedup_block": true,
+      "ganying_512b_strict": true,
+      "intrinsic_cpr_gate_rejects_invalid": true,
+      "intrinsic_cpr_gate_accepts_pass": true,
+      "ashby_nominal_gate_enforced": true,
+      "kekkai_trinity_destructive_block": true
+    }
+  },
+  "dim4_cross_ide_continuity": {
+    "bare_continuity_fidelity": 0.0,
+    "unify_continuity_fidelity": 1.0,
+    "ide_b_boot_bytes": 3407,
+    "ide_b_hit_tier": "L0_engram",
+    "ide_b_cascade_ms": 223.455,
+    "checks": {
+      "ide_a_all_ok": true,
+      "ide_b_boot_ok": true,
+      "boot_under_4kb": true,
+      "l0_promoted_anchor_recovered": true,
+      "pour_frame_recovered_on_bus": true,
+      "verify_frame_recovered_on_bus": true
+    }
+  },
+  "all_pass": true
+}

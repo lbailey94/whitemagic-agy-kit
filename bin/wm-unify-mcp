@@ -59,8 +59,11 @@ def _load_zodiac_module():
 
 
 _ZODIAC = _load_zodiac_module()
+_ZODIAC_DB_ENV = os.environ.get("WM_ZODIAC_DB", "").strip()
 _ZODIAC_PIPE = (
-    _ZODIAC.ZodiacalRoundPipeline(db_path=_ZODIAC.default_zodiac_db_path())
+    _ZODIAC.ZodiacalRoundPipeline(
+        db_path=(Path(_ZODIAC_DB_ENV) if _ZODIAC_DB_ENV else _ZODIAC.default_zodiac_db_path())
+    )
     if _ZODIAC is not None
     else None
 )
@@ -107,11 +110,24 @@ def _bound_json(payload: dict[str, Any], limit_bytes: int = MAX_RESPONSE_BYTES) 
     if len(raw.encode("utf-8")) <= limit_bytes:
         return raw
     slim = dict(payload)
-    for k in ("stdout", "stderr", "crystal_excerpt", "sim_excerpt", "output", "detail"):
-        if isinstance(slim.get(k), str) and len(slim[k]) > 600:
-            slim[k] = slim[k][:580] + "...[truncated]"
-    if isinstance(slim.get("ganying_events"), list) and len(slim["ganying_events"]) > 5:
-        slim["ganying_events"] = slim["ganying_events"][-5:]
+    for k in ("stdout", "stderr", "crystal_excerpt", "sim_excerpt", "output", "detail", "prompt_injection"):
+        if isinstance(slim.get(k), str) and len(slim[k]) > 500:
+            slim[k] = slim[k][:480] + "...[truncated]"
+    if isinstance(slim.get("ganying_events"), list) and len(slim["ganying_events"]) > 4:
+        slim["ganying_events"] = slim["ganying_events"][-4:]
+    if isinstance(slim.get("recall_cascade"), dict):
+        rc = dict(slim["recall_cascade"])
+        if isinstance(rc.get("top_results"), list):
+            rc["top_results"] = [
+                {
+                    "id": x.get("id"),
+                    "source": x.get("source"),
+                    "score": x.get("score"),
+                    "text": str(x.get("text") or "")[:120],
+                }
+                for x in rc["top_results"][:3]
+            ]
+        slim["recall_cascade"] = rc
     raw = json.dumps(slim, separators=(",", ":"), ensure_ascii=False)
     if len(raw.encode("utf-8")) <= limit_bytes:
         return raw
@@ -139,14 +155,51 @@ def handle_wm_boot(args: dict[str, Any]) -> dict[str, Any]:
     crystal_path = WATERFALL_ROOT / track / "LATEST_TURN0_CRYSTAL.md"
     crystal_excerpt = ""
     if crystal_path.is_file():
-        crystal_excerpt = crystal_path.read_text(encoding="utf-8", errors="replace")[:1100]
+        crystal_excerpt = crystal_path.read_text(encoding="utf-8", errors="replace")[:900]
 
     sim_excerpt = ""
-    if include_sim and query:
+    recall_cascade: dict[str, Any] | None = None
+    if _ZODIAC_PIPE is not None and query:
+        cas = _ZODIAC_PIPE.cascade_recall(
+            query,
+            track=track,
+            limit=4,
+            use_tricameral=False,
+            auto_promote=True,
+            stimulate_curiosity=True,
+        )
+        recall_cascade = {
+            "hit_tier": cas["hit_tier"],
+            "timings": cas["timings"],
+            "l0_hit": bool(cas["l0_engram"].get("hit")),
+            "l0_key": (cas["l0_engram"].get("anchor") or {}).get("key"),
+            "top_results": [
+                {
+                    "id": x["id"],
+                    "source": x["source"],
+                    "score": x["score"],
+                    "text": x["text"][:150],
+                }
+                for x in cas["top_results"][:3]
+            ],
+            "open_probes": cas["l3_curiosity"]["open_probes_count"],
+            "auto_promoted": [p.get("key") for p in cas.get("auto_promoted", []) if p.get("newly_promoted")],
+        }
+        if include_sim:
+            sim_hits = [x["text"] for x in cas["top_results"] if str(x.get("source", "")).startswith(("sim", "waterfall"))]
+            sim_excerpt = " | ".join(sim_hits)[:500]
+    elif include_sim and query:
         sim_bin = _find_cli("wm-sim")
         if sim_bin:
             r = _run_cmd([sim_bin, "query", query, "--include-failures"], timeout_s=10)
-            sim_excerpt = r["stdout"][:700]
+            sim_excerpt = r["stdout"][:600]
+    elif _ZODIAC_PIPE is not None:
+        recall_cascade = {
+            "hit_tier": "idle",
+            "engram_anchors": _ZODIAC_PIPE.engram.size(),
+            "engram_version": _ZODIAC_PIPE.engram.version,
+            "open_probes": sum(1 for p in _ZODIAC_PIPE.curiosity.probes if p.status == "open"),
+        }
 
     bus = _bus()
     tail = bus.tail(
@@ -165,6 +218,7 @@ def handle_wm_boot(args: dict[str, Any]) -> dict[str, Any]:
         "crystal_path": str(crystal_path) if crystal_path.is_file() else None,
         "crystal_excerpt": crystal_excerpt,
         "sim_excerpt": sim_excerpt,
+        "recall_cascade": recall_cascade,
         "ganying_last_seq": tail["last_seq"],
         "ganying_events": tail["events"][-5:],
     }
@@ -216,43 +270,93 @@ def handle_wm_dispatch(args: dict[str, Any]) -> dict[str, Any]:
         r = _run_cmd([cli, "army", "status", "--json"], timeout_s=15)
         return {"ok": r["ok"], "verb": "wm_dispatch", "lane": lane, "rc": r["rc"], "ms": r["ms"], "output": r["stdout"] or r["stderr"]}
 
-    if lane == "gen4" and _ZODIAC_PIPE is not None and payload.get("mode", "zodiac") == "zodiac":
-        cands = payload.get("candidates") if isinstance(payload.get("candidates"), list) else None
-        recent = payload.get("recent_texts") if isinstance(payload.get("recent_texts"), list) else None
-        telem = _ZODIAC.AshbyTelemetry(
-            ram_pressure=float(payload.get("ram_pressure", 0.20)),
-            context_utilization=float(payload.get("context_utilization", 0.25)),
-            latency_p99_us=float(payload.get("latency_p99_us", 800.0)),
-        )
-        zres = _ZODIAC_PIPE.step(
-            intent=intent,
-            candidates=cands,
-            recent_texts=recent,
-            telemetry=telem,
-            tension_boost=float(payload.get("tension_boost", 0.0)),
-        )
-        gate_sutra = zres["agni"]["sutra"]
-        emit_res = _bus().emit(
-            topic="zodiac.round",
-            src="wm-unify",
-            msg=f"gate={zres['agni']['gate']} engram={zres['engram']['hit']} regime={zres['homeostasis']['global_regime']} {intent[:80]}",
-            sutra=gate_sutra,
-            prov=prov,
-            truncate=True,
-        )
-        return {
-            "ok": True,
-            "verb": "wm_dispatch",
-            "lane": "gen4",
-            "mode": "zodiac",
-            "ganying_seq": emit_res.get("seq"),
-            "agni": zres["agni"],
-            "engram": zres["engram"],
-            "homeostasis_regime": zres["homeostasis"]["global_regime"],
-            "arbitration": zres["homeostasis"]["constitutional_arbitration"],
-            "satkona_top": zres["satkona_top"][:3],
-            "curiosity_probe": zres["curiosity"]["probe_emitted"],
-        }
+    if lane == "gen4" and _ZODIAC_PIPE is not None:
+        g4_mode = str(payload.get("mode") or "zodiac").strip().lower()
+        if g4_mode in ("recall", "cascade"):
+            cas = _ZODIAC_PIPE.cascade_recall(
+                intent,
+                track=str(payload.get("track") or "sangha_army_firecracker"),
+                limit=max(1, min(int(payload.get("limit") or 5), 8)),
+                use_tricameral=bool(payload.get("rerank", False)),
+                deep_gen3=bool(payload.get("deep_gen3", False)),
+                cpr_ref=str(payload.get("cpr") or ""),
+                auto_promote=bool(payload.get("auto_promote", True)),
+                stimulate_curiosity=bool(payload.get("stimulate_curiosity", True)),
+            )
+            return {
+                "ok": True,
+                "verb": "wm_dispatch",
+                "lane": "gen4",
+                "mode": "recall",
+                "recall_cascade": cas,
+            }
+        if g4_mode == "promote":
+            pr = _ZODIAC_PIPE.promote_to_engram(
+                key_text=intent,
+                source=str(payload.get("source") or "dispatch"),
+                cpr_ref=str(payload.get("cpr") or ""),
+                min_reuse=int(payload.get("min_reuse") or 2),
+                emit_bus=True,
+            )
+            return {"ok": True, "verb": "wm_dispatch", "lane": "gen4", "mode": "promote", "promotion": pr}
+        if g4_mode == "retry_advice":
+            adv = _ZODIAC_PIPE.retry_advice(
+                intent=intent,
+                attempt=int(payload.get("attempt") or 1),
+                last_error=str(payload.get("last_error") or ""),
+                track=str(payload.get("track") or "sangha_army_firecracker"),
+            )
+            return {"ok": True, "verb": "wm_dispatch", "lane": "gen4", "mode": "retry_advice", **adv}
+        if g4_mode == "probe_resolve":
+            pr = _ZODIAC_PIPE.resolve_probe_persisted(
+                str(payload.get("probe_id") or intent),
+                cpr_ref=str(payload.get("cpr") or ""),
+                discard=bool(payload.get("discard", False)),
+            )
+            return {"ok": bool(pr.get("ok")), "verb": "wm_dispatch", "lane": "gen4", "mode": "probe_resolve", **pr}
+        if g4_mode == "probe_idle":
+            res_idle = _ZODIAC_PIPE.resolve_open_probes_idle(
+                max_probes=int(payload.get("max_probes") or 1),
+                use_tricameral=bool(payload.get("rerank", False)),
+            )
+            return {"ok": bool(res_idle.get("ok")), "verb": "wm_dispatch", "lane": "gen4", "mode": "probe_idle", **res_idle}
+        if g4_mode == "zodiac":
+            cands = payload.get("candidates") if isinstance(payload.get("candidates"), list) else None
+            recent = payload.get("recent_texts") if isinstance(payload.get("recent_texts"), list) else None
+            telem = _ZODIAC.AshbyTelemetry(
+                ram_pressure=float(payload.get("ram_pressure", 0.20)),
+                context_utilization=float(payload.get("context_utilization", 0.25)),
+                latency_p99_us=float(payload.get("latency_p99_us", 800.0)),
+            )
+            zres = _ZODIAC_PIPE.step(
+                intent=intent,
+                candidates=cands,
+                recent_texts=recent,
+                telemetry=telem,
+                tension_boost=float(payload.get("tension_boost", 0.0)),
+            )
+            gate_sutra = zres["agni"]["sutra"]
+            emit_res = _bus().emit(
+                topic="zodiac.round",
+                src="wm-unify",
+                msg=f"gate={zres['agni']['gate']} engram={zres['engram']['hit']} regime={zres['homeostasis']['global_regime']} {intent[:80]}",
+                sutra=gate_sutra,
+                prov=prov,
+                truncate=True,
+            )
+            return {
+                "ok": True,
+                "verb": "wm_dispatch",
+                "lane": "gen4",
+                "mode": "zodiac",
+                "ganying_seq": emit_res.get("seq"),
+                "agni": zres["agni"],
+                "engram": zres["engram"],
+                "homeostasis_regime": zres["homeostasis"]["global_regime"],
+                "arbitration": zres["homeostasis"]["constitutional_arbitration"],
+                "satkona_top": zres["satkona_top"][:3],
+                "curiosity_probe": zres["curiosity"]["probe_emitted"],
+            }
 
     if lane in ("grok", "gen4", "cua"):
         # Emit a traceable stimulus onto Gan Ying v2 and return structured route instructions
@@ -359,6 +463,17 @@ def handle_wm_verify(args: dict[str, Any]) -> dict[str, Any]:
     else:
         return {"ok": False, "verb": "wm_verify", "error": f"unsupported_mode:{mode}"}
 
+    promoted = None
+    if _ZODIAC_PIPE is not None and cpr_ref and _ZODIAC.CPR_PASS_RE.fullmatch(cpr_ref):
+        key_hint = (cmd_str or Path(receipt_path).name or f"verify:{mode}")[:96]
+        promoted = _ZODIAC_PIPE.promote_to_engram(
+            key_text=key_hint,
+            source=f"verify:{mode}",
+            cpr_ref=cpr_ref,
+            min_reuse=1,
+            emit_bus=False,
+        )
+
     gy = _bus().emit(
         topic="verify",
         src="wm-unify",
@@ -368,7 +483,10 @@ def handle_wm_verify(args: dict[str, Any]) -> dict[str, Any]:
         cpr=cpr_ref,
         truncate=True,
     )
-    return {"ok": bool(result.get("ok")), "verb": "wm_verify", "mode": mode, "ganying_seq": gy.get("seq"), **result}
+    out = {"ok": bool(result.get("ok")), "verb": "wm_verify", "mode": mode, "ganying_seq": gy.get("seq"), **result}
+    if promoted and promoted.get("promoted"):
+        out["engram_promoted"] = promoted.get("prefix_hex")
+    return out
 
 
 def handle_wm_pour(args: dict[str, Any]) -> dict[str, Any]:
@@ -418,21 +536,21 @@ def handle_wm_pour(args: dict[str, Any]) -> dict[str, Any]:
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "wm_boot",
-        "description": "Load Turn-0 Waterfall crystal, SIM recall, Lakshmi regime, and Gan Ying v2 unread tail (<=4KB).",
+        "description": "Load Turn-0 Waterfall crystal, L0-L3 recall cascade (Engram/Waterfall/SIM/Gen3/Curiosity), Lakshmi regime, and Gan Ying v2 tail (<=4KB).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "track": {"type": "string", "description": "Waterfall track slug"},
-                "query": {"type": "string", "description": "Optional SIM negative-knowledge query"},
+                "query": {"type": "string", "description": "Optional L0-L3 recall & SIM query"},
                 "consumer": {"type": "string", "description": "Gan Ying v2 cursor consumer id"},
                 "since_seq": {"type": "integer", "description": "Optional explicit Gan Ying seq offset"},
-                "include_sim": {"type": "boolean", "description": "Query SIM ledger (default true)"},
+                "include_sim": {"type": "boolean", "description": "Include SIM recall excerpt (default true)"},
             },
         },
     },
     {
         "name": "wm_dispatch",
-        "description": "Route bounded intent to tricameral, grok, army, gen4, cua, or ganying resonance bus (<=4KB).",
+        "description": "Route bounded intent to tricameral, grok, army, gen4 (zodiac/recall/promote/retry_advice/probe_resolve/probe_idle), cua, or ganying (<=4KB).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -440,7 +558,7 @@ TOOLS: list[dict[str, Any]] = [
                 "intent": {"type": "string", "description": "Concise task or stimulus message"},
                 "sutra": {"type": "string", "description": "Optional Sutra glyph or codon"},
                 "prov": {"type": "string", "enum": ["computed", "fetched", "recalled", "testimony"]},
-                "payload": {"type": "object", "description": "Lane-specific options (topic, src, mode, cpr, hop, parent)"},
+                "payload": {"type": "object", "description": "Lane options (topic, src, mode, cpr, hop, parent, rerank, probe_id, discard)"},
             },
             "required": ["lane", "intent"],
         },

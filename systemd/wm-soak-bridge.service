@@ -1,0 +1,10 @@
+[Unit]
+Description=WhiteMagic VPS 72h Soak Heartbeat Bridge to Local Gan Ying v2
+After=wm-ganying.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wm-soak-bridge --vps-ssh whitemagic
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+NoNewPrivileges=true

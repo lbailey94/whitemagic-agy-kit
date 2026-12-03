@@ -1,0 +1,20 @@
+[Unit]
+Description=WhiteMagic Consolidated Safe-Rust Unification Plane Daemon (wm-unifyd, <5MB RSS)
+Documentation=https://github.com/whitemagic-ai/whitemagic-agy-kit
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/wm-unifyd --vps-soak-ssh whitemagic --vps-soak-interval-s 300
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+RestartSec=2
+Nice=2
+NoNewPrivileges=true
+MemoryHigh=16M
+MemoryMax=32M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,140 @@
+#!/usr/bin/python3 -S
+"""wm-soak-bridge — Bridge live VPS + Local 72h Mandala soak heartbeats onto local Gan Ying v2.
+
+Queries `mandala-ctl soak-status --vps-ssh <alias>` (read-only over multiplexed SSH) and emits
+a <=512B `soak.vps_heartbeat` frame onto the local Gan Ying v2 bus via the 1.9ms Safe-Rust
+`wm-ganying-emit` fast path (falling back to `wm-ganying emit`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+
+def _find_bin(name: str) -> str:
+    hit = shutil.which(name)
+    if hit:
+        return hit
+    cand = Path.home() / ".local" / "bin" / name
+    if cand.is_file() and os.access(cand, os.X_OK):
+        return str(cand)
+    sib = Path(__file__).resolve().parent / name
+    if sib.is_file() and os.access(sib, os.X_OK):
+        return str(sib)
+    return name
+
+
+def fetch_soak_status(vps_ssh: str, ssh_timeout: int = 8) -> dict[str, Any]:
+    cmd = [_find_bin("mandala-ctl"), "soak-status", "--vps-ssh", vps_ssh, "--ssh-timeout", str(ssh_timeout)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=ssh_timeout + 12)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return {"ok": False, "error": (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()[:240]}
+    data = json.loads(proc.stdout)
+    return {"ok": True, "data": data}
+
+
+def build_heartbeat_payload(data: dict[str, Any]) -> dict[str, Any]:
+    srcs = data.get("sources") or {}
+    loc = srcs.get("local") or {}
+    vps = srcs.get("vps") or {}
+    loc_c = int(loc.get("total_completed_cycles") or 0)
+    loc_f = int(loc.get("total_failed_cycles") or 0)
+    vps_c = int(vps.get("total_completed_cycles") or 0)
+    vps_f = int(vps.get("total_failed_cycles") or 0)
+    comb_c = loc_c + vps_c
+    comb_f = loc_f + vps_f
+    loc_usd = int(loc.get("total_usd_minor") or 0)
+    vps_usd = int(vps.get("total_usd_minor") or 0)
+    usd_total = loc_usd + vps_usd
+    loc_p50 = float(loc.get("latest_p50_ms") or 0.0)
+    vps_p50 = float(vps.get("latest_p50_ms") or 0.0)
+    zero_drift = bool(loc.get("all_zero_host_drift", True)) and bool(vps.get("all_zero_host_drift", True))
+    reconciled = bool(loc.get("all_billing_reconciled", True)) and bool(vps.get("all_billing_reconciled", True))
+    healthy = bool(data.get("healthy", False)) and comb_f == 0 and zero_drift and reconciled
+
+    sha_raw = str(vps.get("latest_statement_sha256") or loc.get("latest_statement_sha256") or "")
+    sha_hex = sha_raw.replace("sha256:", "").strip()
+    cpr = f"{sha_hex[:16]}:{'pass' if healthy else 'fail'}" if len(sha_hex) >= 16 else ""
+    msg = (
+        f"combined={comb_c}/{comb_f} (local={loc_c}@{loc_p50:.1f}ms + vps={vps_c}@{vps_p50:.1f}ms) "
+        f"usd={usd_total} zero_drift={zero_drift} reconciled={reconciled}"
+    )
+    return {
+        "topic": "soak.vps_heartbeat",
+        "src": "wm-soak-bridge",
+        "sutra": "證",
+        "prov": "fetched",
+        "cpr": cpr,
+        "msg": msg,
+        "combined_cycles": comb_c,
+        "combined_failed": comb_f,
+        "local_cycles": loc_c,
+        "vps_cycles": vps_c,
+        "usd_total": usd_total,
+        "zero_drift": zero_drift,
+        "healthy": healthy,
+    }
+
+
+def emit_heartbeat(hb: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
+    if dry_run:
+        return {"ok": True, "dry_run": True, **hb}
+    emit_bin = _find_bin("wm-ganying-emit")
+    cmd = [
+        emit_bin,
+        "--topic", hb["topic"],
+        "--src", hb["src"],
+        "--sutra", hb["sutra"],
+        "--prov", hb["prov"],
+        "--msg", hb["msg"],
+        "--truncate",
+    ]
+    if hb.get("cpr"):
+        cmd.extend(["--cpr", hb["cpr"]])
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=8)
+    emitted: dict[str, Any] = {}
+    if proc.stdout.strip().startswith("{"):
+        try:
+            emitted = json.loads(proc.stdout.strip())
+        except Exception:
+            pass
+    return {"ok": proc.returncode == 0, "emit": emitted, **hb}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="wm-soak-bridge", description="Bridge VPS 72h soak heartbeats to local Gan Ying v2")
+    ap.add_argument("--vps-ssh", default="whitemagic")
+    ap.add_argument("--ssh-timeout", type=int, default=8)
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--daemon", action="store_true")
+    ap.add_argument("--interval-s", type=int, default=300)
+    args = ap.parse_args(argv)
+
+    last_combined = -1
+    while True:
+        fetched = fetch_soak_status(args.vps_ssh, ssh_timeout=args.ssh_timeout)
+        if not fetched.get("ok"):
+            print(json.dumps(fetched, ensure_ascii=False))
+            if not args.daemon:
+                return 1
+        else:
+            hb = build_heartbeat_payload(fetched["data"])
+            if (not args.daemon) or hb["combined_cycles"] != last_combined:
+                res = emit_heartbeat(hb, dry_run=args.dry_run)
+                last_combined = hb["combined_cycles"]
+                print(json.dumps(res, ensure_ascii=False), flush=True)
+                if not args.daemon:
+                    return 0 if res.get("ok") else 1
+        time.sleep(max(30, args.interval_s))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

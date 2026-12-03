@@ -24,9 +24,11 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -274,8 +276,30 @@ class EngramPrefixTable:
             "hit": True,
             "prefix_hex": pref.hex(),
             "fallback": None,
+            "match_kind": "exact",
             "anchor": asdict(anchor),
         }
+
+    def lookup_cascade(self, query: str, *, required_version: str | None = None) -> dict[str, Any]:
+        """O(1) exact lookup, then O(k) n-gram prefix probe (still ~5-20us in-process)."""
+        exact = self.lookup(query, required_version=required_version)
+        if exact["hit"]:
+            return exact
+        raw_parts = re.findall(r"[a-z0-9][a-z0-9_./:-]{2,}", (query or "").lower())
+        candidates: list[str] = []
+        seen: set[str] = set()
+        for idx, tok in enumerate(raw_parts[:10]):
+            for cand in (tok, f"{tok} {raw_parts[idx + 1]}" if idx + 1 < len(raw_parts) else ""):
+                if cand and cand not in seen:
+                    seen.add(cand)
+                    candidates.append(cand)
+        for cand in candidates:
+            hit = self.lookup(cand, required_version=required_version)
+            if hit["hit"]:
+                hit["match_kind"] = "ngram_key"
+                hit["matched_key"] = cand
+                return hit
+        return exact
 
     def size(self) -> int:
         return len(self._table)
@@ -726,8 +750,249 @@ class ZodiacStateStore:
                   status                TEXT NOT NULL DEFAULT 'open',
                   resolved_cpr          TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS engram_reuse (
+                  key_hash    TEXT PRIMARY KEY,
+                  key_text    TEXT NOT NULL,
+                  source      TEXT NOT NULL,
+                  reuse_count INTEGER NOT NULL DEFAULT 0,
+                  cpr_ref     TEXT NOT NULL DEFAULT '',
+                  gate        TEXT NOT NULL DEFAULT 'fermentation',
+                  gana_opcode INTEGER NOT NULL DEFAULT 9,
+                  sutra       TEXT NOT NULL DEFAULT '鏡',
+                  promoted    INTEGER NOT NULL DEFAULT 0,
+                  updated_ms  INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS gen3_mirror_meta (
+                  file_path  TEXT PRIMARY KEY,
+                  size_bytes INTEGER NOT NULL,
+                  mtime_ns   INTEGER NOT NULL,
+                  rows_added INTEGER NOT NULL DEFAULT 0
+                );
                 """
             )
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE IF NOT EXISTS gen3_mirror_fts USING fts5("
+                    "rec_id UNINDEXED, source UNINDEXED, cpr_ref UNINDEXED, title, content, "
+                    "tokenize='porter unicode61')"
+                )
+            except sqlite3.OperationalError:
+                pass
+
+    def upsert_engram_anchor(self, anchor: EngramAnchor, *, source: str = "auto_promoted") -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO engram_anchors(prefix_hex,key_text,gate,gana_opcode,sutra,version,cpr_ref,confidence,hits,source) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(prefix_hex) DO UPDATE SET "
+                "key_text=excluded.key_text, gate=excluded.gate, gana_opcode=excluded.gana_opcode, "
+                "sutra=excluded.sutra, version=excluded.version, "
+                "cpr_ref=CASE WHEN excluded.cpr_ref != '' THEN excluded.cpr_ref ELSE engram_anchors.cpr_ref END, "
+                "hits=MAX(engram_anchors.hits, excluded.hits), source=excluded.source",
+                (
+                    anchor.prefix_hex,
+                    anchor.key,
+                    anchor.gate,
+                    anchor.gana_opcode,
+                    anchor.sutra,
+                    anchor.version,
+                    anchor.cpr_ref,
+                    anchor.confidence,
+                    anchor.hits,
+                    source,
+                ),
+            )
+
+    def record_reuse_and_maybe_promote(
+        self,
+        pipe: "ZodiacalRoundPipeline",
+        *,
+        key_text: str,
+        source: str,
+        cpr_ref: str = "",
+        gate: str | None = None,
+        gana_opcode: int | None = None,
+        sutra: str | None = None,
+        min_reuse: int = 2,
+    ) -> dict[str, Any]:
+        norm = " ".join((key_text or "").strip().lower().split())[:120]
+        if not norm:
+            return {"promoted": False, "reason": "empty_key"}
+        kh = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+        h_int = int(kh[:4], 16)
+        gate_spec = ALCHEMICAL_GATES[h_int % 12]
+        use_gate = gate or gate_spec.gate
+        use_gana = (int(gana_opcode) % 28) if gana_opcode is not None else (h_int % 28)
+        use_sutra = sutra or gate_spec.sutra
+        clean_cpr = (cpr_ref or "").strip()
+        cpr_valid = bool(CPR_PASS_RE.fullmatch(clean_cpr))
+        now_ms = int(time.time() * 1000)
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT reuse_count, cpr_ref, promoted FROM engram_reuse WHERE key_hash = ?",
+                (kh,),
+            ).fetchone()
+            prev_count = int(row["reuse_count"]) if row else 0
+            prev_cpr = str(row["cpr_ref"]) if row else ""
+            prev_promoted = bool(row["promoted"]) if row else False
+            new_count = prev_count + 1
+            best_cpr = clean_cpr if cpr_valid else prev_cpr
+            should_promote = (new_count >= max(1, int(min_reuse))) or cpr_valid
+            reason = "cpr_pass" if cpr_valid else ("reuse_threshold" if should_promote else "below_threshold")
+
+            conn.execute(
+                "INSERT INTO engram_reuse(key_hash,key_text,source,reuse_count,cpr_ref,gate,gana_opcode,sutra,promoted,updated_ms) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(key_hash) DO UPDATE SET "
+                "reuse_count=excluded.reuse_count, cpr_ref=excluded.cpr_ref, promoted=excluded.promoted, updated_ms=excluded.updated_ms",
+                (
+                    kh,
+                    norm,
+                    source,
+                    new_count,
+                    best_cpr,
+                    use_gate,
+                    use_gana,
+                    use_sutra,
+                    int(should_promote or prev_promoted),
+                    now_ms,
+                ),
+            )
+
+        if should_promote and (not prev_promoted or (cpr_valid and best_cpr != prev_cpr)):
+            anchor = pipe.engram.register(
+                norm,
+                gate=use_gate,
+                gana_opcode=use_gana,
+                sutra=use_sutra,
+                cpr_ref=best_cpr,
+            )
+            self.upsert_engram_anchor(anchor, source=f"auto:{source}")
+            return {
+                "promoted": True,
+                "newly_promoted": not prev_promoted,
+                "reason": reason,
+                "key": norm,
+                "prefix_hex": anchor.prefix_hex,
+                "source": source,
+                "reuse_count": new_count,
+                "cpr_ref": best_cpr,
+                "version": anchor.version,
+            }
+        return {
+            "promoted": bool(prev_promoted),
+            "newly_promoted": False,
+            "reason": "already_promoted" if prev_promoted else reason,
+            "key": norm,
+            "source": source,
+            "reuse_count": new_count,
+            "cpr_ref": best_cpr,
+        }
+
+    def update_probe_status(self, p: CuriosityProbe) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE curiosity_probes SET status = ?, resolved_cpr = ? WHERE probe_id = ?",
+                (p.status, p.resolved_cpr, p.probe_id),
+            )
+
+    def sync_gen3_fts(self, gen3_dir: Path, *, max_lines_per_file: int = 800) -> int:
+        """Incrementally index high-signal Gen3 JSONL artifacts into SQLite FTS5 (<2ms recall)."""
+        if not gen3_dir.is_dir():
+            return 0
+        targets = (
+            ("gen3:geneseed", gen3_dir / "geneseed_vault.jsonl"),
+            ("gen3:dream", gen3_dir / "dream_insights.jsonl"),
+            ("gen3:voids", gen3_dir / "curiosity_voids.jsonl"),
+            ("gen3:open_loops", gen3_dir / "open_loops.jsonl"),
+            ("gen3:meta", gen3_dir / "record_meta.jsonl"),
+        )
+        added_total = 0
+        with self._connect() as conn:
+            try:
+                conn.execute("SELECT 1 FROM gen3_mirror_fts LIMIT 1")
+            except sqlite3.OperationalError:
+                return 0
+            for src_tag, fpath in targets:
+                if not fpath.is_file():
+                    continue
+                st = fpath.stat()
+                meta = conn.execute(
+                    "SELECT size_bytes, mtime_ns FROM gen3_mirror_meta WHERE file_path = ?",
+                    (str(fpath),),
+                ).fetchone()
+                if meta and int(meta["size_bytes"]) == st.st_size and int(meta["mtime_ns"]) == st.st_mtime_ns:
+                    continue
+                conn.execute("DELETE FROM gen3_mirror_fts WHERE source = ?", (src_tag,))
+                rows_added = 0
+                try:
+                    raw_lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                except OSError:
+                    continue
+                for idx, ln in enumerate(raw_lines[-max_lines_per_file:]):
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        obj = json.loads(ln)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    rec_id = str(obj.get("id") or obj.get("record_id") or f"{src_tag}:{idx}")[:64]
+                    title = str(obj.get("name") or obj.get("title") or obj.get("topic") or obj.get("kind") or rec_id)[:140]
+                    cpr_v = str(obj.get("cpr") or obj.get("cpr_ref") or "")[:32]
+                    parts = [
+                        title,
+                        str(obj.get("summary") or ""),
+                        str(obj.get("insight") or ""),
+                        str(obj.get("description") or ""),
+                        str(obj.get("question") or ""),
+                        " ".join(str(x) for x in (obj.get("action_steps") or [])[:4]) if isinstance(obj.get("action_steps"), list) else "",
+                    ]
+                    content = " ".join(p for p in parts if p).strip()[:500]
+                    if not content:
+                        content = ln[:400]
+                    conn.execute(
+                        "INSERT INTO gen3_mirror_fts(rec_id, source, cpr_ref, title, content) VALUES(?,?,?,?,?)",
+                        (rec_id, src_tag, cpr_v, title, content),
+                    )
+                    rows_added += 1
+                conn.execute(
+                    "INSERT INTO gen3_mirror_meta(file_path, size_bytes, mtime_ns, rows_added) VALUES(?,?,?,?) "
+                    "ON CONFLICT(file_path) DO UPDATE SET size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns, rows_added=excluded.rows_added",
+                    (str(fpath), st.st_size, st.st_mtime_ns, rows_added),
+                )
+                added_total += rows_added
+        return added_total
+
+    def search_gen3_fts(self, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
+        toks = [t for t in _tokenize(query) if len(t) >= 2][:8]
+        if not toks:
+            return []
+        fts_q = " OR ".join(f'"{t}"' for t in toks)
+        out: list[dict[str, Any]] = []
+        with self._connect() as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT rec_id, source, cpr_ref, title, content, bm25(gen3_mirror_fts) AS rank "
+                    "FROM gen3_mirror_fts WHERE gen3_mirror_fts MATCH ? ORDER BY rank ASC LIMIT ?",
+                    (fts_q, max(1, int(limit))),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+            for r in rows:
+                out.append(
+                    {
+                        "id": str(r["rec_id"]),
+                        "source": str(r["source"]),
+                        "cpr_ref": str(r["cpr_ref"]),
+                        "title": str(r["title"]),
+                        "text": f"{r['title']}: {r['content']}"[:320],
+                        "pagerank": 0.72 if "geneseed" in str(r["source"]) else 0.60,
+                        "frequency": 2,
+                    }
+                )
+        return out
 
     def load_into(self, pipe: "ZodiacalRoundPipeline") -> None:
         with self._connect() as conn:
@@ -1002,10 +1267,698 @@ class ZodiacalRoundPipeline:
             "curiosity": curiosity_res,
         }
 
-    def sync_engram_from_sim(self, sim_ledger: Path | None = None) -> dict[str, Any]:
-        """Seed O(1) Engram prefix anchors from live SIM ledger problem groups & lessons."""
-        ledger = sim_ledger or (Path.home() / ".local" / "share" / "whitemagic" / "sim_ledger.jsonl")
+    def _init_caches(self) -> None:
+        if not hasattr(self, "_sim_cache_meta"):
+            self._sim_cache_meta: tuple[str, int, int] = ("", -1, -1)
+            self._sim_cache_rows: list[dict[str, Any]] = []
+            self._wf_crystal_cache_meta: tuple[str, int, int] = ("", -1, -1)
+            self._wf_crystal_items: list[dict[str, Any]] = []
+            self._mem_reuse: dict[str, int] = {}
+
+    def promote_to_engram(
+        self,
+        *,
+        key_text: str,
+        source: str,
+        cpr_ref: str = "",
+        gate: str | None = None,
+        gana_opcode: int | None = None,
+        sutra: str | None = None,
+        min_reuse: int = 2,
+        emit_bus: bool = False,
+    ) -> dict[str, Any]:
+        """Auto-promote Gen3/SIM/Waterfall items reused >=2x or backed by pass CPR 0.5.3."""
+        self._init_caches()
+        if self.store is not None:
+            res = self.store.record_reuse_and_maybe_promote(
+                self,
+                key_text=key_text,
+                source=source,
+                cpr_ref=cpr_ref,
+                gate=gate,
+                gana_opcode=gana_opcode,
+                sutra=sutra,
+                min_reuse=min_reuse,
+            )
+        else:
+            norm = " ".join((key_text or "").strip().lower().split())[:120]
+            if not norm:
+                return {"promoted": False, "reason": "empty_key"}
+            cnt = self._mem_reuse.get(norm, 0) + 1
+            self._mem_reuse[norm] = cnt
+            cpr_ok = bool(CPR_PASS_RE.fullmatch((cpr_ref or "").strip()))
+            if cnt >= max(1, int(min_reuse)) or cpr_ok:
+                h_int = int(hashlib.sha256(norm.encode("utf-8")).hexdigest()[:4], 16)
+                g_spec = ALCHEMICAL_GATES[h_int % 12]
+                anchor = self.engram.register(
+                    norm,
+                    gate=gate or g_spec.gate,
+                    gana_opcode=(gana_opcode if gana_opcode is not None else h_int % 28),
+                    sutra=sutra or g_spec.sutra,
+                    cpr_ref=(cpr_ref.strip() if cpr_ok else ""),
+                )
+                res = {
+                    "promoted": True,
+                    "newly_promoted": True,
+                    "reason": "cpr_pass" if cpr_ok else "reuse_threshold",
+                    "key": norm,
+                    "prefix_hex": anchor.prefix_hex,
+                    "source": source,
+                    "reuse_count": cnt,
+                    "cpr_ref": anchor.cpr_ref,
+                    "version": anchor.version,
+                }
+            else:
+                res = {
+                    "promoted": False,
+                    "newly_promoted": False,
+                    "reason": "below_threshold",
+                    "key": norm,
+                    "source": source,
+                    "reuse_count": cnt,
+                    "cpr_ref": "",
+                }
+        if emit_bus and res.get("newly_promoted"):
+            gy = _load_ganying_module()
+            if gy is not None:
+                try:
+                    bus = gy.GanYingBus()
+                    bus.emit(
+                        topic="zodiac.engram_promoted",
+                        src="wm-zodiac",
+                        msg=f"key={res.get('key','')[:64]} src={source} reason={res.get('reason','')}",
+                        sutra="鏡",
+                        prov="computed",
+                        cpr=str(res.get("cpr_ref") or ""),
+                        truncate=True,
+                    )
+                    bus.close()
+                except Exception:
+                    pass
+        return res
+
+    def _load_sim_rows_cached(self, sim_ledger: Path) -> list[dict[str, Any]]:
+        self._init_caches()
+        if not sim_ledger.is_file():
+            return []
+        st = sim_ledger.stat()
+        key = (str(sim_ledger), st.st_size, st.st_mtime_ns)
+        if self._sim_cache_meta == key:
+            return self._sim_cache_rows
+        rows: list[dict[str, Any]] = []
+        for raw in sim_ledger.read_text(encoding="utf-8", errors="ignore").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                rec = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or rec.get("event") != "experiment":
+                continue
+            grp = str(rec.get("problem_group") or "").strip()
+            tgt = str(rec.get("target") or "").strip()
+            rat = str(rec.get("rationale") or "").strip()
+            obs = str(rec.get("observed") or "").strip()
+            status = str(rec.get("status") or "").strip().lower()
+            text = f"[{status or 'sim'}] {grp} {tgt} {rat} {obs}".strip()
+            rows.append(
+                {
+                    "id": str(rec.get("id") or f"sim:{len(rows)}"),
+                    "source": "sim_failure" if status in ("reverted", "failed", "failure") else "sim_lesson",
+                    "status": status,
+                    "key": grp or tgt[:60],
+                    "text": text[:360],
+                    "tokens": set(_tokenize(text)),
+                    "pagerank": 0.85 if status in ("reverted", "failed", "failure") else 0.70,
+                    "frequency": 2 if status in ("reverted", "failed", "failure") else 1,
+                }
+            )
+        self._sim_cache_meta = key
+        self._sim_cache_rows = rows
+        return rows
+
+    def _load_crystal_items_cached(self, crystal_path: Path) -> list[dict[str, Any]]:
+        self._init_caches()
+        if not crystal_path.is_file():
+            return []
+        st = crystal_path.stat()
+        key = (str(crystal_path), st.st_size, st.st_mtime_ns)
+        if self._wf_crystal_cache_meta == key:
+            return self._wf_crystal_items
+        items: list[dict[str, Any]] = []
+        section = "general"
+        for idx, line in enumerate(crystal_path.read_text(encoding="utf-8", errors="ignore").splitlines()):
+            s = line.strip()
+            if "[WATERFALL_INVARIANTS]" in s:
+                section = "waterfall_invariant"
+                continue
+            if "[DO_NOT_REPEAT]" in s:
+                section = "waterfall_antipattern"
+                continue
+            if s.startswith("## ") or s.startswith("### "):
+                section = "general"
+                continue
+            if section in ("waterfall_invariant", "waterfall_antipattern") and s.startswith("- "):
+                m = re.match(r"-\s+`([^`]+)`", s)
+                item_key = m.group(1).strip() if m else s[2:48].strip()
+                items.append(
+                    {
+                        "id": f"wf:{section}:{idx}",
+                        "source": section,
+                        "key": item_key,
+                        "text": s[2:340],
+                        "tokens": set(_tokenize(s)),
+                        "pagerank": 0.88 if section == "waterfall_antipattern" else 0.80,
+                        "frequency": 2,
+                    }
+                )
+        self._wf_crystal_cache_meta = key
+        self._wf_crystal_items = items
+        return items
+
+    @staticmethod
+    def _search_waterfall_fts(wf_root: Path, query: str, *, track: str = "", limit: int = 5) -> list[dict[str, Any]]:
+        db_p = wf_root / "index.sqlite"
+        if not db_p.is_file():
+            return []
+        toks = [t for t in _tokenize(query) if len(t) >= 2][:8]
+        if not toks:
+            return []
+        fts_q = " OR ".join(f'"{t}"' for t in toks)
+        out: list[dict[str, Any]] = []
+        try:
+            conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=1.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                if track:
+                    rows = conn.execute(
+                        "SELECT doc_id, track, pool_seq, kind, snippet(pool_fts, 4, '', '', '...', 24) AS snip, "
+                        "bm25(pool_fts) AS rank FROM pool_fts WHERE pool_fts MATCH ? AND track = ? "
+                        "ORDER BY rank ASC LIMIT ?",
+                        (fts_q, track, max(1, int(limit))),
+                    ).fetchall()
+                else:
+                    rows = []
+                if not rows:
+                    rows = conn.execute(
+                        "SELECT doc_id, track, pool_seq, kind, snippet(pool_fts, 4, '', '', '...', 24) AS snip, "
+                        "bm25(pool_fts) AS rank FROM pool_fts WHERE pool_fts MATCH ? ORDER BY rank ASC LIMIT ?",
+                        (fts_q, max(1, int(limit))),
+                    ).fetchall()
+                for r in rows:
+                    out.append(
+                        {
+                            "id": f"wf-fts:{r['doc_id']}",
+                            "source": "waterfall_fts",
+                            "key": f"{r['track']}:pool_{r['pool_seq']}:{r['kind']}",
+                            "text": f"[{r['track']}#{r['pool_seq']}] {r['snip']}"[:300],
+                            "pagerank": 0.75,
+                            "frequency": 2,
+                        }
+                    )
+            finally:
+                conn.close()
+        except Exception:
+            return []
+        return out
+
+    @staticmethod
+    def _tricameral_rerank_uds(
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        sock_path: Path | None = None,
+        timeout_s: float = 1.5,
+    ) -> dict[str, Any]:
+        sock_p = sock_path or (Path(os.environ.get("WM_TRICAMERAL_SOCK_DIR", "/tmp")) / "wm_huginn.sock")
+        if not candidates or not sock_p.exists():
+            return {"used": False, "reason": "socket_unavailable"}
+        cands = candidates[:5]
+        c_lines = "\n".join(f"#{i + 1}: {str(c.get('text') or '')[:140]}" for i, c in enumerate(cands))
+        prompt = f"[PREF_PICK] {query[:160]}\n{c_lines}\n[USR] Pick the best option (#1-#{len(cands)}):\n[AST]"
+        req = {
+            "id": "wm_zodiac_rerank",
+            "prompt": prompt,
+            "max_new": 12,
+            "r_loops": 1,
+            "shells": 2,
+            "rep_penalty": 1.08,
+            "mac_6d": [-0.80, 1.00, 0.90, 0.85, 0.90, 0.70],
+        }
+        t0 = time.perf_counter()
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout_s)
+                s.connect(str(sock_p))
+                s.sendall((json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8"))
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = s.recv(16384)
+                    if not chunk:
+                        break
+                    buf += chunk
+            row = json.loads(buf.decode("utf-8", errors="replace").strip())
+            gen = str(row.get("gen_text") or "").replace("[EOS]", "").strip()
+            m = re.search(r"#([1-5])", gen)
+            sel_idx = int(m.group(1)) if m and int(m.group(1)) <= len(cands) else 1
+            return {
+                "used": True,
+                "ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "selected_index": sel_idx,
+                "selected_id": cands[sel_idx - 1].get("id"),
+                "margin": round(float(row.get("pick_margin") or 0.0), 4),
+                "raw": gen[:40],
+            }
+        except Exception as exc:
+            return {"used": False, "reason": f"uds_error:{type(exc).__name__}", "ms": round((time.perf_counter() - t0) * 1000.0, 2)}
+
+    def cascade_recall(
+        self,
+        query: str,
+        *,
+        track: str = "sangha_army_firecracker",
+        limit: int = 5,
+        waterfall_root: Path | None = None,
+        sim_ledger: Path | None = None,
+        gen3_dir: Path | None = None,
+        recent_texts: list[str] | None = None,
+        use_tricameral: bool = False,
+        tricameral_sock: Path | None = None,
+        deep_gen3: bool = False,
+        auto_promote: bool = True,
+        cpr_ref: str = "",
+        stimulate_curiosity: bool = True,
+    ) -> dict[str, Any]:
+        """Unified L0->L3 Recall Cascade:
+        L0 Engram O(1) (5us) -> L1 Waterfall/SIM FTS5 (<5ms) -> L2 Gen3+Satkona+Tricameral (<30ms) -> L3 Curiosity.
+        """
+        t_start = time.perf_counter()
+        self._init_caches()
+        q = (query or "").strip()
+        q_toks = set(_tokenize(q))
+        wm_share = Path.home() / ".local" / "share" / "whitemagic"
+        wf_root = waterfall_root or (wm_share / "waterfall")
+        sim_p = sim_ledger or (wm_share / "sim_ledger.jsonl")
+        g3_dir = gen3_dir or (wm_share / "gen3")
+
+        # L0: Engram O(1) prefix anchor lookup (~5us)
+        t0 = time.perf_counter()
+        l0 = self.engram.lookup_cascade(q)
+        if l0.get("hit") and self.store is not None:
+            try:
+                with self.store._connect() as conn:
+                    conn.execute("UPDATE engram_anchors SET hits = hits + 1 WHERE prefix_hex = ?", (l0["prefix_hex"],))
+            except Exception:
+                pass
+        l0_us = round((time.perf_counter() - t0) * 1_000_000.0, 2)
+
+        # L1: Waterfall FTS5 + Crystal Invariants/Anti-Patterns + SIM Ledger (<5ms)
+        t1 = time.perf_counter()
+        l1_candidates: list[dict[str, Any]] = []
+        l1_candidates.extend(self._search_waterfall_fts(wf_root, q, track=track, limit=max(3, limit)))
+        crystal_p = wf_root / track / "LATEST_TURN0_CRYSTAL.md"
+        for item in self._load_crystal_items_cached(crystal_p):
+            overlap = len(q_toks & item["tokens"])
+            if overlap > 0:
+                l1_candidates.append({**{k: v for k, v in item.items() if k != "tokens"}, "overlap": overlap})
+        sim_scored: list[tuple[int, dict[str, Any]]] = []
+        for row in self._load_sim_rows_cached(sim_p):
+            overlap = len(q_toks & row["tokens"])
+            if overlap > 0:
+                bonus = 1 if row["source"] == "sim_failure" else 0
+                sim_scored.append((overlap + bonus, row))
+        sim_scored.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+        for _, row in sim_scored[: max(5, limit * 2)]:
+            l1_candidates.append({k: v for k, v in row.items() if k != "tokens"})
+        l1_ms = round((time.perf_counter() - t1) * 1000.0, 3)
+
+        # L2: Gen3 FTS5 Mirror (+ optional deep wm3 recall) + Satkona 5-signal + optional $0 Tricameral rerank
+        t2 = time.perf_counter()
+        l2_gen3_hits: list[dict[str, Any]] = []
+        if self.store is not None:
+            self.store.sync_gen3_fts(g3_dir)
+            l2_gen3_hits.extend(self.store.search_gen3_fts(q, limit=max(4, limit)))
+        if deep_gen3:
+            wm3_bin = shutil.which("wm3") or str(Path.home() / ".local" / "bin" / "wm3")
+            if Path(wm3_bin).is_file():
+                try:
+                    proc = subprocess.run(
+                        [wm3_bin, "--store", str(g3_dir), "recall", q, "--limit", str(max(2, limit)), "--inspect-promise", "content-only"],
+                        capture_output=True,
+                        text=True,
+                        timeout=25,
+                    )
+                    if proc.returncode == 0 and proc.stdout:
+                        for m in re.finditer(r"\[(\d+)\]\s+Record\s+#(\d+).*?\n\s+Source:\s+([^\n]+)\n\s+Content:\s+([^\n]+)", proc.stdout):
+                            l2_gen3_hits.append(
+                                {
+                                    "id": f"gen3:#{m.group(2)}",
+                                    "source": "gen3_lmdb",
+                                    "key": f"gen3:{m.group(2)}:{m.group(3).strip()[:40]}",
+                                    "text": f"Record #{m.group(2)} ({m.group(3).strip()}): {m.group(4).strip()[:240]}",
+                                    "pagerank": 0.82,
+                                    "frequency": 2,
+                                }
+                            )
+                except Exception:
+                    pass
+
+        combined: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for cand in (*l1_candidates, *l2_gen3_hits):
+            cid = str(cand.get("id") or "")
+            if cid and cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            combined.append(cand)
+
+        satkona_ranked = satkona_rank(combined, query=q, recent_texts=recent_texts)[: max(1, int(limit))]
+        cand_by_id = {str(c.get("id")): c for c in combined}
+        enriched_top: list[dict[str, Any]] = []
+        for s_item in satkona_ranked:
+            orig = cand_by_id.get(s_item["id"], {})
+            enriched_top.append(
+                {
+                    "id": s_item["id"],
+                    "source": orig.get("source", "unknown"),
+                    "key": orig.get("key") or orig.get("title") or s_item["id"],
+                    "score": s_item["score"],
+                    "alignment": s_item["signals"]["alignment"],
+                    "cpr_ref": orig.get("cpr_ref", ""),
+                    "text": str(orig.get("text") or "")[:220],
+                }
+            )
+
+        tricameral_res: dict[str, Any] = {"used": False, "reason": "skipped_fast_path"}
+        if use_tricameral and len(enriched_top) >= 2:
+            tricameral_res = self._tricameral_rerank_uds(q, enriched_top, sock_path=tricameral_sock)
+            if tricameral_res.get("used"):
+                sel_i = int(tricameral_res.get("selected_index") or 1) - 1
+                if 0 < sel_i < len(enriched_top):
+                    picked = enriched_top.pop(sel_i)
+                    enriched_top.insert(0, picked)
+        l2_ms = round((time.perf_counter() - t2) * 1000.0, 3)
+
+        # L3: Gen4 Curiosity Wellspring (open probes + epistemic gap stimulation)
+        t3 = time.perf_counter()
+        matching_probes: list[dict[str, Any]] = []
+        for p in self.curiosity.probes:
+            if p.status != "open":
+                continue
+            p_toks = set(_tokenize(f"{p.unasked_question} {p.suggested_gate}"))
+            if not q_toks or (q_toks & p_toks):
+                matching_probes.append(asdict(p))
+        if not matching_probes:
+            matching_probes = [asdict(p) for p in self.curiosity.probes if p.status == "open"][-2:]
+        new_probe = None
+        top_align = enriched_top[0]["alignment"] if enriched_top else 0.0
+        if stimulate_curiosity and (not l0.get("hit")) and top_align < 0.35 and q:
+            prev_sec = len(self.curiosity.sectors)
+            prev_p = len(self.curiosity.probes)
+            gana_op = int(hashlib.sha256(q.encode("utf-8")).hexdigest()[:2], 16) % 28
+            c_res = self.curiosity.stimulate(q, gana_opcode=gana_op, tension_boost=0.15)
+            new_probe = c_res.get("probe_emitted")
+            if self.store is not None:
+                self.store.save_step_delta(
+                    self,
+                    touched_sector_idx=int(c_res["sector"]),
+                    new_sectors_from=(prev_sec if len(self.curiosity.sectors) > prev_sec else None),
+                    new_probe=(self.curiosity.probes[-1] if len(self.curiosity.probes) > prev_p else None),
+                )
+        l3_ms = round((time.perf_counter() - t3) * 1000.0, 3)
+
+        # Auto-Engram Promotion for items reused >= 2x or backed by pass CPR 0.5.3
+        promoted_events: list[dict[str, Any]] = []
+        if auto_promote:
+            if cpr_ref and CPR_PASS_RE.fullmatch(cpr_ref.strip()) and q:
+                pr = self.promote_to_engram(key_text=q, source="cpr_verified", cpr_ref=cpr_ref.strip())
+                if pr.get("promoted"):
+                    promoted_events.append(pr)
+            for item in enriched_top[:2]:
+                item_src = str(item.get("source") or "")
+                if item_src in ("sim_lesson", "sim_failure", "waterfall_invariant", "waterfall_antipattern", "gen3:geneseed", "gen3:dream", "gen3_lmdb"):
+                    pr = self.promote_to_engram(
+                        key_text=str(item.get("key") or item.get("id")),
+                        source=item_src,
+                        cpr_ref=str(item.get("cpr_ref") or cpr_ref or ""),
+                    )
+                    if pr.get("promoted"):
+                        promoted_events.append(pr)
+
+        if l0.get("hit"):
+            hit_tier = "L0_engram"
+        elif any(str(x.get("source", "")).startswith(("waterfall", "sim")) for x in enriched_top[:1]):
+            hit_tier = "L1_waterfall_sim"
+        elif enriched_top:
+            hit_tier = "L2_gen3_satkona"
+        elif matching_probes or new_probe:
+            hit_tier = "L3_curiosity"
+        else:
+            hit_tier = "miss"
+
+        total_ms = round((time.perf_counter() - t_start) * 1000.0, 3)
+        return {
+            "ok": True,
+            "query": q[:160],
+            "hit_tier": hit_tier,
+            "timings": {
+                "l0_us": l0_us,
+                "l1_ms": l1_ms,
+                "l2_ms": l2_ms,
+                "l3_ms": l3_ms,
+                "total_ms": total_ms,
+            },
+            "l0_engram": l0,
+            "l1_count": len(l1_candidates),
+            "l2_gen3_count": len(l2_gen3_hits),
+            "top_results": enriched_top,
+            "tricameral_rerank": tricameral_res,
+            "l3_curiosity": {
+                "open_probes_count": sum(1 for p in self.curiosity.probes if p.status == "open"),
+                "matched_probes": matching_probes[:2],
+                "new_probe": new_probe,
+            },
+            "auto_promoted": promoted_events,
+            "engram_version": self.engram.version,
+            "engram_size": self.engram.size(),
+        }
+
+    def retry_advice(
+        self,
+        *,
+        intent: str,
+        attempt: int = 1,
+        last_error: str = "",
+        track: str = "sangha_army_firecracker",
+        sim_ledger: Path | None = None,
+        waterfall_root: Path | None = None,
+    ) -> dict[str, Any]:
+        """Closed-loop retry advisor for wm-army-daemon: Satkona/Engram SIM recall + Agni 360/7 anti-thrash."""
+        combined_q = f"{intent} {last_error}".strip()
+        telem = sample_host_ashby_telemetry()
+        homeo = self.homeostat.evaluate(telem)
+        regime = homeo["global_regime"]
+        # Advance Agni with the failing intent tag so repeated failures trigger prime-7 anti-thrash shift
+        agni_step = self.agni.advance(target_tag=f"retry:{intent[:28]}", regime=regime)
+        if self.store is not None:
+            self.store.save_step_delta(self)
+        cascade = self.cascade_recall(
+            combined_q,
+            track=track,
+            limit=4,
+            waterfall_root=waterfall_root,
+            sim_ledger=sim_ledger,
+            use_tricameral=False,
+            auto_promote=True,
+            stimulate_curiosity=(attempt >= 2),
+        )
+        # Prioritize negative-knowledge (SIM failures + Waterfall anti-patterns)
+        neg_lessons: list[dict[str, Any]] = []
+        for item in cascade["top_results"]:
+            if item["source"] in ("sim_failure", "waterfall_antipattern", "sim_lesson", "waterfall_invariant"):
+                neg_lessons.append(item)
+        # Deterministic strategy shift keyed by Agni gate + attempt + thrash_averted
+        strategy_shifts = {
+            "calcination": "compress-scope-minimal-repro",
+            "congelation": "verify-cpr-invariants-first",
+            "fixation": "lock-single-file-edit-surface",
+            "solution": "inspect-bus-and-upstream-deps",
+            "digestion": "prune-failing-patch-invert-approach",
+            "distillation": "audit-kekkai-and-input-boundaries",
+            "sublimation": "reduce-context-and-split-subtask",
+            "filtration": "escalate-diagnosis-before-edit",
+            "ceration": "probe-root-cause-hypothesis",
+            "fermentation": "apply-cached-engram-pattern",
+            "multiplication": "isolate-in-kvm-or-worktree-branch",
+            "projection": "execute-deterministic-action-skeleton",
+        }
+        shift = strategy_shifts.get(agni_step.gate.gate, "invert-approach")
+        if agni_step.thrash_averted or attempt >= 2:
+            shift = f"anti-thrash:{shift}"
+        prompt_lines = [
+            f"### Zodiac Retry Guidance (attempt={attempt}, gate={agni_step.gate.gate}/{agni_step.gate.sutra}, angle={agni_step.angle_deg}deg, thrash_averted={agni_step.thrash_averted})",
+            f"- Strategy shift: `{shift}` (wu_xing={agni_step.wu_xing}, polarity={agni_step.polarity}, regime={regime})",
+        ]
+        if cascade["l0_engram"].get("hit"):
+            anc = cascade["l0_engram"]["anchor"]
+            prompt_lines.append(
+                f"- Engram O(1) anchor hit: `{anc['key']}` (gate={anc['gate']}, cpr={anc.get('cpr_ref') or 'none'})"
+            )
+        for lesson in neg_lessons[:3]:
+            prompt_lines.append(f"- [{lesson['source']}] {lesson['text'][:180]}")
+        return {
+            "ok": True,
+            "attempt": attempt,
+            "agni": {
+                "step": agni_step.step,
+                "angle_deg": agni_step.angle_deg,
+                "gate": agni_step.gate.gate,
+                "sutra": agni_step.gate.sutra,
+                "wu_xing": agni_step.wu_xing,
+                "thrash_averted": agni_step.thrash_averted,
+            },
+            "regime": regime,
+            "strategy_shift": shift,
+            "engram_hit": bool(cascade["l0_engram"].get("hit")),
+            "lessons": neg_lessons[:3],
+            "prompt_injection": "\n".join(prompt_lines),
+            "elapsed_ms": cascade["timings"]["total_ms"],
+        }
+
+    def resolve_probe_persisted(
+        self,
+        probe_id: str,
+        *,
+        cpr_ref: str = "",
+        discard: bool = False,
+        emit_bus: bool = True,
+    ) -> dict[str, Any]:
+        """Resolve or discard a Curiosity probe with strict Intrinsic CPR Gate & WAL persistence."""
+        res = self.curiosity.resolve_probe(probe_id, cpr_ref=cpr_ref, discard=discard)
+        if not res.get("ok"):
+            return res
+        target_probe = next((p for p in self.curiosity.probes if p.probe_id == probe_id), None)
+        if target_probe is not None and self.store is not None:
+            self.store.update_probe_status(target_probe)
+        promoted = None
+        if not discard and target_probe is not None:
+            promoted = self.promote_to_engram(
+                key_text=f"probe:{target_probe.suggested_gate}:{target_probe.probe_id}",
+                source="curiosity_resolved",
+                cpr_ref=cpr_ref,
+                gate=target_probe.suggested_gate,
+                gana_opcode=target_probe.suggested_gana_opcode,
+                min_reuse=1,
+            )
+        if emit_bus:
+            gy = _load_ganying_module()
+            if gy is not None:
+                try:
+                    bus = gy.GanYingBus()
+                    bus.emit(
+                        topic="zodiac.probe_discarded" if discard else "zodiac.probe_resolved",
+                        src="wm-zodiac",
+                        msg=f"probe={probe_id} status={res.get('status')}",
+                        sutra="證" if not discard else "息",
+                        prov="computed",
+                        cpr=(cpr_ref.strip() if not discard else ""),
+                        truncate=True,
+                    )
+                    bus.close()
+                except Exception:
+                    pass
+        return {**res, "auto_promoted": promoted}
+
+    def resolve_open_probes_idle(
+        self,
+        *,
+        max_probes: int = 1,
+        telemetry: AshbyTelemetry | None = None,
+        use_tricameral: bool = False,
+        tricameral_sock: Path | None = None,
+        cpr_evidence_map: dict[str, str] | None = None,
+        emit_bus: bool = True,
+    ) -> dict[str, Any]:
+        """Idle-budgeted ($0) Ashby nominal-gated Curiosity Probe resolver enforcing the Intrinsic CPR Gate."""
+        telem = telemetry or sample_host_ashby_telemetry()
+        homeo = self.homeostat.evaluate(telem)
+        regime = homeo["global_regime"]
+        if regime != "nominal":
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "ashby_not_nominal",
+                "regime": regime,
+                "evaluated": 0,
+                "results": [],
+            }
+        open_probes = [p for p in self.curiosity.probes if p.status == "open"]
+        budget = max(1, min(int(max_probes), 5))
+        results: list[dict[str, Any]] = []
+        ev_map = cpr_evidence_map or {}
+        for p in open_probes[:budget]:
+            explicit_cpr = str(ev_map.get(p.probe_id) or "").strip()
+            # Check recall cascade for existing verified CPR evidence
+            cas = self.cascade_recall(
+                f"{p.suggested_gate} {p.unasked_question}",
+                limit=3,
+                use_tricameral=use_tricameral,
+                tricameral_sock=tricameral_sock,
+                auto_promote=False,
+                stimulate_curiosity=False,
+            )
+            found_cpr = explicit_cpr
+            if not found_cpr:
+                l0_anc = cas["l0_engram"].get("anchor") or {}
+                if CPR_PASS_RE.fullmatch(str(l0_anc.get("cpr_ref") or "")):
+                    found_cpr = str(l0_anc["cpr_ref"])
+            if not found_cpr:
+                for item in cas["top_results"]:
+                    if CPR_PASS_RE.fullmatch(str(item.get("cpr_ref") or "")):
+                        found_cpr = str(item["cpr_ref"])
+                        break
+            # Intrinsic CPR Gate: ONLY promote/resolve when <16hex>:pass exists!
+            if found_cpr and CPR_PASS_RE.fullmatch(found_cpr):
+                r = self.resolve_probe_persisted(p.probe_id, cpr_ref=found_cpr, discard=False, emit_bus=emit_bus)
+                results.append({"probe_id": p.probe_id, "action": "resolved_with_cpr", "cpr": found_cpr, "ok": r.get("ok")})
+            else:
+                # Zero write authority: keep open as hypothesis until operator/verifier supplies pass CPR or discards
+                top_txt = cas["top_results"][0]["text"][:120] if cas["top_results"] else "no_matching_evidence"
+                results.append(
+                    {
+                        "probe_id": p.probe_id,
+                        "action": "held_open_needs_cpr_pass",
+                        "gate": p.suggested_gate,
+                        "write_authority": False,
+                        "hypothesis_hint": top_txt,
+                        "tricameral_used": bool(cas["tricameral_rerank"].get("used")),
+                    }
+                )
+        return {
+            "ok": True,
+            "skipped": False,
+            "regime": regime,
+            "budget": budget,
+            "open_before": len(open_probes),
+            "open_after": sum(1 for p in self.curiosity.probes if p.status == "open"),
+            "evaluated": len(results),
+            "results": results,
+        }
+
+    def sync_engram_from_sim(
+        self,
+        sim_ledger: Path | None = None,
+        *,
+        waterfall_root: Path | None = None,
+        track: str = "sangha_army_firecracker",
+    ) -> dict[str, Any]:
+        """Seed O(1) Engram prefix anchors from live SIM ledger + Waterfall invariants/anti-patterns."""
+        wm_share = Path.home() / ".local" / "share" / "whitemagic"
+        ledger = sim_ledger or (wm_share / "sim_ledger.jsonl")
+        wf_root = waterfall_root or (wm_share / "waterfall")
         synced = 0
+        wf_synced = 0
         if ledger.is_file():
             for raw in ledger.read_text(encoding="utf-8", errors="ignore").splitlines():
                 raw = raw.strip()
@@ -1028,11 +1981,21 @@ class ZodiacalRoundPipeline:
                 synced += 1
                 if dom:
                     self.engram.register(f"{dom}/{grp}", gate=gate.gate, gana_opcode=gana_op, sutra=gate.sutra)
+        crystal_p = wf_root / track / "LATEST_TURN0_CRYSTAL.md"
+        for item in self._load_crystal_items_cached(crystal_p):
+            k = str(item.get("key") or "").strip()
+            if not k:
+                continue
+            h = int(hashlib.sha256(k.encode("utf-8")).hexdigest()[:4], 16)
+            gate = ALCHEMICAL_GATES[h % 12]
+            self.engram.register(k, gate=gate.gate, gana_opcode=h % 28, sutra=gate.sutra)
+            wf_synced += 1
         self.save()
         return {
             "ok": True,
             "ledger": str(ledger),
             "sim_groups_synced": synced,
+            "waterfall_invariants_synced": wf_synced,
             "total_engram_anchors": self.engram.size(),
             "version": self.engram.version,
         }
@@ -1162,12 +2125,23 @@ class ZodiacalRoundPipeline:
         last_seen_seq = int(catchup.get("last_seq") or 0)
         live_processed = 0
         live_probes = 0
+        idle_probe_ticks = 0
+        last_idle_eval = time.monotonic()
+        idle_probe_interval_s = float(os.environ.get("WM_ZODIAC_IDLE_PROBE_INTERVAL_S", "300"))
         t_end = (time.monotonic() + stop_after_s) if stop_after_s is not None else None
 
         try:
             while not stop_flag:
                 if t_end is not None and time.monotonic() >= t_end:
                     break
+                if idle_probe_interval_s > 0 and (time.monotonic() - last_idle_eval) >= idle_probe_interval_s:
+                    last_idle_eval = time.monotonic()
+                    try:
+                        ir = self.resolve_open_probes_idle(max_probes=1, use_tricameral=False, emit_bus=emit_back)
+                        if not ir.get("skipped"):
+                            idle_probe_ticks += 1
+                    except Exception:
+                        pass
                 if not sock_p.exists():
                     time.sleep(0.2)
                     continue
@@ -1286,6 +2260,33 @@ def main(argv: list[str] | None = None) -> int:
     p_step.add_argument("--ram-pressure", type=float, default=0.20)
     p_step.add_argument("--latency-p99-us", type=float, default=800.0)
     p_step.add_argument("--tension-boost", type=float, default=0.0)
+    p_recall = sub.add_parser("recall", help="Run unified L0->L3 Recall Cascade + Auto-Engram Promotion")
+    p_recall.add_argument("--query", required=True)
+    p_recall.add_argument("--track", default="sangha_army_firecracker")
+    p_recall.add_argument("--limit", type=int, default=5)
+    p_recall.add_argument("--rerank", action="store_true")
+    p_recall.add_argument("--deep-gen3", action="store_true")
+    p_recall.add_argument("--cpr", default="")
+    p_recall.add_argument("--no-promote", action="store_true")
+    p_prom = sub.add_parser("promote", help="Record reuse or CPR-pass promotion into EngramPrefixTable")
+    p_prom.add_argument("--key", required=True)
+    p_prom.add_argument("--source", default="manual")
+    p_prom.add_argument("--cpr", default="")
+    p_prom.add_argument("--min-reuse", type=int, default=2)
+    p_retry = sub.add_parser("retry-advice", help="Compute Satkona/Engram SIM negative-knowledge + Agni anti-thrash shift")
+    p_retry.add_argument("--intent", required=True)
+    p_retry.add_argument("--attempt", type=int, default=1)
+    p_retry.add_argument("--last-error", default="")
+    p_retry.add_argument("--track", default="sangha_army_firecracker")
+    p_pres = sub.add_parser("probe-resolve", help="Resolve (with <16hex>:pass CPR) or discard a Curiosity probe")
+    p_pres.add_argument("--probe-id", required=True)
+    p_pres.add_argument("--cpr", default="")
+    p_pres.add_argument("--discard", action="store_true")
+    p_pres.add_argument("--no-emit", action="store_true")
+    p_pidle = sub.add_parser("probe-idle", help="Run idle-budgeted Ashby nominal-gated $0 Curiosity Probe resolver")
+    p_pidle.add_argument("--max-probes", type=int, default=1)
+    p_pidle.add_argument("--use-tricameral", action="store_true")
+    p_pidle.add_argument("--no-emit", action="store_true")
 
     args = ap.parse_args(argv)
     if args.command == "gates":
@@ -1328,6 +2329,54 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(json.dumps(out, ensure_ascii=False))
         return 0
+    if args.command == "recall":
+        out = pipe.cascade_recall(
+            args.query,
+            track=args.track,
+            limit=args.limit,
+            use_tricameral=args.rerank,
+            deep_gen3=args.deep_gen3,
+            cpr_ref=args.cpr,
+            auto_promote=not args.no_promote,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out.get("ok") else 1
+    if args.command == "promote":
+        out = pipe.promote_to_engram(
+            key_text=args.key,
+            source=args.source,
+            cpr_ref=args.cpr,
+            min_reuse=args.min_reuse,
+            emit_bus=True,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if args.command == "retry-advice":
+        out = pipe.retry_advice(
+            intent=args.intent,
+            attempt=args.attempt,
+            last_error=args.last_error,
+            track=args.track,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if args.command == "probe-resolve":
+        out = pipe.resolve_probe_persisted(
+            args.probe_id,
+            cpr_ref=args.cpr,
+            discard=args.discard,
+            emit_bus=not args.no_emit,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out.get("ok") else 1
+    if args.command == "probe-idle":
+        out = pipe.resolve_open_probes_idle(
+            max_probes=args.max_probes,
+            use_tricameral=args.use_tricameral,
+            emit_bus=not args.no_emit,
+        )
+        print(json.dumps(out, ensure_ascii=False))
+        return 0 if out.get("ok") else 1
     return 1
 
 
