@@ -1,5 +1,7 @@
+# DEPRECATED (periodic timer retired): wm-unifyd.service now polls --vps-soak-ssh whitemagic --vps-soak-interval-s 300 natively.
+# Retained only for manual oneshot fallback (`systemctl --user start wm-soak-bridge.service`).
 [Unit]
-Description=WhiteMagic VPS 72h Soak Heartbeat Bridge to Local Gan Ying v2
+Description=WhiteMagic VPS 72h Soak Heartbeat Bridge to Local Gan Ying v2 (Deprecated Manual Fallback)
 After=wm-unifyd.service
 
 [Service]

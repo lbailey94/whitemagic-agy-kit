@@ -806,7 +806,18 @@ def main():
         )
     )
     if want_waterfall:
-        crystal, _ = _pour_crystal_waterfall(args, st, crystal)
+        poured_crystal, wf_entry = _pour_crystal_waterfall(args, st, crystal)
+        if wf_entry is not None and poured_crystal != crystal:
+            poured_body = (
+                poured_crystal.split("\n\n`crystal_sha256=", 1)[0]
+                if "\n\n`crystal_sha256=" in poured_crystal
+                else poured_crystal
+            )
+            digest = hashlib.sha256(poured_body.encode("utf-8")).hexdigest()[:12]
+            if "\n\n`crystal_sha256=" in poured_crystal:
+                crystal = f"{poured_body}\n\n`crystal_sha256={digest} | est_tokens~{len(poured_body)//4}`\n"
+            else:
+                crystal = poured_crystal
 
     receipt_path = None
     if args.emit_receipt:

@@ -1,6 +1,10 @@
 #!/usr/bin/python3 -S
 """wm-soak-bridge — Bridge live VPS + Local 72h Mandala soak heartbeats onto local Gan Ying v2.
 
+Note: Periodic systemd timer (`wm-soak-bridge.timer`) is retired/deprecated; `wm-unifyd.service`
+now polls `--vps-soak-ssh whitemagic --vps-soak-interval-s 300` natively. Retained as a manual
+CLI/oneshot fallback and for payload helper compatibility.
+
 Queries `mandala-ctl soak-status --vps-ssh <alias>` (read-only over multiplexed SSH) and emits
 a <=512B `soak.vps_heartbeat` frame onto the local Gan Ying v2 bus via the 1.9ms Safe-Rust
 `wm-ganying-emit` fast path (falling back to `wm-ganying emit`).

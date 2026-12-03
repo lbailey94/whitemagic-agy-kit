@@ -1,0 +1,13 @@
+# DEPRECATED: Retired in favor of native VPS soak polling inside `wm-unifyd.service`
+# (`wm-unifyd --vps-soak-ssh whitemagic --vps-soak-interval-s 300`).
+# Do not enable this timer; kept only as historical reference.
+[Unit]
+Description=[DEPRECATED] Run WhiteMagic VPS Soak Heartbeat Bridge every 5 minutes
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=5min
+Persistent=true
+
+# [Install]
+# WantedBy=timers.target

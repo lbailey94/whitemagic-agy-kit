@@ -166,6 +166,12 @@ def test_mcp_schema_under_950_tokens_and_soak_bridge_payload() -> None:
     assert hb["cpr"] == "405489b19b1cd247:pass"
     assert hb["healthy"] is True
 
+    # Verify redundant wm-soak-bridge.timer is retired in favor of native wm-unifyd --vps-soak-ssh
+    assert not (REPO_ROOT / "systemd" / "wm-soak-bridge.timer").exists()
+    assert (REPO_ROOT / "systemd" / "wm-soak-bridge.timer.deprecated").is_file()
+    unifyd_unit = (REPO_ROOT / "systemd" / "wm-unifyd.service").read_text(encoding="utf-8")
+    assert "--vps-soak-ssh" in unifyd_unit
+
 
 def test_wm_unifyd_single_rust_daemon_under_5mb_and_causal_probe(tmp_path: Path) -> None:
     bin_p = REPO_ROOT / "tools" / "wm-fleet" / "target" / "release" / "wm-unifyd"

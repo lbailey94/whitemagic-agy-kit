@@ -194,6 +194,10 @@ def _read_active_waterfall_and_ganying(conv_id: str = ""):
         best_mtime = -1.0
         try:
             for cfile in wf_root.glob("*/LATEST_TURN0_CRYSTAL.md"):
+                # Skip ephemeral tempfile test tracks (e.g., tmpXXXXXXXX) so local test runs
+                # never hijack Turn-0 track selection.
+                if re.fullmatch(r"tmp[a-z0-9_]{6,}", cfile.parent.name):
+                    continue
                 try:
                     mt = cfile.stat().st_mtime
                     if mt > best_mtime:

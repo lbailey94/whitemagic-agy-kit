@@ -669,7 +669,7 @@ def _manage_sangha_leases(
     release: bool = False,
     ttl_s: int = 1800,
 ) -> list[dict[str, Any]]:
-    sw = Path("/home/lucas/SharedWorkspace")
+    sw = Path(os.environ.get("WM_SHARED_WORKSPACE") or str(Path.home() / "SharedWorkspace"))
     bus_path = sw / "sangha_ide_bus.py"
     if not bus_path.is_file():
         return []
@@ -695,7 +695,7 @@ def _manage_sangha_leases(
         if r not in seen:
             seen.append(r)
     helper = (
-        "import json, os, sys; sys.path.insert(0, '/home/lucas/SharedWorkspace'); "
+        f"import json, os, sys; sys.path.insert(0, {str(sw)!r}); "
         "import sangha_ide_bus as bus; "
         "p = json.loads(os.environ['WM_LEASE_PAYLOAD']); out = []; "
         "for res in p['resources']: "

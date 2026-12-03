@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""End-to-end Unification Plane v2.2 benchmark suite.
+"""End-to-end Unification Plane v2.4 benchmark suite.
 
 Measures:
-  1. Engram O(1) 3-byte SHA-256 prefix lookup latency (428 live SIM anchors, µs)
+  1. Engram O(1) 3-byte SHA-256 prefix lookup latency (464+ live SIM anchors, µs)
   2. Satkona 5-signal fusion ranking latency (N=50 and N=500 candidates, ms)
   3. Ashby 4-chamber homeostasis evaluation latency (µs)
   4. Full ZodiacalRoundPipeline.step() latency (in-memory vs SQLite WAL)
-  5. Live causal hop=0 -> Rust broker -> wm-zodiac serve -> hop=1 probe -> subscriber E2E RTT
-  6. Cold CLI `wm-ganying emit` vs persistent in-process `GanYingBus.emit()` latency
+  5. Direct Safe-Rust `wm-unifyd` daemon benchmark (isolated temp sockets/DBs):
+     - `wm-unifyd` RSS MB (<5 MB verified)
+     - Direct `wm-unifyd` UDS RPC emit p50/p99 latency (ms)
+     - Causal hop=0 -> `wm-unifyd` -> hop=1 `zodiac.probe` RTT (ms)
+  6. Cold Python CLI (`wm-ganying emit`) vs Safe-Rust `wm-ganying-emit` RPC CLI comparison
 """
 
 from __future__ import annotations
@@ -16,11 +19,11 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -46,6 +49,38 @@ def _pct(vals: list[float], q: float) -> float:
     s = sorted(vals)
     idx = min(len(s) - 1, max(0, int(round((len(s) - 1) * q))))
     return round(s[idx], 3)
+
+
+def _find_rust_bin(name: str) -> Path | None:
+    rel = REPO_ROOT / "tools" / "wm-fleet" / "target" / "release" / name
+    if rel.is_file() and os.access(rel, os.X_OK):
+        return rel
+    local = Path.home() / ".local" / "bin" / name
+    if local.is_file() and os.access(local, os.X_OK):
+        return local
+    hit = shutil.which(name)
+    return Path(hit) if hit else None
+
+
+def _proc_rss_mb(pid: int) -> float:
+    for ln in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+        if ln.startswith("VmRSS:"):
+            return round(int(ln.split()[1]) / 1024.0, 3)
+    return 0.0
+
+
+def _rpc_emit(rpc_sock: Path, payload: dict[str, Any], timeout_s: float = 2.0) -> dict[str, Any]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as rpc:
+        rpc.settimeout(timeout_s)
+        rpc.connect(str(rpc_sock))
+        rpc.sendall(json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n")
+        buf = b""
+        while b"\n" not in buf:
+            chunk = rpc.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    return json.loads(buf.decode("utf-8").strip())
 
 
 def bench_zodiac_primitives(z, tmp: Path) -> dict[str, Any]:
@@ -125,52 +160,69 @@ def bench_zodiac_primitives(z, tmp: Path) -> dict[str, Any]:
     }
 
 
-def bench_causal_e2e_resonance(z, gy, tmp: Path) -> dict[str, Any]:
-    broker_bin = Path.home() / ".local" / "bin" / "wm-ganying-broker"
-    sock = tmp / "causal.sock"
-    bus_db = tmp / "causal_bus.db"
-    z_db = tmp / "causal_zodiac.db"
+def bench_wm_unifyd_e2e(gy, tmp: Path) -> dict[str, Any]:
+    unifyd_bin = _find_rust_bin("wm-unifyd")
+    if unifyd_bin is None:
+        raise FileNotFoundError("wm-unifyd binary not found in release target, ~/.local/bin, or PATH")
+    rust_emit_bin = _find_rust_bin("wm-ganying-emit")
+
+    sock = tmp / "unifyd.sock"
+    rpc_sock = tmp / "unifyd_rpc.sock"
+    bus_db = tmp / "unifyd_bus.db"
+    z_db = tmp / "unifyd_zodiac.db"
     vitals = tmp / "vitals_nom.json"
     vitals.write_text(json.dumps({"regime": "nominal", "ts_epoch": time.time()}))
 
-    broker_cmd = (
-        [str(broker_bin), "--sock", str(sock)]
-        if broker_bin.is_file()
-        else [sys.executable, str(GANYING_BIN), "--sock", str(sock), "serve"]
+    env = {
+        **os.environ,
+        "WM_LAKSHMI_VITALS": str(vitals),
+        "WM_GANYING_SOCK": str(sock),
+        "WM_GANYING_RPC_SOCK": str(rpc_sock),
+    }
+    uproc = subprocess.Popen(
+        [
+            str(unifyd_bin),
+            "--sock", str(sock),
+            "--rpc-sock", str(rpc_sock),
+            "--bus-db", str(bus_db),
+            "--zodiac-db", str(z_db),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
     )
-    bproc = subprocess.Popen(broker_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    zproc = None
     try:
         deadline = time.monotonic() + 3.0
-        while not sock.exists() and time.monotonic() < deadline:
+        while not (sock.exists() and rpc_sock.exists()) and time.monotonic() < deadline:
             time.sleep(0.01)
+        assert sock.exists() and rpc_sock.exists(), "wm-unifyd sockets did not bind in time"
+        assert uproc.poll() is None, f"wm-unifyd exited early: {uproc.returncode}"
 
-        # Start reactive wm-zodiac serve pointing at isolated test bus & zodiac DB
-        env = {**os.environ, "WM_LAKSHMI_VITALS": str(vitals)}
-        zproc = subprocess.Popen(
-            [sys.executable, str(ZODIAC_BIN), "--db", str(z_db), "serve", "--bus-db", str(bus_db), "--sock", str(sock)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-        )
-        time.sleep(0.25)
+        rss_startup_mb = _proc_rss_mb(uproc.pid)
 
-        # Subscribe downstream listener to `zodiac.probe`
+        # Subscribe downstream listener to `zodiac.probe` on wm-unifyd broker socket
         sub = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sub.connect(str(sock))
         sub.sendall(b"SUB zodiac.probe\n")
         sub.settimeout(2.0)
         time.sleep(0.05)
 
-        bus = gy.GanYingBus(db_path=bus_db, sock_path=sock, vitals_path=vitals)
+        # 1. Causal hop=0 -> wm-unifyd -> hop=1 `zodiac.probe` RTT
         causal_rtts_ms: list[float] = []
         buf = b""
-        # Emit anomalies across distinct topics so Navamsha sectors subdivide and trigger hop=1 probes
-        for i in range(6):
+        for i in range(8):
             t0 = time.perf_counter()
-            em = bus.emit(topic=f"verify.anom{i}", src="bench-src", msg=f"fail anomaly burst {i}", sutra="證")
-            assert em["ok"], em
-            # Wait briefly for reactive hop=1 probe (not every emit subdivides; collect those that do)
+            em = _rpc_emit(
+                rpc_sock,
+                {
+                    "topic": f"verify.anom{i}",
+                    "src": "bench-src",
+                    "sutra": "證",
+                    "prov": "computed",
+                    "msg": f"fail anomaly burst {i}",
+                },
+            )
+            assert em.get("ok") is True, em
             sub.settimeout(0.35)
             try:
                 while True:
@@ -178,72 +230,116 @@ def bench_causal_e2e_resonance(z, gy, tmp: Path) -> dict[str, Any]:
                     if not chunk:
                         break
                     buf += chunk
-                    if b"\n" in buf:
+                    while b"\n" in buf:
                         line, buf = buf.split(b"\n", 1)
+                        if not line.strip():
+                            continue
                         frame = json.loads(line.decode("utf-8"))
                         if frame.get("hop") == 1 and frame.get("parent") == em["seq"]:
                             causal_rtts_ms.append((time.perf_counter() - t0) * 1000.0)
                             break
+                    else:
+                        continue
+                    break
             except socket.timeout:
                 pass
 
-        # Compare cold Python CLI vs Safe-Rust wm-ganying-emit RPC vs persistent in-process emit
+        # 2. Direct wm-unifyd UDS RPC emit latency (p50/p99 across 50 emits)
+        unifyd_rpc_ms: list[float] = []
+        for i in range(50):
+            s0 = time.perf_counter()
+            resp = _rpc_emit(
+                rpc_sock,
+                {
+                    "topic": f"unifyd.rpc.t{i // 4}",
+                    "src": "bench-rpc",
+                    "sutra": "行",
+                    "prov": "computed",
+                    "msg": f"direct-rpc-{i}",
+                },
+            )
+            unifyd_rpc_ms.append((time.perf_counter() - s0) * 1000.0)
+            assert resp.get("ok") is True, resp
+
+        # 3. Cold Python CLI (`wm-ganying emit`) vs Safe-Rust `wm-ganying-emit` RPC CLI vs in-proc
         cold_ms: list[float] = []
         for i in range(5):
             s0 = time.perf_counter()
             subprocess.run(
-                [str(GANYING_BIN), "--db", str(bus_db), "--sock", str(sock), "--vitals", str(vitals),
-                 "emit", "--topic", f"cli.t{i}", "--src", "cli", "--msg", f"cold-{i}"],
-                capture_output=True, check=True,
+                [
+                    str(GANYING_BIN),
+                    "--db", str(bus_db),
+                    "--sock", str(sock),
+                    "--vitals", str(vitals),
+                    "emit",
+                    "--topic", f"cli.t{i}",
+                    "--src", "cli",
+                    "--msg", f"cold-{i}",
+                ],
+                capture_output=True,
+                check=True,
             )
             cold_ms.append((time.perf_counter() - s0) * 1000.0)
 
-        rpc_sock = sock.with_name(sock.stem + "_rpc.sock")
-        rust_emit_bin = Path.home() / ".local" / "bin" / "wm-ganying-emit"
-        rust_rpc_ms: list[float] = []
-        if rust_emit_bin.is_file() and rpc_sock.exists():
-            for i in range(10):
+        rust_cli_ms: list[float] = []
+        if rust_emit_bin is not None:
+            for i in range(15):
                 s0 = time.perf_counter()
                 subprocess.run(
-                    [str(rust_emit_bin), "--rpc-sock", str(rpc_sock),
-                     "--topic", f"rpc.t{i // 4}", "--src", "rust-cli", "--msg", f"rpc-{i}"],
-                    capture_output=True, check=True,
+                    [
+                        str(rust_emit_bin),
+                        "--rpc-sock", str(rpc_sock),
+                        "--topic", f"rustcli.t{i // 4}",
+                        "--src", "rust-cli",
+                        "--msg", f"rpc-cli-{i}",
+                    ],
+                    capture_output=True,
+                    check=True,
                 )
-                rust_rpc_ms.append((time.perf_counter() - s0) * 1000.0)
+                rust_cli_ms.append((time.perf_counter() - s0) * 1000.0)
 
+        bus = gy.GanYingBus(db_path=bus_db, sock_path=sock, vitals_path=vitals)
         inproc_ms: list[float] = []
         for i in range(20):
             s0 = time.perf_counter()
-            bus.emit(topic=f"inproc.t{i // 4}", src="inproc", msg=f"warm-{i}")
+            em = bus.emit(topic=f"inproc.t{i // 4}", src="inproc", msg=f"warm-{i}")
+            assert em.get("ok") is True, em
             inproc_ms.append((time.perf_counter() - s0) * 1000.0)
-
-        sub.close()
         bus.close()
+        sub.close()
+
+        rss_mb = _proc_rss_mb(uproc.pid)
+        assert rss_mb < 5.0, f"wm-unifyd RSS exceeded 5.0 MB: {rss_mb:.3f} MB"
+
         cold_p50 = _pct(cold_ms, 0.50)
-        rust_p50 = _pct(rust_rpc_ms, 0.50) if rust_rpc_ms else 0.0
+        rust_cli_p50 = _pct(rust_cli_ms, 0.50) if rust_cli_ms else 0.0
+        unifyd_rpc_p50 = _pct(unifyd_rpc_ms, 0.50)
         return {
-            "broker": broker_bin.name if broker_bin.is_file() else "python",
+            "daemon": "wm-unifyd",
+            "wm_unifyd_rss_startup_mb": rss_startup_mb,
+            "wm_unifyd_rss_mb": rss_mb,
+            "wm_unifyd_rss_under_5mb": rss_mb < 5.0,
+            "wm_unifyd_rpc_emit_samples": len(unifyd_rpc_ms),
+            "wm_unifyd_rpc_emit_p50_ms": unifyd_rpc_p50,
+            "wm_unifyd_rpc_emit_p99_ms": _pct(unifyd_rpc_ms, 0.99),
             "causal_probes_observed": len(causal_rtts_ms),
             "causal_hop0_to_hop1_p50_ms": _pct(causal_rtts_ms, 0.50),
+            "causal_hop0_to_hop1_p99_ms": _pct(causal_rtts_ms, 0.99),
             "causal_hop0_to_hop1_min_ms": round(min(causal_rtts_ms), 3) if causal_rtts_ms else 0.0,
             "cold_python_cli_emit_p50_ms": cold_p50,
-            "rust_rpc_cli_emit_p50_ms": rust_p50,
-            "rust_rpc_cli_emit_p99_ms": _pct(rust_rpc_ms, 0.99) if rust_rpc_ms else 0.0,
-            "rust_rpc_vs_python_cli_speedup_x": round(cold_p50 / max(0.01, rust_p50), 1) if rust_p50 > 0 else 0.0,
+            "cold_python_cli_emit_p99_ms": _pct(cold_ms, 0.99),
+            "wm_ganying_emit_rpc_p50_ms": rust_cli_p50,
+            "wm_ganying_emit_rpc_p99_ms": _pct(rust_cli_ms, 0.99) if rust_cli_ms else 0.0,
+            "rust_rpc_vs_python_cli_speedup_x": round(cold_p50 / max(0.01, rust_cli_p50), 1) if rust_cli_p50 > 0 else 0.0,
+            "direct_rpc_vs_python_cli_speedup_x": round(cold_p50 / max(0.01, unifyd_rpc_p50), 1) if unifyd_rpc_p50 > 0 else 0.0,
             "inproc_bus_emit_p50_ms": _pct(inproc_ms, 0.50),
         }
     finally:
-        if zproc is not None:
-            zproc.terminate()
-            try:
-                zproc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                zproc.kill()
-        bproc.terminate()
+        uproc.terminate()
         try:
-            bproc.wait(timeout=1.5)
+            uproc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
-            bproc.kill()
+            uproc.kill()
 
 
 def main() -> int:
@@ -253,7 +349,7 @@ def main() -> int:
         tmp = Path(td)
         rep = {
             "zodiac_primitives": bench_zodiac_primitives(z, tmp),
-            "causal_resonance_e2e": bench_causal_e2e_resonance(z, gy, tmp),
+            "wm_unifyd_e2e": bench_wm_unifyd_e2e(gy, tmp),
         }
     print(json.dumps(rep, indent=2))
     return 0

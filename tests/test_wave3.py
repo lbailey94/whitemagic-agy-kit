@@ -1984,9 +1984,10 @@ def test_v450_rust_pretool_crystal_and_swarm_guards():
         import hashlib, hmac
         c_md = td_path / "crystal_test.md"
         c_rec = td_path / "crystal_test.receipt.json"
+        wf_iso = str(td_path / "wf_iso")
         r_ho = subprocess.run(
             [str(handoff_bin), "--transcript", str(tp), "--cwd", str(KIT), "--out", str(c_md), "--emit-receipt", str(c_rec)],
-            capture_output=True, text=True, env={**os.environ, "WM_CONFINEMENT_SIGNING_KEY": "v450_hmac_secret"}, timeout=10,
+            capture_output=True, text=True, env={**os.environ, "WM_CONFINEMENT_SIGNING_KEY": "v450_hmac_secret", "WM_WATERFALL_DIR": wf_iso, "WM_WATERFALL_ROOT": wf_iso}, timeout=10,
         )
         rec_j = json.loads(c_rec.read_text(encoding="utf-8"))
         sig_j = dict(rec_j)
@@ -1999,7 +2000,7 @@ def test_v450_rust_pretool_crystal_and_swarm_guards():
 
         # 12d) stop_telemetry auto-crystal, fullyIdle=False skip, rate-limit skip, & wm-reset
         stop_cache = td_path / "stop_cache"
-        env_st = {**os.environ, "WM_AGY_TELEMETRY": str(td_path / "tel.jsonl"), "WM_HANDOFF_CACHE_DIR": str(stop_cache), "WM_HANDOFF_BIN": str(handoff_bin)}
+        env_st = {**os.environ, "WM_AGY_TELEMETRY": str(td_path / "tel.jsonl"), "WM_HANDOFF_CACHE_DIR": str(stop_cache), "WM_HANDOFF_BIN": str(handoff_bin), "WM_WATERFALL_DIR": wf_iso, "WM_WATERFALL_ROOT": wf_iso}
         run_hook(STOP_HOOK, {"transcriptPath": str(tp), "conversationId": "conv_v450_pingpong", "cwd": str(KIT), "fullyIdle": False, "terminationReason": "NO_TOOL_CALL"}, env_extra=env_st)
         check("stop_telemetry skips auto-crystal when fullyIdle=False", not (stop_cache / "latest_conv_v450_pingpong.md").exists())
         run_hook(STOP_HOOK, {"transcriptPath": str(tp), "conversationId": "conv_v450_pingpong", "cwd": str(KIT), "fullyIdle": True, "terminationReason": "NO_TOOL_CALL"}, env_extra=env_st)
@@ -2155,7 +2156,8 @@ def test_v451_sidecar_cpr_bridge_and_plugin_scoping():
 
             crystal_md = cache_dir / "latest_conv_bridge.md"
             receipt_js = cache_dir / "latest_conv_bridge.receipt.json"
-            env_br = {**env_sc, "WM_SANGHA_BIN": str(mock_sangha)}
+            wf_iso = str(td_path / "wf_iso")
+            env_br = {**env_sc, "WM_SANGHA_BIN": str(mock_sangha), "WM_WATERFALL_DIR": wf_iso, "WM_WATERFALL_ROOT": wf_iso}
             r_ho = subprocess.run(
                 [str(handoff_bin), "--transcript", str(tp), "--cwd", str(KIT), "--out", str(crystal_md), "--emit-receipt", str(receipt_js), "--publish-sangha", "--target", "@opencode", "--room", "core-dev"],
                 capture_output=True, text=True, env=env_br, timeout=10,
@@ -2758,6 +2760,7 @@ def test_v470_ultra_efficiency_cockpit_neon_and_spool():
         cache_dir = td_path / "cache"
         cache_dir.mkdir()
         tel_file = td_path / "tel.jsonl"
+        wf_iso = str(td_path / "wf_iso")
         env_sp = {
             **env_brain,
             "WM_AGY_TELEMETRY": str(tel_file),
@@ -2765,6 +2768,8 @@ def test_v470_ultra_efficiency_cockpit_neon_and_spool():
             "WM_HANDOFF_BIN": str(handoff_bin),
             "WM_PENDING_CRYSTALS": str(spool_file),
             "WM_GRIMOIRE_PROFILE": str(td_path / "no_grimoire.json"),
+            "WM_WATERFALL_DIR": wf_iso,
+            "WM_WATERFALL_ROOT": wf_iso,
         }
         run_hook(STOP_HOOK, {"transcriptPath": str(neon_tp), "conversationId": "neon-stop-1", "cwd": str(KIT), "fullyIdle": True, "terminationReason": "NO_TOOL_CALL"}, env_extra=env_sp)
         tel_rec = json.loads(tel_file.read_text(encoding="utf-8").splitlines()[-1]) if tel_file.is_file() else {}
@@ -3292,6 +3297,9 @@ def test_v490_phase12_native_rust_ocria_sim_and_sidecar():
 def main():
     with tempfile.TemporaryDirectory(prefix="agy_hook_state_") as state_td:
         os.environ["WM_HOOK_STATE_DIR"] = state_td
+        wf_td = str(Path(state_td) / "waterfall")
+        os.environ["WM_WATERFALL_DIR"] = wf_td
+        os.environ["WM_WATERFALL_ROOT"] = wf_td
         test_wm_squeeze()
         test_pre_tool_hook()
         test_statusline_and_lifecycle()
