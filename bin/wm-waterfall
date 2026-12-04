@@ -296,14 +296,21 @@ def _seed_default_policy_payload() -> dict[str, Any]:
     return {
         "schema_version": "waterfall_policy/1.0",
         "updated_utc": _now_iso(),
-        "default": dict(DEFAULT_FALLBACK_POLICY),
+        "default": {**DEFAULT_FALLBACK_POLICY, "auto_demote_completed_gates": True},
         "tracks": {k: dict(v) for k, v in sorted(DEFAULT_TRACK_POLICIES.items())},
     }
 
 
 def _normalize_policy_entry(raw: Any, fallback: dict[str, bool] | None = None) -> dict[str, bool]:
-    base = dict(fallback or DEFAULT_FALLBACK_POLICY)
+    # `auto_demote_completed_gates` (v4 P2) is carried only when explicitly present in the raw entry, so
+    # per-track entries keep their exact two-key shape unless a track opts in/out explicitly.
+    base = {k: v for k, v in dict(fallback or DEFAULT_FALLBACK_POLICY).items() if k != "auto_demote_completed_gates"}
     if isinstance(raw, dict):
+        if "auto_demote_completed_gates" in raw:
+            try:
+                base["auto_demote_completed_gates"] = _coerce_bool(raw["auto_demote_completed_gates"])
+            except ValueError:
+                pass
         if "auto_rollover" in raw:
             try:
                 base["auto_rollover"] = _coerce_bool(raw["auto_rollover"])
@@ -1009,6 +1016,530 @@ def _scan_stale_pins(
     return warnings
 
 
+# ---------------------------------------------------------------------------
+# Waterfall v4 P2: Completed-Gate Ledger, Automatic Pin Supersession & Cross-Track Pin Hygiene
+# ---------------------------------------------------------------------------
+
+GATE_LEDGER_VERSION = 1
+AUTO_DEMOTE_GATES_KNOB = "auto_demote_completed_gates"
+_GATE_PENDING_RE = re.compile(
+    r"(?<![A-Za-z0-9])(PENDING|UNACCEPTED|BLOCKED|ACTION_REQUIRED|NEEDS_ACCEPTANCE|AWAITING|"
+    r"NOT_YET_ACCEPTED|TODO_GATE|MUST_ACCEPT)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_GATE_NEGATION_RE = re.compile(
+    r"DO\s+NOT\s+re-?flag|ALREADY[\s_]+ACCEPTED|(?<![A-Za-z0-9])(?:COMPLETED|RESOLVED|SKIPPED_OPERATOR)(?![A-Za-z0-9])|=\s*true\b",
+    re.IGNORECASE,
+)
+_GATE_FALSY_RE = re.compile(r"^\W*(false|no|0|none|null|n/?a|pending|unaccepted|blocked)\b", re.IGNORECASE)
+_GATE_COMPLETION_SUFFIXES = ("_GATE_DONE", "_ACCEPTED", "_COMPLETED", "_RESOLVED", "_DONE", "_SUBMITTED")
+_GATE_BASE_SUFFIXES = _GATE_COMPLETION_SUFFIXES + ("_GATE",)
+_GATE_VALUE_DONE_RE = re.compile(
+    r"^\W*(?:[A-Za-z_]+\s*[:=]\s*)?(ACCEPTED|COMPLETED|RESOLVED|SKIPPED_OPERATOR|DONE)(?![A-Za-z0-9])", re.IGNORECASE
+)
+_GATE_NOT_DONE_RE = re.compile(r"(?<![A-Za-z0-9])NOT[\s_]+(?:YET[\s_]+)?(?:ACCEPTED|COMPLETED|RESOLVED|DONE)", re.IGNORECASE)
+_GATE_EVIDENCE_RE = re.compile(r"(Gen3\s*#\d+|https?://\S+|\b[0-9a-f]{7,40}\b)", re.IGNORECASE)
+_VOLATILE_PIN_RE = re.compile(r"^(COLAB_BALANCE.*|DISK_ALERT|DISK_.*|ACTIVE_FLEET|.*_WIP|LIVE_.*|CURRENT_.*)$")
+
+
+def _gate_norm_key(key: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "_", str(key or "").strip()).strip("_").upper()
+
+
+def _gate_base(key: str) -> str:
+    """Strip completion/gate suffixes: ``KAGGLE_RULES_ACCEPTED`` / ``KAGGLE_RULES_GATE`` -> ``KAGGLE_RULES``."""
+    k = _gate_norm_key(key)
+    changed = True
+    while changed:
+        changed = False
+        for suf in _GATE_BASE_SUFFIXES:
+            if k.endswith(suf) and len(k) > len(suf):
+                k = k[: -len(suf)]
+                changed = True
+    return k
+
+
+def _derive_gate_matches(key: str, extra: list[str] | None = None) -> list[str]:
+    base = _gate_base(key)
+    out: list[str] = []
+    for tok in [base, base.replace("_", " ").lower(), base.lower(), *(extra or [])]:
+        tok = str(tok).strip()
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _gate_text_norm(text: str) -> str:
+    return " " + re.sub(r"[^a-z0-9]+", " ", str(text).lower()).strip() + " "
+
+
+def _gate_matches_text(matches: list[str], text: str) -> bool:
+    hay = _gate_text_norm(text)
+    for tok in matches:
+        t = re.sub(r"[^a-z0-9]+", " ", str(tok).lower()).strip()
+        if len(t) >= 3 and f" {t} " in hay:
+            return True
+    return False
+
+
+def _gate_ledger_path() -> Path:
+    return WF_ROOT / "gate_ledger.json"
+
+
+def _load_gate_ledger(path: Path | None = None) -> dict[str, Any]:
+    """Load ``gate_ledger.json`` (never raises; atomic writes mean readers never see partial JSON)."""
+    p = path or _gate_ledger_path()
+    empty: dict[str, Any] = {"version": GATE_LEDGER_VERSION, "gates": {}}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return empty
+    if not isinstance(raw, dict) or not isinstance(raw.get("gates"), dict):
+        return empty
+    gates = {str(k): dict(v) for k, v in raw["gates"].items() if isinstance(v, dict)}
+    return {"version": GATE_LEDGER_VERSION, "gates": gates}
+
+
+def _save_gate_ledger(ledger: dict[str, Any], path: Path | None = None) -> Path:
+    p = path or _gate_ledger_path()
+    payload = {"version": GATE_LEDGER_VERSION, "gates": dict(sorted((ledger.get("gates") or {}).items()))}
+    _atomic_write_text(p, json.dumps(payload, indent=2) + "\n")
+    return p
+
+
+def _upsert_completed_gate(
+    key: str,
+    value: str,
+    evidence: str = "",
+    source_track: str = "",
+    matches: list[str] | None = None,
+    force_refresh: bool = True,
+    now_epoch: float | None = None,
+    path: Path | None = None,
+    write: bool = True,
+) -> dict[str, Any]:
+    """Atomically record (read-modify-write under flock) a completed gate; returns the gate record."""
+    gkey = _gate_norm_key(key)
+    ts = time.time() if now_epoch is None else float(now_epoch)
+    p = path or _gate_ledger_path()
+    lock_fh = None
+    try:
+        if write:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                import fcntl  # POSIX only; best-effort
+
+                lock_fh = open(p.parent / ".gate_ledger.lock", "a+")
+                fcntl.flock(lock_fh, fcntl.LOCK_EX)
+            except Exception:
+                lock_fh = None
+        ledger = _load_gate_ledger(p)
+        prev = ledger["gates"].get(gkey)
+        if prev and not force_refresh and prev.get("value") == value and (not evidence or prev.get("evidence") == evidence):
+            return prev
+        merged_matches = _derive_gate_matches(gkey, list(matches or []))
+        rec = {
+            "key": gkey,
+            "status": "completed",
+            "value": value,
+            "evidence": evidence,
+            "source_track": source_track,
+            "matches": merged_matches,
+            "completed_at_utc": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+            "completed_epoch": round(ts, 6),
+        }
+        if write:
+            ledger["gates"][gkey] = rec
+            _save_gate_ledger(ledger, p)
+        return rec
+    finally:
+        if lock_fh is not None:
+            try:
+                lock_fh.close()
+            except OSError:
+                pass
+
+
+def _clauses_of(value: str) -> list[str]:
+    return [c for c in (s.strip() for s in str(value).split(";")) if c]
+
+
+def _clause_is_pending(text: str) -> bool:
+    return bool(_GATE_PENDING_RE.search(text)) and not _GATE_NEGATION_RE.search(text)
+
+
+def _pin_pending_clauses(key: str, value: str) -> list[int]:
+    """Indexes of pending-gate clauses in a pin value. Key-level ``*_PENDING=true`` style pins count as one clause."""
+    clauses = _clauses_of(value)
+    if not clauses:
+        return []
+    hits = [i for i, c in enumerate(clauses) if _clause_is_pending(c)]
+    if not hits and len(clauses) == 1 and _GATE_PENDING_RE.search(str(key)):
+        if not _GATE_FALSY_RE.search(clauses[0]) and not _GATE_NEGATION_RE.search(clauses[0].replace("= true", "")) and not _GATE_NOT_DONE_RE.search(clauses[0]):
+            hits = [0]
+    return hits
+
+
+def _is_completion_pin(key: str, value: str) -> bool:
+    v = str(value).strip()
+    if not v or _GATE_FALSY_RE.search(v) or _GATE_NOT_DONE_RE.search(v):
+        return False
+    nk = _gate_norm_key(key)
+    if any(nk.endswith(s) for s in _GATE_COMPLETION_SUFFIXES):
+        return True
+    if _GATE_PENDING_RE.search(v) or _GATE_PENDING_RE.search(nk):
+        return False
+    return bool(_GATE_VALUE_DONE_RE.search(v))
+
+
+def _gate_evidence_of(value: str) -> str:
+    m = _GATE_EVIDENCE_RE.search(str(value))
+    return m.group(1).strip() if m else ""
+
+
+def _iso_epoch(ts: Any) -> float | None:
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def _read_latest_chain_entry(chain_path: Path) -> dict[str, Any] | None:
+    """Read only the latest ``chain.jsonl`` entry (tail read; falls back to full parse)."""
+    try:
+        size = chain_path.stat().st_size
+        if size <= 0:
+            return None
+        with open(chain_path, "rb") as fh:
+            tail_len = min(size, 1 << 20)
+            fh.seek(size - tail_len)
+            blob = fh.read()
+        lines = [ln for ln in blob.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        if lines:
+            try:
+                ent = json.loads(lines[-1])
+                if isinstance(ent, dict):
+                    return ent
+            except json.JSONDecodeError:
+                pass
+        ch = _load_chain(chain_path.parent)
+        return ch[-1] if ch else None
+    except OSError:
+        return None
+
+
+def _read_track_pins(tdir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Read-only (latest chain entry L1 invariants + archived L2 pins) -> (pins, latest_entry). Never mkdirs."""
+    ent = _read_latest_chain_entry(tdir / "chain.jsonl")
+    pins: dict[str, dict[str, Any]] = {}
+    if ent:
+        pins.update(_normalize_invariants(ent.get("invariants"), default_pool=int(ent.get("pool_seq") or 1)))
+    if (tdir / "archived_pins.json").is_file():
+        for k, m in _load_archived_pins(tdir).items():
+            pins.setdefault(k, m)
+    return pins, ent
+
+
+def _completed_gates_from_pins(
+    pins: dict[str, dict[str, Any]],
+    source_track: str,
+    epoch_of_pin: Any,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for k, m in pins.items():
+        val = str(m.get("value", ""))
+        if not _is_completion_pin(k, val):
+            continue
+        ep = epoch_of_pin(k, m)
+        out.append({
+            "key": _gate_norm_key(k),
+            "status": "completed",
+            "value": val,
+            "evidence": _gate_evidence_of(val),
+            "source_track": source_track,
+            "matches": _derive_gate_matches(k),
+            "completed_epoch": ep if ep is not None else 0.0,
+            "completed_at_utc": datetime.fromtimestamp(ep or 0.0, timezone.utc).isoformat(),
+            "discovered_from": "chain",
+        })
+    return out
+
+
+def _safe_track_name(track: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", str(track or "").strip()) or "default"
+
+
+def _iter_track_dirs(exclude: str | None = None) -> list[Path]:
+    if not WF_ROOT.is_dir():
+        return []
+    skip = _safe_track_name(exclude) if exclude else None
+    return [
+        d for d in sorted(WF_ROOT.iterdir())
+        if d.is_dir() and d.name != skip and not d.name.startswith("bench_") and (d / "chain.jsonl").is_file()
+    ]
+
+
+def _discover_sibling_gates(exclude_track: str | None = None) -> list[dict[str, Any]]:
+    """Fast read-only scan of every sibling track's *latest* chain entry for completion/resolution pins."""
+    gates: list[dict[str, Any]] = []
+    for d in _iter_track_dirs(exclude_track):
+        pins, ent = _read_track_pins(d)
+        if not pins:
+            continue
+        ep = _iso_epoch((ent or {}).get("timestamp_utc")) or 0.0
+        gates.extend(_completed_gates_from_pins(pins, d.name, lambda _k, _m, _e=ep: _e))
+    return gates
+
+
+def _merge_gate_sets(*sets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Newest-wins merge keyed by gate key; result sorted newest-first."""
+    best: dict[str, dict[str, Any]] = {}
+    for gs in sets:
+        for g in gs:
+            k = str(g.get("key") or "")
+            if not k:
+                continue
+            if k not in best or float(g.get("completed_epoch") or 0.0) >= float(best[k].get("completed_epoch") or 0.0):
+                best[k] = g
+    return sorted(best.values(), key=lambda g: -float(g.get("completed_epoch") or 0.0))
+
+
+def _chain_epoch_lookup(chain: list[dict[str, Any]], current_pool: int | None = None, now_epoch: float | None = None) -> Any:
+    by_pool: dict[int, float] = {}
+    for e in chain:
+        ep = _iso_epoch(e.get("timestamp_utc"))
+        if ep is not None:
+            try:
+                by_pool[int(e.get("pool_seq"))] = ep
+            except (TypeError, ValueError):
+                pass
+
+    def _epoch(_k: str, meta: dict[str, Any]) -> float | None:
+        try:
+            sp = int(meta.get("set_pool"))
+        except (TypeError, ValueError):
+            return None
+        if current_pool is not None and sp == current_pool and now_epoch is not None:
+            return now_epoch
+        return by_pool.get(sp)
+
+    return _epoch
+
+
+def _gate_demote_allowed(track: str) -> bool:
+    try:
+        payload, _ = load_track_policies()
+        tr = (payload.get("tracks") or {}).get(str(track).strip()) or {}
+        if AUTO_DEMOTE_GATES_KNOB in tr:
+            return bool(tr[AUTO_DEMOTE_GATES_KNOB])
+        dflt = payload.get("default") or {}
+        if AUTO_DEMOTE_GATES_KNOB in dflt:
+            return bool(dflt[AUTO_DEMOTE_GATES_KNOB])
+    except Exception:
+        pass
+    return True
+
+
+def _plan_gate_supersessions(
+    invariants: dict[str, dict[str, Any]],
+    gates: list[dict[str, Any]],
+    epoch_of_pin: Any = None,
+    demote_allowed: bool = True,
+) -> list[dict[str, Any]]:
+    """Pure/read-only: find pending-gate pins (or clauses) contradicted by a completed gate.
+
+    SAFETY: pins with no pending-gate clause (WRITE_LANE, DISPATCHER, script paths, SHAs...) are never planned.
+    Completion pins themselves are never planned. A gate only applies if it completed at/after the pin was set.
+    """
+    plan: list[dict[str, Any]] = []
+    if not gates:
+        return plan
+    for key, meta in invariants.items():
+        value = str(meta.get("value", ""))
+        if _is_completion_pin(key, value):
+            continue
+        pend = _pin_pending_clauses(key, value)
+        if not pend:
+            continue
+        clauses = _clauses_of(value)
+        pin_ep = epoch_of_pin(key, meta) if epoch_of_pin else None
+        matched: dict[int, dict[str, Any]] = {}
+        for i in pend:
+            text = f"{key} {clauses[i]}" if len(clauses) == 1 else clauses[i]
+            for g in gates:  # newest first
+                gep = float(g.get("completed_epoch") or 0.0)
+                if pin_ep is not None and gep < pin_ep:
+                    continue
+                if _gate_matches_text(list(g.get("matches") or _derive_gate_matches(g.get("key", ""))), text):
+                    matched[i] = g
+                    break
+        if not matched:
+            continue
+        lifecycle = str(meta.get("lifecycle") or "immutable")
+        dedicated = len(matched) == len(clauses)
+        can_act = lifecycle != "immutable" or demote_allowed
+        first_gate = matched[sorted(matched)[0]]
+        plan.append({
+            "key": key,
+            "lifecycle": lifecycle,
+            "mode": "pin" if dedicated else "clause",
+            "clause_indexes": sorted(matched),
+            "gate_key": first_gate.get("key"),
+            "gate_keys": sorted({str(g.get("key")) for g in matched.values()}),
+            "gate": first_gate,
+            "gates_by_clause": {i: g for i, g in matched.items()},
+            "action": "supersede" if can_act else "warn_only",
+            "old_value": value,
+            "set_pool": meta.get("set_pool"),
+        })
+    return plan
+
+
+def _gate_resolution_text(g: dict[str, Any]) -> str:
+    val = re.sub(r"\s+", " ", str(g.get("value") or "completed")).strip()[:80]
+    via = str(g.get("source_track") or "ledger")
+    if g.get("evidence"):
+        via += f"/{g['evidence']}"
+    return f"COMPLETED ({val}; auto-superseded via {via})"
+
+
+def _apply_gate_supersessions(
+    invariants: dict[str, dict[str, Any]],
+    superseded: list[dict[str, Any]],
+    plan: list[dict[str, Any]],
+    pool_seq: int,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Apply a plan from ``_plan_gate_supersessions``. Returns (invariants, superseded_ledger, receipts)."""
+    inv = {k: dict(v) for k, v in invariants.items()}
+    sup = list(superseded)
+    receipts: list[dict[str, Any]] = []
+    for item in plan:
+        key = item["key"]
+        meta = inv.get(key)
+        g = item["gate"]
+        base_rec = {
+            "key": key,
+            "gate_key": item["gate_key"],
+            "gate_keys": item["gate_keys"],
+            "gate_value": g.get("value"),
+            "gate_evidence": g.get("evidence", ""),
+            "gate_source_track": g.get("source_track", ""),
+            "mode": item["mode"],
+            "lifecycle_from": item["lifecycle"],
+            "superseded_at_pool": pool_seq,
+        }
+        if meta is None or item["action"] != "supersede":
+            receipts.append({**base_rec, "action": "warn_only", "reason": "auto_demote_completed_gates_disabled"})
+            continue
+        entry: dict[str, Any] = {
+            "key": key,
+            "old_value": item["old_value"],
+            "reason": "auto_gate_completed",
+            "gate_key": item["gate_key"],
+            "gate_evidence": g.get("evidence", ""),
+            "gate_source_track": g.get("source_track", ""),
+            "lifecycle_from": item["lifecycle"],
+            "lifecycle_to": "versioned",
+            "set_pool": item.get("set_pool"),
+            "superseded_at_pool": pool_seq,
+            "timestamp_utc": _now_iso(),
+        }
+        if item["mode"] == "pin":
+            gate_bases = {_gate_base(x) for x in item["gate_keys"]}
+            has_resolution_pin = any(
+                k != key and _gate_base(k) in gate_bases and _is_completion_pin(k, str(m.get("value", "")))
+                for k, m in inv.items()
+            )
+            if has_resolution_pin:
+                inv.pop(key, None)
+                entry["action"] = "dropped"
+                new_value = None
+            else:
+                new_value = _gate_resolution_text(g)
+                inv[key] = {**meta, "value": new_value, "lifecycle": "versioned", "set_pool": pool_seq, "expires_after_pool": None}
+                entry["new_value"] = new_value
+                entry["action"] = "rewritten"
+        else:
+            clauses = _clauses_of(item["old_value"])
+            for i in item["clause_indexes"]:
+                gi = item["gates_by_clause"][i]
+                clauses[i] = f"[RESOLVED: {_gate_resolution_text(gi)}]"
+            new_value = "; ".join(clauses)
+            inv[key] = {**meta, "value": new_value, "lifecycle": "versioned", "set_pool": pool_seq, "expires_after_pool": None}
+            entry["new_value"] = new_value
+            entry["action"] = "clause_rewritten"
+            entry["clauses_superseded"] = len(item["clause_indexes"])
+        sup.append(entry)
+        receipts.append({**base_rec, "action": entry["action"], "reason": "auto_gate_completed", "new_value": new_value})
+    return inv, sup[-60:], receipts
+
+
+def _scan_volatile_immutable_pins(invariants: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Lint volatile metric/status keys (COLAB_BALANCE_*, DISK_ALERT, ACTIVE_FLEET, *_WIP, LIVE_*, CURRENT_*) pinned immutable."""
+    out: list[dict[str, Any]] = []
+    for key, meta in invariants.items():
+        if str(meta.get("lifecycle") or "immutable").lower() != "immutable":
+            continue
+        if _VOLATILE_PIN_RE.match(str(key).strip().upper()):
+            out.append({
+                "kind": "volatile_immutable_pin",
+                "key": key,
+                "lifecycle": "immutable",
+                "suggestion": "demote to versioned or ephemeral",
+                "fix": f"wm-waterfall pour --demote-pin '{key}'",
+            })
+    return out
+
+
+def _gate_pending_warnings(plan: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "kind": "completed_gate_pending_pin",
+            "key": p["key"],
+            "lifecycle": p["lifecycle"],
+            "gate_key": p["gate_key"],
+            "gate_source_track": (p.get("gate") or {}).get("source_track", ""),
+            "mode": p["mode"],
+            "action": p["action"],
+            "suggestion": "pending-gate pin contradicts a completed gate; supersede via pour (auto) or --demote-pin",
+            "fix": f"wm-waterfall pour --demote-pin '{p['key']}=COMPLETED ({p['gate_key']})'",
+        }
+        for p in plan
+    ]
+
+
+def _scan_track_gate_hygiene(
+    track_dir: Path,
+    gates_extra: list[dict[str, Any]] | None = None,
+    matrix_path: Path | str | None = None,
+    ledger: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read-only per-track hygiene scan for ``gate scan``/``shadow-draft`` preview."""
+    track = track_dir.name
+    pins, ent = _read_track_pins(track_dir)
+    chain = _load_chain(track_dir) if (track_dir / "chain.jsonl").is_file() else []
+    led = ledger if ledger is not None else _load_gate_ledger()
+    own_gates = _completed_gates_from_pins(pins, track, _chain_epoch_lookup(chain))
+    gates = _merge_gate_sets(
+        list((led.get("gates") or {}).values()),
+        _discover_sibling_gates(track),
+        own_gates,
+        gates_extra or [],
+    )
+    plan = _plan_gate_supersessions(pins, gates, _chain_epoch_lookup(chain), _gate_demote_allowed(track))
+    return {
+        "track": track,
+        "pool_seq": (ent or {}).get("pool_seq"),
+        "pin_count": len(pins),
+        "stale_go": _scan_stale_pins(pins, matrix_path),
+        "pending_gates": [
+            {k: v for k, v in p.items() if k not in ("gate", "gates_by_clause")} | {"gate_source_track": (p["gate"] or {}).get("source_track", "")}
+            for p in plan
+        ],
+        "volatile_immutable": _scan_volatile_immutable_pins(pins),
+    }
+
+
 def run_reality_probes(invariants: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Execute all registered `<10 ms` on-disk probes (`exists`, `sha256`, `socket`)."""
     t0 = time.perf_counter()
@@ -1613,6 +2144,7 @@ def _build_turn0_crystal(
     siblings: list[dict[str, Any]],
     folded_spans: list[dict[str, Any]] | None = None,
     stale_pin_warnings: list[dict[str, Any]] | None = None,
+    auto_superseded_gates: list[dict[str, Any]] | None = None,
 ) -> str:
     """Layer A (Immutable Spine) + Layer B (Sliding Pool Delta). Zero volatile live-log tails in Turn-0!"""
     lines: list[str] = [
@@ -1626,14 +2158,37 @@ def _build_turn0_crystal(
         "",
     ]
 
-    if stale_pin_warnings:
-        lines.append("### STALE-PIN WARNING (GO pin contradicts AMBITION_MATRIX skip; DO NOT act on ghost tasks)")
-        for w in stale_pin_warnings[:5]:
+    if auto_superseded_gates:
+        lines.append("### Auto-Superseded Completed Gates (Cross-Track Gate Ledger)")
+        for g in auto_superseded_gates[:6]:
+            via = g.get("gate_source_track") or "ledger"
+            ev = f"/{g['gate_evidence']}" if g.get("gate_evidence") else ""
             lines.append(
-                f"- `{w['key']}` [{w.get('lifecycle')}] still says GO for **{w['entity']}** but "
-                f"AMBITION_MATRIX.md L{w['matrix_line']} marks it skipped/SKIPPED_OPERATOR -> treat as SKIPPED_OPERATOR; "
-                f"fix: `--demote-pin`."
+                f"- `{g['key']}` ({g.get('action', 'superseded')}, `{g.get('mode', 'pin')}`) "
+                f"<- completed gate `{g['gate_key']}` via `{via}{ev}`"
             )
+        lines.append("")
+
+    if stale_pin_warnings:
+        lines.append("### STALE-PIN WARNING (Do NOT act on stale/volatile/completed-gate pins)")
+        for w in stale_pin_warnings[:8]:
+            kind = w.get("kind")
+            if kind == "volatile_immutable_pin":
+                lines.append(
+                    f"- `{w['key']}` [immutable] is a volatile metric/status pin; {w.get('suggestion', 'demote to versioned')} "
+                    f"(fix: `{w.get('fix', '--demote-pin')}`)."
+                )
+            elif kind == "completed_gate_pending_pin":
+                lines.append(
+                    f"- `{w['key']}` [{w.get('lifecycle')}] asserts pending gate matched by completed `{w.get('gate_key')}` "
+                    f"(via `{w.get('gate_source_track') or 'ledger'}`); fix: `{w.get('fix', '--demote-pin')}`."
+                )
+            else:
+                lines.append(
+                    f"- `{w['key']}` [{w.get('lifecycle')}] still says GO for **{w['entity']}** but "
+                    f"AMBITION_MATRIX.md L{w['matrix_line']} marks it skipped/SKIPPED_OPERATOR -> treat as SKIPPED_OPERATOR; "
+                    f"fix: `--demote-pin`."
+                )
         lines.append("")
 
     if superseded_recent:
@@ -1946,6 +2501,7 @@ def do_shadow_draft(
 
     ts_epoch = time.time()
     ts_utc = _now_iso()
+    gate_hygiene = _scan_track_gate_hygiene(tdir)
     meta = {
         "schema_version": "shadow_draft_meta/1.0",
         "track": track,
@@ -1956,6 +2512,7 @@ def do_shadow_draft(
         "est_tokens": int(tinfo["est_tokens"]),
         "crystal_sha256": _sha256_text(crystal_md),
         "generator": generator,
+        "gate_hygiene": gate_hygiene,
     }
     _atomic_write_text(draft_crystal_path, crystal_md)
     _atomic_write_text(draft_meta_path, json.dumps(meta, indent=2) + "\n")
@@ -1971,6 +2528,7 @@ def do_shadow_draft(
         "crystal_path": str(draft_crystal_path),
         "meta_path": str(draft_meta_path),
         "generator": generator,
+        "gate_hygiene": gate_hygiene,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
@@ -2050,6 +2608,7 @@ def do_pour(
     demote_pins: list[str] | None = None,
     stale_pin_check: bool = True,
     matrix_path: str | None = None,
+    auto_supersede_gates: bool = True,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     tdir = _track_dir(track)
@@ -2072,6 +2631,45 @@ def do_pour(
         pool_seq,
         demote_pins=demote_pins,
     )
+
+    now_epoch = time.time()
+    newly_registered_gates: list[dict[str, Any]] = []
+    for spec in pins:
+        _lc, pk, pval, _ttl = _parse_typed_pin(spec)
+        if pk and _is_completion_pin(pk, pval):
+            newly_registered_gates.append(
+                _upsert_completed_gate(
+                    pk,
+                    pval,
+                    evidence=_gate_evidence_of(pval),
+                    source_track=track,
+                    now_epoch=now_epoch,
+                )
+            )
+
+    gate_epoch_lookup = _chain_epoch_lookup(chain, current_pool=pool_seq, now_epoch=now_epoch)
+    ledger_gates = list((_load_gate_ledger().get("gates") or {}).values())
+    sibling_gates = _discover_sibling_gates(track)
+    own_gates = _completed_gates_from_pins(all_invariants, track, gate_epoch_lookup)
+    all_completed_gates = _merge_gate_sets(ledger_gates, sibling_gates, own_gates, newly_registered_gates)
+    gate_plan = _plan_gate_supersessions(
+        all_invariants,
+        all_completed_gates,
+        epoch_of_pin=gate_epoch_lookup,
+        demote_allowed=_gate_demote_allowed(track),
+    )
+    auto_superseded_gates: list[dict[str, Any]] = []
+    extra_gate_warnings: list[dict[str, Any]] = []
+    if auto_supersede_gates and gate_plan:
+        all_invariants, superseded_ledger, auto_superseded_gates = _apply_gate_supersessions(
+            all_invariants, superseded_ledger, gate_plan, pool_seq
+        )
+        warn_only_plan = [p for p in gate_plan if p.get("action") != "supersede"]
+        if warn_only_plan:
+            extra_gate_warnings.extend(_gate_pending_warnings(warn_only_plan))
+    elif gate_plan:
+        extra_gate_warnings.extend(_gate_pending_warnings(gate_plan))
+
     invariants, l2_invariants = _tier_pins(all_invariants, max_l1=L1_PIN_LIMIT)
     archived_pins_path = tdir / "archived_pins.json"
     if l2_invariants:
@@ -2082,6 +2680,9 @@ def do_pour(
         _save_archived_pins(tdir, track, pool_seq, {})
 
     stale_pin_warnings = _scan_stale_pins(all_invariants, matrix_path) if stale_pin_check else []
+    if stale_pin_check:
+        stale_pin_warnings.extend(_scan_volatile_immutable_pins(all_invariants))
+        stale_pin_warnings.extend(extra_gate_warnings)
     fresh_ap_keys: set[str] = set()
     for item in (anti_patterns or []):
         item_s = item.strip()
@@ -2174,6 +2775,7 @@ def do_pour(
             siblings=siblings,
             folded_spans=folded_spans,
             stale_pin_warnings=stale_pin_warnings,
+            auto_superseded_gates=auto_superseded_gates,
         )
         raw_handoff_md, ap_dict, superseded_ledger, pruned_items, delta_tokens_saved = _prune_unused_lessons(
             raw_handoff_md=raw_handoff_md,
@@ -2210,6 +2812,7 @@ def do_pour(
         siblings=siblings,
         folded_spans=folded_spans,
         stale_pin_warnings=stale_pin_warnings,
+        auto_superseded_gates=auto_superseded_gates,
     )
     crystal_path = tdir / f"pool_{pool_seq:03d}_turn0_crystal.md"
     crystal_path.write_text(crystal_md, encoding="utf-8")
@@ -2306,6 +2909,7 @@ def do_pour(
         "pruned_ephemerals": pruned_keys,
         "prune_unused": prune_unused,
         "stale_pin_warnings": stale_pin_warnings,
+        "auto_superseded_gates": auto_superseded_gates,
         "demoted_pins": [d.split("=", 1)[0].strip() for d in (demote_pins or [])],
         "pruned_items": pruned_items,
         "pruned_count": len(pruned_items),
@@ -2395,6 +2999,7 @@ def cmd_pour(args: argparse.Namespace) -> int:
         demote_pins=args.demote_pin or [],
         stale_pin_check=not args.no_stale_pin_check,
         matrix_path=args.matrix_path,
+        auto_supersede_gates=not args.no_auto_supersede_gates,
     )
     print(json.dumps(entry, indent=2))
     return 0
@@ -2998,6 +3603,89 @@ def do_sweep_idle(
     }
 
 
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    action = args.gate_action
+    if action == "list":
+        ledger = _load_gate_ledger()
+        gates = list((ledger.get("gates") or {}).values())
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "action": "list", "version": ledger.get("version", GATE_LEDGER_VERSION), "count": len(gates), "gates": gates}, indent=2))
+        else:
+            if not gates:
+                print("No completed gates recorded in gate_ledger.json.")
+            else:
+                for g in gates:
+                    ev = f" [{g['evidence']}]" if g.get("evidence") else ""
+                    print(f"- {g['key']}: {g.get('value')} (track={g.get('source_track') or '-'}{ev})")
+        return 0
+
+    if action == "complete":
+        matches = [m.strip() for m in (args.matches or "").split(",") if m.strip()]
+        rec = _upsert_completed_gate(
+            args.key,
+            args.value,
+            evidence=args.evidence or "",
+            source_track=args.track or "",
+            matches=matches or None,
+            write=not bool(args.dry_run),
+        )
+        ledger = _load_gate_ledger()
+        affected: list[dict[str, Any]] = []
+        for d in _iter_track_dirs():
+            rep_t = _scan_track_gate_hygiene(d, gates_extra=[rec], ledger=ledger)
+            hits = [p for p in rep_t["pending_gates"] if rec["key"] in p.get("gate_keys", [])]
+            if hits:
+                affected.append({"track": rep_t["track"], "pool_seq": rep_t["pool_seq"], "pending_pins": hits})
+        out = {
+            "ok": True,
+            "action": "complete",
+            "dry_run": bool(args.dry_run),
+            "gate": rec,
+            "affected_tracks": affected,
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(out, indent=2))
+        else:
+            mode = "DRY-RUN" if args.dry_run else "RECORDED"
+            print(f"[{mode}] gate {rec['key']} = {rec['value']}")
+            if affected:
+                for a in affected:
+                    keys = ", ".join(p["key"] for p in a["pending_pins"])
+                    print(f"  -> track={a['track']}: will auto-supersede [{keys}] on next pour")
+            else:
+                print("  -> no tracks with stale pending pins matched.")
+        return 0
+
+    if action == "scan":
+        ledger = _load_gate_ledger()
+        if args.track:
+            td = WF_ROOT / _safe_track_name(args.track)
+            track_dirs = [td] if (td / "chain.jsonl").is_file() else []
+        else:
+            track_dirs = _iter_track_dirs()
+        results = [_scan_track_gate_hygiene(d, matrix_path=args.matrix_path, ledger=ledger) for d in track_dirs]
+        total_findings = sum(len(r["stale_go"]) + len(r["pending_gates"]) + len(r["volatile_immutable"]) for r in results)
+        out = {
+            "ok": total_findings == 0 or not bool(args.strict),
+            "action": "scan",
+            "tracks_scanned": len(results),
+            "total_findings": total_findings,
+            "results": results,
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"Scanned {len(results)} track(s); findings={total_findings}")
+            for r in results:
+                cnt = len(r["stale_go"]) + len(r["pending_gates"]) + len(r["volatile_immutable"])
+                if cnt:
+                    print(f"  track={r['track']} (pool #{r['pool_seq']}): stale_go={len(r['stale_go'])} pending_gates={len(r['pending_gates'])} volatile_immutable={len(r['volatile_immutable'])}")
+        return 1 if (args.strict and total_findings > 0) else 0
+
+    return 1
+
+
 def cmd_policy(args: argparse.Namespace) -> int:
     action = args.action or "list"
     track = args.track or args.target_track
@@ -3231,6 +3919,7 @@ def main() -> int:
     p_pr.add_argument("--no-prune-unused", dest="prune_unused", action="store_false", help="Disable v3 pruning (emit waterfall/2.0 entry; overrides --prune-unused)")
     p_pr.add_argument("--demote-pin", action="append", default=[], metavar="KEY[=NEW_VALUE]", help="Demote an immutable pin to versioned (optionally updating its value) with a Superseded/Retired Facts audit entry")
     p_pr.add_argument("--no-stale-pin-check", action="store_true", help="Skip the AMBITION_MATRIX.md SKIPPED_OPERATOR vs GO-pin cross-check")
+    p_pr.add_argument("--no-auto-supersede-gates", action="store_true", help="Opt out of automatic completed-gate pending-pin supersession")
     p_pr.add_argument("--matrix-path", default=None, help="AMBITION_MATRIX.md path for stale-pin cross-check (default $WM_AMBITION_MATRIX or SharedWorkspace)")
 
     p_fs = sub.add_parser("fold-span", help="Apply NOOA model-curated span folding over [start, end] pools (Waterfall v3)")
@@ -3289,6 +3978,27 @@ def main() -> int:
     p_sw.add_argument("--policy-file", default=None, help="Override track_policy.json path")
     p_sw.add_argument("--no-gen3", action="store_true", help="Skip Gen3 checkpoint during idle seal")
 
+    p_gt = sub.add_parser("gate", help="Manage shared completed-gate ledger & scan cross-track pin hygiene")
+    gt_sub = p_gt.add_subparsers(dest="gate_action", required=True)
+
+    p_gt_c = gt_sub.add_parser("complete", help="Record a completed gate in gate_ledger.json and preview affected tracks")
+    p_gt_c.add_argument("key", help="Normalized gate key (e.g. KAGGLE_RULES_ACCEPTED)")
+    p_gt_c.add_argument("--value", required=True, help="Resolved gate value")
+    p_gt_c.add_argument("--evidence", default="", help="Optional Gen3/commit/URL evidence")
+    p_gt_c.add_argument("--track", default="", help="Source track slug")
+    p_gt_c.add_argument("--matches", default="", help="Comma-separated extra match keywords")
+    p_gt_c.add_argument("--dry-run", action="store_true", help="Preview affected tracks without mutating gate_ledger.json")
+    p_gt_c.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    p_gt_l = gt_sub.add_parser("list", help="List completed gates recorded in gate_ledger.json")
+    p_gt_l.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    p_gt_s = gt_sub.add_parser("scan", help="Scan track(s) for stale GO pins, completed-gate pending pins, and volatile immutable pins")
+    p_gt_s.add_argument("--track", default=None, help="Specific track slug (default: all tracks)")
+    p_gt_s.add_argument("--strict", action="store_true", help="Exit non-zero if any findings are detected")
+    p_gt_s.add_argument("--matrix-path", default=None, help="Override AMBITION_MATRIX.md path")
+    p_gt_s.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
     args = ap.parse_args()
     dispatch = {
         "status": cmd_status,
@@ -3302,6 +4012,7 @@ def main() -> int:
         "policy": cmd_policy,
         "shadow-draft": cmd_shadow_draft,
         "sweep-idle": cmd_sweep_idle,
+        "gate": cmd_gate,
     }
     return dispatch[args.cmd](args)
 
