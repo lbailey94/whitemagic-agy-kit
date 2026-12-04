@@ -2,8 +2,8 @@
 """wm-tricameral-mcp — 1-Tool Eager Stdio MCP Server for the WhiteMagic Tricameral CyberBrain.
 
 Exposes a single compact MCP tool (`tricameral_dispatch`, ~160 schema tokens) over newline-delimited
-JSON-RPC 2.0 (protocol 2024-11-05) so Antigravity can invoke Huginn-1 (S0/S0.5), Muninn-4 (S1/S1.5),
-and Valkyrie-M3 (S2) at 0.00 CU with zero CLI shell overhead.
+JSON-RPC 2.0 (protocol 2024-11-05) so Antigravity can invoke Huginn-3 / Huginn-3 CUA v3 (S0/S0.5),
+Muninn-6 (S1/S1.5), and Valkyrie-M3 (S2) at 0.00 CU with zero CLI shell overhead.
 """
 
 from __future__ import annotations
@@ -109,7 +109,7 @@ TOOL_SCHEMA = {
     "name": "tricameral_dispatch",
     "description": (
         "Dispatch $0 local Safe-Rust Tricameral CyberBrain micro-organs "
-        "(Huginn-2 S0, Muninn-5 S1, Valkyrie-M3 S2) for routing, 6D recall reranking, "
+        "(Huginn-3 / Huginn-3 CUA v3 S0, Muninn-6 S1, Valkyrie-M3 S2) for routing, 6D recall reranking, "
         "Sutra glyphing, Kekkai security vetoes, neural state compression, and .hms session holograms."
     ),
     "inputSchema": {

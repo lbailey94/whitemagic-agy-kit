@@ -27,18 +27,18 @@
       "sha256": "a4cf812ec5a01564f374b8ac0d6ef13bb409af8563583bced72d466faa26ff5b"
     },
     "huginn-3-cua": {
-      "organ": "Huginn-3 CUA School-v2",
+      "organ": "Huginn-3 CUA School-v3",
       "tier": "S0",
-      "role": "CUA Specialist System 0/0.5 Shell-2/3 Adapter — 100%/95% Kekkai, 88% 5-Way Route, 93.8% Pair-Flip Pref-Pick, Zero School-v4 Forgetting (TM7B v7)",
-      "filename": "huginn3_cua_school_v2.tm7b",
-      "aliases": ["huginn3_school_v4.tm7b"],
+      "role": "CUA Specialist System 0/0.5 Shell-2/3 Adapter — 100%/100% Kekkai, 92% 5-Way Route, 90.6% Single / 87.5% Pair-Flip Pref-Pick, 100% UPD_ERASE, Zero School-v4 Forgetting (TM7B v7)",
+      "filename": "huginn3_cua_school_v3.tm7b",
+      "aliases": ["huginn3_cua_school_v2.tm7b", "huginn3_school_v4.tm7b"],
       "format": "TM7B\\x07",
       "params_m": 38.72,
       "rss_mb_approx": 190,
-      "size_mb_approx": 170,
-      "hf_path": "spores/huginn3_cua_school_v2.tm7b",
-      "gdrive_path": "huginn3_cua_school_v2.tm7b",
-      "sha256": "946324d8707cf12dd8af4d793f92f6763b4b7b86225965967f5f54f1aa9838cb"
+      "size_mb_approx": 162,
+      "hf_path": "spores/huginn3_cua_school_v3.tm7b",
+      "gdrive_path": "huginn3_cua_school_v3.tm7b",
+      "sha256": "980a9cfdc5444c50db086a9c1f8b4b9ffb78217445273e9fce50768f59fe7010"
     },
     "muninn-6": {
       "organ": "Muninn-6 School-v4",
