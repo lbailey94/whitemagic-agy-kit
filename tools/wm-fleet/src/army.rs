@@ -579,6 +579,108 @@ struct DispatchPlan {
     duel_clones_csv: String,   // for duel
     selected_tier: String,
     merit_note: String,
+    /// Quota-arbitrage decision record (Phase 3); `Value::Null` when telemetry absent/stale.
+    quota_arbitrage: Value,
+}
+
+fn quota_telemetry_path() -> PathBuf {
+    if let Ok(p) = env::var("WM_QUOTA_TELEMETRY") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let home = env::var("HOME").unwrap_or_else(|_| "/home/lucas".to_string());
+    PathBuf::from(home).join(".local/state/sangha/quota_telemetry.json")
+}
+
+fn gemini_quota_floor() -> f64 {
+    env::var("WM_GEMINI_QUOTA_FLOOR")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .unwrap_or(25.0)
+}
+
+/// $0-overhead read of the quota telemetry cache; ignores files older than the 10 min TTL.
+fn read_quota_telemetry(path: &Path) -> Option<Value> {
+    let ttl = env::var("WM_QUOTA_TTL_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(600);
+    let age = SystemTime::now().duration_since(file_mtime(path)?).ok()?.as_secs();
+    if age > ttl {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    v.get("pools")?;
+    Some(v)
+}
+
+fn pool_remaining(quota: &Value, pool: &str) -> Option<f64> {
+    quota
+        .get("pools")?
+        .get(pool)?
+        .get("remaining_pct")?
+        .as_f64()
+}
+
+/// Pure arbitrage policy: given the tier chosen by merit routing, decide whether to shift away
+/// from gemini-4-hydrogen-* when gemini-4 is under the floor. Never selects grok-4.7-high.
+/// Returns (record, shifted_tier_override).
+fn quota_arbitrage_decision(
+    primary_tier: &str,
+    quota: Option<&Value>,
+    floor: f64,
+) -> (Value, Option<&'static str>) {
+    let Some(q) = quota else {
+        return (Value::Null, None);
+    };
+    let gemini = pool_remaining(q, "gemini-4");
+    let sonnet = pool_remaining(q, "claude-sonnet-5-5");
+    let grok = pool_remaining(q, "grok-4.7-medium");
+    let low = gemini.map(|g| g < floor).unwrap_or(false);
+    let applies = primary_tier == "tier2-hydrogen";
+    let default_model = match primary_tier {
+        "tier2-grok" => "grok-4.7-medium",
+        "tier1-local" => "local-shell",
+        "tier0-tricameral" => "huginn-s0",
+        "tier3-neon" => "gemini-4-neon-high",
+        _ => "gemini-4-hydrogen-high",
+    };
+    let (model, shift): (&str, Option<&'static str>) = if !(low && applies) {
+        (default_model, None)
+    } else if sonnet.map(|s| s >= 20.0).unwrap_or(false) {
+        // wm-fleet has no native claude tier: route through tier2-grok slot, advisory model recorded.
+        ("claude-sonnet-5-5-high", Some("tier2-grok"))
+    } else if grok.map(|g| g > 0.0).unwrap_or(true) {
+        ("grok-4.7-medium", Some("tier2-grok"))
+    } else {
+        ("gemini-4-hydrogen-medium", None)
+    };
+    let rec = json!({
+        "schema": "wm-quota-arbitrage/1.0",
+        "gemini_remaining_pct": gemini,
+        "claude_sonnet_remaining_pct": sonnet,
+        "grok_medium_remaining_pct": grok,
+        "gemini_floor_pct": floor,
+        "from_tier": primary_tier,
+        "shifted": shift.is_some(),
+        "recommended_model": model,
+        "avoided_models": ["grok-4.7-high"],
+        "reason": if shift.is_some() { "gemini-4 below floor" } else if low { "gemini-4 below floor; no healthy alternative or tier not hydrogen" } else { "gemini-4 at/above floor" },
+    });
+    (rec, shift)
+}
+
+/// Move hydrogen to the end of a tier CSV (kept as last-resort) and lead with the shifted tier.
+fn shift_escalate_csv(csv: &str, lead: &str) -> String {
+    let mut out: Vec<&str> = vec![lead];
+    for t in csv.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if t != lead && t != "tier2-hydrogen" {
+            out.push(t);
+        }
+    }
+    out.push("tier2-hydrogen");
+    out.join(",")
 }
 
 fn choose_dispatch_plan(edict: &Value, vitals: &crate::VitalsSnapshot) -> DispatchPlan {
@@ -639,6 +741,7 @@ fn choose_dispatch_plan(edict: &Value, vitals: &crate::VitalsSnapshot) -> Dispat
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let has_explicit_escalate = explicit_escalate.is_some();
     let escalate_csv = explicit_escalate.unwrap_or_else(|| {
         if primary_tier == "tier1-local" {
             "tier1-local,tier2-grok,tier2-hydrogen".into()
@@ -669,6 +772,22 @@ fn choose_dispatch_plan(edict: &Value, vitals: &crate::VitalsSnapshot) -> Dispat
         }
     };
 
+    let quota = read_quota_telemetry(&quota_telemetry_path());
+    let (mut quota_arbitrage, shift) =
+        quota_arbitrage_decision(&primary_tier, quota.as_ref(), gemini_quota_floor());
+    let mut primary_tier = primary_tier;
+    let mut escalate_csv = escalate_csv;
+    if strategy != "scouts" {
+        if let Some(lead) = shift {
+            primary_tier = lead.to_string();
+            if !has_explicit_escalate {
+                escalate_csv = shift_escalate_csv(&escalate_csv, lead);
+            }
+        }
+    } else if !quota_arbitrage.is_null() {
+        quota_arbitrage["shifted"] = json!(false);
+    }
+
     let selected_tier = if strategy == "scouts" {
         "tier0-scouts".into()
     } else {
@@ -681,6 +800,7 @@ fn choose_dispatch_plan(edict: &Value, vitals: &crate::VitalsSnapshot) -> Dispat
         duel_clones_csv,
         selected_tier,
         merit_note,
+        quota_arbitrage,
     }
 }
 
@@ -741,6 +861,9 @@ fn update_army_state(
     last_receipt: Value,
     alerts: Value,
 ) {
+    let quota = read_quota_telemetry(&quota_telemetry_path());
+    let (quota_arbitrage, _) =
+        quota_arbitrage_decision("tier2-hydrogen", quota.as_ref(), gemini_quota_floor());
     let st = json!({
         "schema": "wm-army-state/1.0",
         "ts": crate::utc_iso_now(),
@@ -756,6 +879,7 @@ fn update_army_state(
         "pivots_completed": pivots_completed,
         "last_receipt": last_receipt,
         "external_alerts": alerts,
+        "quota_arbitrage": quota_arbitrage,
     });
     let _ = write_json_atomic(&paths.state_file, &st);
 }
@@ -1186,6 +1310,7 @@ fn execute_one_tick(
             "strategy": plan.strategy,
             "tier": plan.selected_tier,
             "merit": plan.merit_note,
+            "quota_arbitrage": plan.quota_arbitrage,
             "resource": resource,
             "recon_ms": recon_ms,
         }),
@@ -1394,6 +1519,7 @@ fn execute_one_tick(
     receipt_core.insert("strategy".into(), json!(plan.strategy));
     receipt_core.insert("winning_tier".into(), json!(winning_tier));
     receipt_core.insert("merit_note".into(), json!(plan.merit_note));
+    receipt_core.insert("quota_arbitrage".into(), plan.quota_arbitrage.clone());
     receipt_core.insert("recon_ms".into(), json!(recon_ms));
     receipt_core.insert("exec_ms".into(), json!(exec_ms));
     receipt_core.insert("exit_code".into(), json!(exit_code));
@@ -1569,6 +1695,9 @@ pub fn run_army(args: &[String]) -> i32 {
             let ctrl = load_control(&paths);
             let st = read_json_or_default(&paths.state_file, Value::Null);
             let alerts = check_preflight_alerts(&paths.preflight_brief);
+            let quota = read_quota_telemetry(&quota_telemetry_path());
+            let (quota_arbitrage, _) =
+                quota_arbitrage_decision("tier2-hydrogen", quota.as_ref(), gemini_quota_floor());
             let out = json!({
                 "ok": true,
                 "state_dir": paths.state_dir.to_string_lossy(),
@@ -1576,6 +1705,7 @@ pub fn run_army(args: &[String]) -> i32 {
                 "queue": compute_queue_counts(&edicts),
                 "daemon_state": st,
                 "external_alerts": alerts,
+                "quota_arbitrage": quota_arbitrage,
                 "sangha_available": sangha_bus_available(),
             });
             if as_json {
@@ -2356,5 +2486,33 @@ mod tests {
         let home = env::var("HOME").unwrap_or_else(|_| "/home/lucas".to_string());
         let trusted = format!("{home}/Desktop/front burner/repos/MANDALA_OS");
         assert!(!is_untrusted_external_repo(&trusted));
+    }
+
+    #[test]
+    fn test_quota_arbitrage_policy() {
+        let q = |g: f64, s: f64, gr: f64| {
+            json!({"pools": {"gemini-4": {"remaining_pct": g}, "claude-sonnet-5-5": {"remaining_pct": s}, "grok-4.7-medium": {"remaining_pct": gr}}})
+        };
+        let (rec, sh) = quota_arbitrage_decision("tier2-hydrogen", Some(&q(50.0, 100.0, 100.0)), 25.0);
+        assert!(sh.is_none());
+        assert_eq!(rec["recommended_model"], "gemini-4-hydrogen-high");
+        let (rec, sh) = quota_arbitrage_decision("tier2-hydrogen", Some(&q(20.0, 100.0, 100.0)), 25.0);
+        assert_eq!(sh, Some("tier2-grok"));
+        assert_eq!(rec["recommended_model"], "claude-sonnet-5-5-high");
+        let (rec, sh) = quota_arbitrage_decision("tier2-hydrogen", Some(&q(20.0, 5.0, 100.0)), 25.0);
+        assert_eq!(sh, Some("tier2-grok"));
+        assert_eq!(rec["recommended_model"], "grok-4.7-medium");
+        let (rec, _) = quota_arbitrage_decision("tier2-hydrogen", Some(&q(20.0, 5.0, 100.0)), 10.0);
+        assert_eq!(rec["recommended_model"], "gemini-4-hydrogen-high");
+        let (rec, sh) = quota_arbitrage_decision("tier2-hydrogen", None, 25.0);
+        assert!(rec.is_null() && sh.is_none());
+        assert_eq!(
+            shift_escalate_csv("tier2-hydrogen,tier2-grok", "tier2-grok"),
+            "tier2-grok,tier2-hydrogen"
+        );
+        assert_eq!(
+            shift_escalate_csv("tier1-local,tier2-grok,tier2-hydrogen", "tier2-grok"),
+            "tier2-grok,tier1-local,tier2-hydrogen"
+        );
     }
 }

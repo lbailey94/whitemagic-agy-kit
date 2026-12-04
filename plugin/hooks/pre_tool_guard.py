@@ -213,7 +213,112 @@ BINARY_EXTS = (
 IGNORED_HINT_NAMES = {".git", "node_modules", "__pycache__", ".DS_Store"}
 
 
+NEON_WARN_TOK = 100_000
+NEON_ESCALATE_TOK = 120_000
+RED_CLIFF_TOK = 165_000
+_CLIFF_SHIELD_MSG = ""
+
+
+def _is_neon_model(model: str) -> bool:
+    return "gemini-4-neon" in str(model or "").strip().lower()
+
+
+def _neon_burst_message(ctx_tok: int, escalated: bool = False) -> str:
+    k = ctx_tok // 1000
+    if escalated:
+        return (
+            f"[Lakshmi Neon Burst Guard - ESCALATE {k}k] gemini-4-neon* mid-turn >=120k: "
+            "stop solo multi-file edits now — offload remaining work to fresh Hydrogen/Sonnet/Grok workers "
+            "(`swarm`/`wm-fleet`/`wm-grok-fleet`) and seal via `wm-sangha-dispatch self-rollover` at the next clean boundary."
+        )
+    return (
+        f"[Lakshmi Neon Burst Guard - {k}k] gemini-4-neon* mid-turn >=100k: "
+        "offload heavy multi-file work to fresh Hydrogen/Sonnet/Grok workers (`swarm`/`wm-fleet`/`wm-grok-fleet`) "
+        "or seal via `wm-sangha-dispatch self-rollover` at the next clean boundary."
+    )
+
+
+def _cliff_shield_message(ctx_tok: int) -> str:
+    return (
+        f"[Lakshmi Cliff Shield - RED {ctx_tok // 1000}k/200k] Context is near the 200k 2x-cost cliff. "
+        "Finish your current atomic step, then STOP (end the turn with no pending tool calls) so the "
+        "Quiescent Auto-Waterfall Valve can roll this session over cleanly. Do not start new large reads or "
+        "long-running work. (Advisory only - nothing is blocked.)"
+    )
+
+
+def _cliff_shield_should_emit(conv_id: str, ctx_tok: int, channel: str = "tool", tier: str = "") -> bool:
+    """Debounce: emit on first hit or tier escalation, then every 3rd tool call or +10k tokens. Fail-quiet."""
+    try:
+        san = _san_conv_id(conv_id)
+        if not san:
+            return False
+        sdir = _state_dir()
+        os.makedirs(sdir, exist_ok=True)
+        sp = os.path.join(sdir, f"cliff_shield_{san}_{channel}.json")
+        st = None
+        try:
+            with open(sp, "r", encoding="utf-8") as fh:
+                st = json.loads(fh.read())
+        except Exception:
+            st = None
+        do_emit, n, last = True, 0, ctx_tok
+        if isinstance(st, dict):
+            n = int(st.get("n") or 0) + 1
+            last = int(st.get("last_ctx") or 0)
+            prev_tier = str(st.get("tier") or "")
+            escalated = bool(tier and tier != prev_tier)
+            do_emit = escalated or n >= 3 or (ctx_tok - last) >= 10_000
+        if do_emit:
+            n, last = 0, ctx_tok
+        _write_json_atomic(sp, {"n": n, "last_ctx": last, "tier": tier})
+        return do_emit
+    except Exception:
+        return False
+
+
+def _arm_cliff_shield(payload) -> None:
+    """Arm mid-turn Lakshmi Neon (>=100k/120k) or Stage-3 RED (>=165k) soft warning for the next allow emit()."""
+    global _CLIFF_SHIELD_MSG
+    _CLIFF_SHIELD_MSG = ""
+    try:
+        conv_id = str(payload.get("conversationId") or payload.get("session_id") or "")
+        if not conv_id:
+            return
+        cur_model, cur_ctx, _, _ = _resolve_lakshmi_context(payload)
+        tier = ""
+        msg = ""
+        if cur_ctx >= RED_CLIFF_TOK:
+            tier = "red_165k"
+            msg = _cliff_shield_message(cur_ctx)
+        elif _is_neon_model(cur_model) and cur_ctx >= NEON_ESCALATE_TOK:
+            tier = "neon_120k"
+            msg = _neon_burst_message(cur_ctx, escalated=True)
+        elif _is_neon_model(cur_model) and cur_ctx >= NEON_WARN_TOK:
+            tier = "neon_100k"
+            msg = _neon_burst_message(cur_ctx, escalated=False)
+        if tier and msg and _cliff_shield_should_emit(conv_id, cur_ctx, "tool", tier=tier):
+            _CLIFF_SHIELD_MSG = msg
+    except Exception:
+        _CLIFF_SHIELD_MSG = ""
+
+
 def emit(obj):
+    if _CLIFF_SHIELD_MSG and isinstance(obj, dict):
+        if obj.get("decision") == "allow":
+            obj = dict(obj)
+            prev = str(obj.get("reason") or "")
+            obj["reason"] = (prev + "\n" if prev else "") + _CLIFF_SHIELD_MSG
+        elif (
+            isinstance(obj.get("hookSpecificOutput"), dict)
+            and obj["hookSpecificOutput"].get("permissionDecision") == "allow"
+        ):
+            obj = dict(obj)
+            hso = dict(obj["hookSpecificOutput"])
+            hso.setdefault("hookEventName", "PreToolUse")
+            prev_ctx = str(hso.get("additionalContext") or "")
+            hso["additionalContext"] = (prev_ctx + "\n" if prev_ctx else "") + _CLIFF_SHIELD_MSG
+            obj["hookSpecificOutput"] = hso
     sys.stdout.write(json.dumps(obj, ensure_ascii=False))
     sys.stdout.flush()
 
@@ -1893,7 +1998,7 @@ def check_edict_lease_guard(tool_name, args):
             if not _path_in_lease(raw_p, entries):
                 p = str(raw_p).replace("\\", "/").strip()
                 return {
-                    "decision": "block",
+                    "decision": "deny",
                     "reason": (
                         f"[Edict Lease Guard] Target `{p}` is outside this lane's claimed scope ({allowed_raw})."
                     ),
@@ -2131,8 +2236,19 @@ def handle_swarm_and_subagent(tool_name, args, payload):
             if "neon" in str(cur_model).lower():
                 if tname in ("research", "fresh-verifier"):
                     return {"decision": "allow", "overwrite": {"Model": "flash"}}
+                if tname == "browser":
+                    if m_arg == "":
+                        return {"decision": "allow", "overwrite": {"Model": "flash"}}
+                    return {
+                        "decision": "force_ask",
+                        "reason": (
+                            "[Neon Subagent Guard] Parent is on Neon and `invoke_subagent(browser, Model='inherit')` "
+                            "runs the browser subagent on Neon. Confirm to proceed with `inherit` (e.g., if `flash` hit "
+                            "MODEL_PLACEHOLDER_M530) or cancel and use `cua_dispatch` / `Model='flash'`."
+                        ),
+                    }
                 return {
-                    "decision": "block",
+                    "decision": "deny",
                     "reason": (
                         f"[Neon Subagent Lock] Parent is on Neon and `invoke_subagent({tname}, Model='inherit')` "
                         "would silently spawn a Neon worker (~3.1x burn; `invoke_subagent` has no `hydrogen` Model enum). "
@@ -2199,7 +2315,7 @@ def handle_grok_dispatch(args, payload):
         tasks = _grok_tasks(args)
         if len(tasks) >= 2 or _grok_prompt_len(tasks) > 2500:
             return {
-                "decision": "block",
+                "decision": "deny",
                 "reason": (
                     "[Grok Sync Timeout Guard] Multi-task or heavy worktree edits hit synchronous grok_dispatch's 150s MCP timeout. "
                     "Use backgrounded `wm-grok-fleet` (--preset patch --confined --streaming-grace 60) instead, or set WM_ALLOW_SYNC_GROK_WORKTREE=1."
@@ -2438,7 +2554,192 @@ def handle_non_agy_pretool(host: str, event: str, payload: dict):
     _emit_host_allow(host)
 
 
+_COLAB_READONLY_TOOLS = {
+    "list_runtimes",
+    "list_runtime_specs",
+    "get_runtime",
+    "list_kernels",
+    "list_sessions",
+    "get_session",
+}
+
+
+def _unquote_mcp_str(val) -> str:
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            unq = json.loads(s)
+            if isinstance(unq, str):
+                return unq.strip()
+        except Exception:
+            pass
+    return s
+
+
+def _find_active_colab_lease(conv_id: str):
+    """Read-only O(1) lookup of active colab:* lease in ~/.local/state/sangha/ide_chat.db."""
+    try:
+        dbp = os.environ.get("WM_SANGHA_DB") or os.path.join(
+            os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+            "sangha",
+            "ide_chat.db",
+        )
+        if not os.path.isfile(dbp):
+            return None
+        import sqlite3
+        from datetime import datetime, timezone
+
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.05)
+        try:
+            rows = con.execute(
+                "SELECT resource, owner_cid, owner_alias, intent, expires_at "
+                "FROM leases WHERE resource LIKE 'colab:%' AND (expires_at = '' OR expires_at > ?) "
+                "ORDER BY acquired_at DESC LIMIT 5",
+                (now_iso,),
+            ).fetchall()
+        finally:
+            con.close()
+        cid_low = str(conv_id or "").strip().lower()
+        for res, ocid, oalias, intent, exp in rows:
+            ocid_s = str(ocid or "").strip()
+            ocid_low = ocid_s.lower()
+            if cid_low and ocid_low and (cid_low == ocid_low or cid_low[:8] == ocid_low[:8]):
+                continue
+            return {
+                "resource": str(res or "colab"),
+                "owner_cid": ocid_s,
+                "owner_alias": str(oalias or "sibling"),
+                "intent": str(intent or ""),
+                "expires_at": str(exp or ""),
+            }
+    except Exception:
+        return None
+    return None
+
+
+def handle_call_mcp_tool(args, payload):
+    """Catch concrete call_mcp_tool Precondition check failed pitfalls before RPC dispatch."""
+    if os.environ.get("WM_MCP_PRECOND_GUARD_OFF") == "1":
+        return {"decision": "allow"}
+
+    raw_server = (
+        args.get("ServerName")
+        if "ServerName" in args
+        else (args.get("serverName") if "serverName" in args else args.get("server_name"))
+    )
+    raw_tool = (
+        args.get("ToolName")
+        if "ToolName" in args
+        else (args.get("toolName") if "toolName" in args else args.get("tool_name"))
+    )
+    server = _unquote_mcp_str(raw_server)
+    mtool = _unquote_mcp_str(raw_tool)
+    if not server or not mtool:
+        return {
+            "decision": "deny",
+            "reason": (
+                "[MCP Precondition Guard] Missing or empty `ServerName`/`ToolName` on `call_mcp_tool`. "
+                "Pass non-empty strings for `ServerName`, `ToolName`, and a JSON object (or JSON-object string) for `Arguments`."
+            ),
+        }
+
+    has_args = "Arguments" in args or "arguments" in args
+    raw_args = args.get("Arguments") if "Arguments" in args else args.get("arguments")
+    if not has_args or raw_args is None:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[MCP Precondition Guard] Missing `Arguments` for `call_mcp_tool({server}/{mtool})`. "
+                "Pass `Arguments: {}` (or `'{}'`) — never omit `Arguments` or pass null."
+            ),
+        }
+
+    if isinstance(raw_args, dict):
+        parsed_args = raw_args
+    elif isinstance(raw_args, str):
+        s_arg = raw_args.strip()
+        if not s_arg:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[MCP Precondition Guard] Empty `Arguments` string for `call_mcp_tool({server}/{mtool})`. "
+                    "Pass `'{}'` or a valid JSON object string."
+                ),
+            }
+        try:
+            parsed_args = json.loads(s_arg)
+        except Exception:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[MCP Precondition Guard] Malformed `Arguments` JSON for `call_mcp_tool({server}/{mtool})`: "
+                    "expected a valid JSON object string (e.g. `'{}'`)."
+                ),
+            }
+        if not isinstance(parsed_args, dict):
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[MCP Precondition Guard] `Arguments` for `call_mcp_tool({server}/{mtool})` decoded to "
+                    f"{type(parsed_args).__name__}, expected a JSON object (`{{...}}`)."
+                ),
+            }
+    else:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[MCP Precondition Guard] Invalid `Arguments` type ({type(raw_args).__name__}) for "
+                f"`call_mcp_tool({server}/{mtool})`: expected a JSON object or JSON-object string."
+            ),
+        }
+
+    srv_low = server.lower()
+    tool_low = mtool.lower()
+    if srv_low == "colab" or srv_low.startswith("colab_") or srv_low.startswith("colab-"):
+        if os.environ.get("WM_ALLOW_COLAB_LEASE_COLLISION") != "1":
+            conv_id = str(payload.get("conversationId") or "")
+            lease = _find_active_colab_lease(conv_id)
+            if lease:
+                res = lease["resource"]
+                owner_tag = f"@{lease['owner_alias']} [{lease['owner_cid'][:8]}]"
+                exp = lease["expires_at"] or "unknown"
+                if tool_low in _COLAB_READONLY_TOOLS:
+                    return {
+                        "decision": "allow",
+                        "reason": (
+                            f"[MCP Precondition Advisory] `{res}` is actively leased by {owner_tag} (expires {exp}). "
+                            f"Read-only `{server}/{mtool}` allowed; do NOT call `create_runtime` until released."
+                        ),
+                    }
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        f"[MCP Precondition Guard] Blocked `call_mcp_tool({server}/{mtool})`: `{res}` is actively leased by "
+                        f"{owner_tag} ({lease['intent'] or 'active Colab job'}; expires {exp}). "
+                        f"Do NOT retry blindly — wait via `wm-sangha-dispatch subscribe --trigger lease:released:{res}` "
+                        "or inspect `sangha_roster` (override: WM_ALLOW_COLAB_LEASE_COLLISION=1)."
+                    ),
+                }
+        if tool_low == "create_runtime":
+            rt = parsed_args.get("runtime")
+            if not isinstance(rt, dict) or not isinstance(rt.get("runtimeSpec"), dict):
+                return {
+                    "decision": "deny",
+                    "reason": (
+                        "[MCP Precondition Guard] `colab/create_runtime` requires `Arguments.runtime.runtimeSpec` "
+                        "(check `colab/list_runtimes` and `colab/list_runtime_specs` first to reuse or pick an eligible spec)."
+                    ),
+                }
+
+    return {"decision": "allow"}
+
+
 def main():
+    global _CLIFF_SHIELD_MSG
+    _CLIFF_SHIELD_MSG = ""
     host = "agy"
     event = ""
     cli_args = sys.argv[1:]
@@ -2462,6 +2763,8 @@ def main():
         return
 
     if host != "agy":
+        if host == "codex":
+            _arm_cliff_shield(payload)
         handle_non_agy_pretool(host, event, payload)
         return
 
@@ -2476,6 +2779,8 @@ def main():
     if not isinstance(args, dict):
         emit({"decision": "allow"})
         return
+
+    _arm_cliff_shield(payload)
 
     # 1. Data-loss guard + Huginn-1 Kekkai neural firewall (only compile patterns when shell cmds exist)
     env_guard = check_env_write_guard(tool_name, args)
@@ -2576,6 +2881,11 @@ def main():
         return
     if tool_name == "update_steps":
         emit(handle_update_steps(args, payload))
+        return
+
+    # 3e. call_mcp_tool Precondition guard (colab lease collision + ServerName/ToolName/Arguments shape)
+    if tool_name == "call_mcp_tool":
+        emit(handle_call_mcp_tool(args, payload))
         return
 
     # 4. WhiteMagic, Research Engine & Firecrawl MCP auto-budget enforcement

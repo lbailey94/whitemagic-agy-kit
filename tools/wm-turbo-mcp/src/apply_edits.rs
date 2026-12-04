@@ -14,7 +14,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const MAX_NEARBY_LINES: usize = 20;
+const MAX_NEARBY_LINES: usize = 5;
 const MAX_FILES_PER_CALL: usize = 50;
 
 #[derive(Clone)]
@@ -138,9 +138,9 @@ fn format_nearby_lines(content: &str, start_line: Option<i64>, end_line: Option<
     }
     let s = start_line.unwrap_or(1).max(1) as usize;
     let e = end_line.unwrap_or(total as i64).min(total as i64).max(1) as usize;
-    let from = s.saturating_sub(2).max(1);
-    let to = (e + 2).min(total).min(from + MAX_NEARBY_LINES - 1);
-    let mut out = format!("\n  Actual lines L{from}-L{to}:");
+    let from = s.saturating_sub(1).max(1);
+    let to = e.min(total).min(from + MAX_NEARBY_LINES - 1);
+    let mut out = format!("\n  Actual lines L{from}-L{to} (within requested L{s}-L{e}):");
     for ln in from..=to {
         let raw = lines[ln - 1];
         let trimmed = if raw.chars().count() > 140 {
@@ -173,6 +173,15 @@ fn extract_line_tokens(line: &str) -> HashSet<String> {
     toks
 }
 
+fn compact_preview(s: &str, max_chars: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() > max_chars {
+        format!("{}...", slice_safe_chars(t, max_chars))
+    } else {
+        t.to_string()
+    }
+}
+
 fn find_closest_region_snippet(
     content: &str,
     target: &str,
@@ -183,43 +192,151 @@ fn find_closest_region_snippet(
     if lines.is_empty() {
         return String::new();
     }
-    let target_lines: Vec<&str> = target
-        .split('\n')
+    let raw_target_lines: Vec<&str> = target.split('\n').collect();
+    let target_lines: Vec<&str> = raw_target_lines
+        .iter()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .collect();
     if target_lines.is_empty() {
         return String::new();
     }
+
+    let first_toks = extract_line_tokens(target_lines[0]);
+    let target_line_toks: Vec<HashSet<String>> = target_lines
+        .iter()
+        .take(8)
+        .map(|l| extract_line_tokens(l))
+        .collect();
     let mut needle_tokens = HashSet::new();
-    for tl in &target_lines {
-        for t in extract_line_tokens(tl) {
-            needle_tokens.insert(t);
+    for tset in &target_line_toks {
+        for t in tset {
+            needle_tokens.insert(t.clone());
         }
     }
     if needle_tokens.is_empty() {
         return String::new();
     }
+
     let lo = range_start.unwrap_or(1).max(1) - 1;
     let hi = range_end.unwrap_or(lines.len()).min(lines.len());
-    let mut best_line = 0usize;
+    if lo >= hi {
+        return String::new();
+    }
+
+    let line_toks: Vec<HashSet<String>> = lines[lo..hi]
+        .iter()
+        .map(|l| extract_line_tokens(l))
+        .collect();
+    let win_len = target_line_toks.len().max(1);
+
+    let mut best_idx = lo;
     let mut best_score = 0usize;
-    for idx in lo..hi {
-        let ltoks = extract_line_tokens(lines[idx]);
-        let score = ltoks.iter().filter(|t| needle_tokens.contains(*t)).count();
-        if score > best_score {
-            best_score = score;
-            best_line = idx + 1;
+    let mut best_target_shift = 0usize;
+    let max_shift = if target_lines.len() >= 3 { 1 } else { 0 };
+    for rel_idx in 0..line_toks.len() {
+        let abs_idx = lo + rel_idx;
+        let span_end = (rel_idx + win_len).min(line_toks.len());
+
+        // Count distinct needle tokens present anywhere in this local window
+        let mut matched_toks: HashSet<&String> = HashSet::new();
+        let mut tok_score = 0usize;
+        for fl_toks in &line_toks[rel_idx..span_end] {
+            for t in fl_toks {
+                if needle_tokens.contains(t) && matched_toks.insert(t) {
+                    tok_score += 2;
+                }
+            }
+        }
+        let f_hits = line_toks[rel_idx]
+            .iter()
+            .filter(|t| first_toks.contains(*t))
+            .count();
+
+        // Check alignment starting at target_lines[0] and (if >=3 lines) target_lines[1]
+        for shift in 0..=max_shift {
+            if shift == 0 && max_shift > 0 && lines[abs_idx].trim() != target_lines[0] {
+                // Only score shift=0 as an anchor if line 0 actually matches or shift=1 won't align
+                if abs_idx + 1 < lines.len() && lines[abs_idx + 1].trim() == target_lines[1] {
+                    continue;
+                }
+            }
+            let mut score = tok_score + if shift == 0 { f_hits } else { 0 };
+            for (offset, fl_idx) in (abs_idx..lines.len()).enumerate() {
+                let tk = offset + shift;
+                if tk >= target_lines.len() || offset >= 8 {
+                    break;
+                }
+                if lines[fl_idx].trim() == target_lines[tk] {
+                    score += 14;
+                }
+            }
+            if score > best_score {
+                best_score = score;
+                best_idx = abs_idx;
+                best_target_shift = shift;
+            }
         }
     }
     if best_score == 0 {
         return String::new();
     }
-    let from = best_line.saturating_sub(2).max(1);
-    let to = (best_line + target_lines.len() + 2)
-        .min(lines.len())
-        .min(from + 10);
-    let mut out = format!("\n  Closest match near L{best_line}:");
+
+    // Diagnose the exact diverging line inside the closest matching block
+    let mut diverge_off = 0usize;
+    let mut reason = String::new();
+    for (offset, tl) in target_lines[best_target_shift..].iter().enumerate() {
+        let k = offset + best_target_shift;
+        let fi = best_idx + offset;
+        if fi >= lines.len() {
+            diverge_off = offset.saturating_sub(1);
+            reason = format!(
+                "file ends at L{} before target line #{} ({})",
+                lines.len(),
+                k + 1,
+                compact_preview(tl, 56)
+            );
+            break;
+        }
+        let actual_trim = lines[fi].trim();
+        if actual_trim != *tl {
+            diverge_off = offset;
+            reason = format!(
+                "target line #{} diverged at L{} (expected `{}`, got `{}`)",
+                k + 1,
+                fi + 1,
+                compact_preview(tl, 48),
+                compact_preview(actual_trim, 48)
+            );
+            break;
+        }
+    }
+    if reason.is_empty() {
+        // Every non-empty trimmed line matched, so failure is whitespace/blank-line/strictWindow drift
+        let raw_first_match = raw_target_lines
+            .iter()
+            .enumerate()
+            .find(|(k, rl)| best_idx + k < lines.len() && lines[best_idx + k] != **rl);
+        if let Some((k, _)) = raw_first_match {
+            diverge_off = k;
+            reason = format!(
+                "indentation/whitespace differs at L{} (or strictWindow=true / ambiguous global match)",
+                best_idx + k + 1
+            );
+        } else {
+            reason = format!(
+                "blank-line spacing or range drift near L{}",
+                best_idx + 1
+            );
+        }
+    }
+
+    let anchor_line = (best_idx + diverge_off + 1).min(lines.len());
+    let mut from = anchor_line.saturating_sub(2).max(1);
+    let to = (from + MAX_NEARBY_LINES - 1).min(lines.len());
+    from = to.saturating_sub(MAX_NEARBY_LINES - 1).max(1);
+
+    let mut out = format!("\n  Reason: {reason}\n  Closest match L{from}-L{to}:");
     for ln in from..=to {
         let raw = lines[ln - 1];
         let trimmed = if raw.chars().count() > 140 {
@@ -290,12 +407,14 @@ fn leading_ws(line: &str) -> &str {
     &line[..idx]
 }
 
-/// Find a single unique whitespace-normalized (trim per line) match for a multi-line target.
-/// Returns `(span_start, span_end, first_matched_line_indent)` ONLY when `target` has at least
-/// 2 non-empty trimmed lines and matches at exactly 1 span across the entire `content`.
-fn find_whitespace_normalized_unique_match<'a>(
+/// Find a single unique whitespace-normalized (trim per line) match for a multi-line target
+/// within `[win_start, win_end]`. Returns `(span_start, span_end, first_matched_line_indent)`
+/// ONLY when `target` has at least 2 non-empty trimmed lines and matches at exactly 1 span.
+fn find_whitespace_normalized_unique_match_in_range<'a>(
     content: &'a str,
     target: &str,
+    win_start: usize,
+    win_end: usize,
 ) -> Option<(usize, usize, &'a str)> {
     let (target_body, include_trailing_nl) = match target.strip_suffix('\n') {
         Some(b) => (b, true),
@@ -321,6 +440,14 @@ fn find_whitespace_normalized_unique_match<'a>(
 
     let mut found: Option<(usize, usize, &'a str)> = None;
     for i in 0..=clines.len() - n {
+        let span_start = clines[i].0;
+        let mut span_end = clines[i + n - 1].1;
+        if include_trailing_nl && span_end < content.len() {
+            span_end += 1;
+        }
+        if span_start < win_start || clines[i + n - 1].1 > win_end {
+            continue;
+        }
         let mut ok = true;
         for k in 0..n {
             if clines[i + k].2 != target_lines[k] {
@@ -332,11 +459,6 @@ fn find_whitespace_normalized_unique_match<'a>(
             if found.is_some() {
                 return None;
             }
-            let span_start = clines[i].0;
-            let mut span_end = clines[i + n - 1].1;
-            if include_trailing_nl && span_end < content.len() {
-                span_end += 1;
-            }
             let file_indent = clines[i..i + n]
                 .iter()
                 .find(|c| !c.2.is_empty())
@@ -346,6 +468,13 @@ fn find_whitespace_normalized_unique_match<'a>(
         }
     }
     found
+}
+
+fn find_whitespace_normalized_unique_match<'a>(
+    content: &'a str,
+    target: &str,
+) -> Option<(usize, usize, &'a str)> {
+    find_whitespace_normalized_unique_match_in_range(content, target, 0, content.len())
 }
 
 fn adjust_normalized_replacement(
@@ -520,9 +649,23 @@ fn plan_hunks_for_content(
                     continue;
                 }
                 if !hunk.replace_all {
-                    if let Some((ws_s, ws_e, file_indent)) =
+                    let ws_hit = if has_range {
+                        find_whitespace_normalized_unique_match_in_range(
+                            normalized_content,
+                            &norm_target,
+                            win_start,
+                            win_end,
+                        )
+                        .or_else(|| {
+                            find_whitespace_normalized_unique_match(
+                                normalized_content,
+                                &norm_target,
+                            )
+                        })
+                    } else {
                         find_whitespace_normalized_unique_match(normalized_content, &norm_target)
-                    {
+                    };
+                    if let Some((ws_s, ws_e, file_indent)) = ws_hit {
                         let actual_line = offset_to_line(&line_starts, ws_s);
                         let adjusted_repl = adjust_normalized_replacement(
                             &norm_target,
@@ -561,38 +704,44 @@ fn plan_hunks_for_content(
                         .unwrap_or(line_starts.len() as i64)
                         .min(line_starts.len() as i64)
                         .max(1) as usize;
-                    if eff_e.saturating_sub(eff_s) + 1 > MAX_NEARBY_LINES - 4 {
-                        let s1 = find_closest_region_snippet(
+                    let s1 = find_closest_region_snippet(
+                        normalized_content,
+                        &norm_target,
+                        Some(eff_s),
+                        Some(eff_e),
+                    );
+                    if !s1.is_empty() {
+                        s1
+                    } else {
+                        let s2 = find_closest_region_snippet(
                             normalized_content,
                             &norm_target,
-                            Some(eff_s),
-                            Some(eff_e),
+                            None,
+                            None,
                         );
-                        if !s1.is_empty() {
-                            s1
+                        if !s2.is_empty() {
+                            s2
                         } else {
-                            let s2 = find_closest_region_snippet(
+                            format_nearby_lines(
                                 normalized_content,
-                                &norm_target,
-                                None,
-                                None,
-                            );
-                            if !s2.is_empty() {
-                                s2
-                            } else {
-                                format_nearby_lines(
-                                    normalized_content,
-                                    Some(eff_s as i64),
-                                    Some(eff_e as i64),
-                                )
-                            }
+                                Some(eff_s as i64),
+                                Some(eff_e as i64),
+                            )
                         }
-                    } else {
-                        format_nearby_lines(normalized_content, hunk.start_line, hunk.end_line)
                     }
                 }
             } else {
-                find_closest_region_snippet(normalized_content, &norm_target, None, None)
+                let s_whole = find_closest_region_snippet(
+                    normalized_content,
+                    &norm_target,
+                    None,
+                    None,
+                );
+                if !s_whole.is_empty() {
+                    s_whole
+                } else {
+                    format_nearby_lines(normalized_content, Some(1), Some(5))
+                }
             };
 
             errors.push(format!(
@@ -608,8 +757,16 @@ fn plan_hunks_for_content(
                 .take(10)
                 .map(|&o| offset_to_line(&line_starts, o).to_string())
                 .collect();
+            let file_lines: Vec<&str> = normalized_content.split('\n').collect();
+            let mut preview = String::new();
+            for &off in found_offsets.iter().take(2) {
+                let ln = offset_to_line(&line_starts, off);
+                if let Some(ctx_line) = file_lines.get(ln.saturating_sub(1)) {
+                    preview.push_str(&format!("\n    L{ln}: {}", compact_preview(ctx_line, 100)));
+                }
+            }
             errors.push(format!(
-                "{display_path} hunk #{}: target matched {} times (lines: {}). Provide startLine/endLine, more surrounding context, or set replaceAll: true.",
+                "{display_path} hunk #{}: target matched {} times (lines: {}). Provide startLine/endLine, more surrounding context, or set replaceAll: true.{preview}",
                 idx + 1,
                 found_offsets.len(),
                 lines.join(", ")
@@ -1383,5 +1540,84 @@ mod tests {
             plan_hunks_for_content(unique_content, &single_hunks, "single.rs", false);
         assert_eq!(single_count, 0);
         assert_eq!(single_errs.len(), 1);
+    }
+
+    #[test]
+    fn test_range_scoped_whitespace_normalized_fallback_disambiguates() {
+        let content = concat!(
+            "fn a() {\n",
+            "    let x = 1;\n",
+            "    let y = 2;\n",
+            "}\n",
+            "fn b() {\n",
+            "        let x = 1;\n",
+            "        let y = 2;\n",
+            "}\n"
+        );
+        let hunks = vec![EditHunk {
+            target: "let x = 1;\nlet y = 2;".to_string(),
+            replacement: "let x = 9;\nlet y = 9;".to_string(),
+            start_line: Some(5),
+            end_line: Some(8),
+            replace_all: false,
+            strict_window: None,
+        }];
+        let (updated, count, notes, errs) =
+            plan_hunks_for_content(content, &hunks, "scoped.rs", false);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        assert_eq!(count, 1);
+        assert!(notes.iter().any(|n| n.contains("whitespace normalized at L6")));
+        assert!(updated.contains("    let x = 1;\n    let y = 2;\n"));
+        assert!(updated.contains("        let x = 9;\n        let y = 9;\n"));
+    }
+
+    #[test]
+    fn test_closest_region_diagnostic_is_compact_5_lines_with_exact_reason() {
+        let content = concat!(
+            "use std::io::Read;\n",
+            "use std::io::Write;\n",
+            "fn helper_one() {\n",
+            "    let a = 1;\n",
+            "}\n",
+            "fn target_block() {\n",
+            "    let alpha = compute_value();\n",
+            "    let beta = actual_drift_here();\n",
+            "    let gamma = 3;\n",
+            "    let delta = 4;\n",
+            "    let epsilon = 5;\n",
+            "}\n"
+        );
+        let hunks = vec![mk_hunk(
+            "use std::io::Read;\nfn target_block() {\n    let alpha = compute_value();\n    let beta = wrong_call();\n    let gamma = 3;\n}",
+            "fn target_block() {}",
+            None,
+        )];
+        let (_, count, _, errs) = plan_hunks_for_content(content, &hunks, "diag.rs", false);
+        assert_eq!(count, 0);
+        assert_eq!(errs.len(), 1);
+        let err = &errs[0];
+        assert!(err.contains("Reason:"), "missing exact Reason in: {err}");
+        assert!(err.contains("Closest match L"), "missing Closest match window in: {err}");
+        assert!(err.contains("actual_drift_here"), "picked wrong region: {err}");
+        let shown_lines = err
+            .lines()
+            .filter(|l| l.starts_with("    ") && l.contains(": "))
+            .count();
+        assert!(
+            shown_lines <= 5 && shown_lines >= 1,
+            "expected compact <=5 line snippet, got {shown_lines} lines in:\n{err}"
+        );
+    }
+
+    #[test]
+    fn test_ambiguous_multi_match_includes_line_previews() {
+        let content = "let v = 1;\nlet a = 2;\nlet v = 1;\n";
+        let hunks = vec![mk_hunk("let v = 1;", "let v = 2;", None)];
+        let (_, count, _, errs) = plan_hunks_for_content(content, &hunks, "multi.rs", false);
+        assert_eq!(count, 0);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("target matched 2 times (lines: 1, 3)"));
+        assert!(errs[0].contains("L1: let v = 1;"));
+        assert!(errs[0].contains("L3: let v = 1;"));
     }
 }

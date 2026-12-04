@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""wm-job — Rollover-Safe Detached Job Broker (Waterfall v4 Upgrade D + Upgrade E).
+
+Decouples long-running builds, benchmarks, evals, and polls from ephemeral
+conversation lifetimes:
+  - Spawns detached runner (`start_new_session=True`) writing atomic JSON state
+    to `$WM_JOB_STATE_DIR/<job_id>.json` (default `~/.local/state/whitemagic/jobs`).
+  - Optional `--thermal-guard` applies `read_thermal_governor()` thread caps
+    (`RAYON_NUM_THREADS`, `OMP_NUM_THREADS`) and `os.nice(recommended_nice)`.
+  - On completion (unless `--no-wake`), emits `wm-ganying emit --topic job.done|job.fail`
+    and fires `wm-sangha-dispatch fire-subscriptions --event job:done:<id>|job:fail:<id>`.
+
+Zero external dependencies (Python 3 stdlib only).
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+JOB_ID_RE = re.compile(r"^[a-zA-Z0-9._:-]{1,96}$")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _state_dir() -> Path:
+    explicit = (os.environ.get("WM_JOB_STATE_DIR") or "").strip()
+    d = Path(explicit).expanduser() if explicit else (Path.home() / ".local" / "state" / "whitemagic" / "jobs")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _validate_job_id(job_id: str) -> str:
+    jid = (job_id or "").strip()
+    if not JOB_ID_RE.fullmatch(jid) or ".." in jid:
+        raise ValueError(f"Invalid job_id {job_id!r}: must match {JOB_ID_RE.pattern} without '..'")
+    return jid
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _resolve_tool(env_key: str, *names: str) -> Path | None:
+    explicit = (os.environ.get(env_key) or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        return p if p.is_file() else None
+    here = Path(__file__).resolve().parent
+    local_bin = Path.home() / ".local" / "bin"
+    for base in (local_bin, here):
+        for name in names:
+            cand = base / name
+            if cand.is_file():
+                return cand
+    for name in names:
+        w = shutil.which(name)
+        if w:
+            return Path(w)
+    return None
+
+
+def read_thermal_governor(
+    thermal_glob: str | None = None,
+    loadavg_path: Path | None = None,
+    cpu_count: int | None = None,
+) -> dict[str, Any]:
+    """Upgrade E: Thermal- & Load-Adaptive Homeostatic Governor."""
+    tglob = thermal_glob or os.environ.get("WM_THERMAL_GLOB") or "/sys/class/thermal/thermal_zone*/temp"
+    temps: list[float] = []
+    for p in sorted(glob.glob(tglob)):
+        try:
+            raw = float(Path(p).read_text(encoding="utf-8").strip())
+            temp_c = raw / 1000.0 if raw > 200.0 else raw
+            if 25.0 <= temp_c <= 115.0:
+                temps.append(temp_c)
+        except Exception:
+            continue
+
+    max_temp_c = round(max(temps), 1) if temps else None
+    lpath = loadavg_path or Path(os.environ.get("WM_LOADAVG_PATH") or "/proc/loadavg")
+    load_1m = 0.0
+    try:
+        parts = lpath.read_text(encoding="utf-8").strip().split()
+        if parts:
+            load_1m = float(parts[0])
+    except Exception:
+        load_1m = 0.0
+
+    cpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 1)))
+    load_ratio = round(load_1m / cpus, 3)
+
+    temp_val = max_temp_c if max_temp_c is not None else 0.0
+    if temp_val >= 85.0:
+        regime = "HOT"
+        recommended_threads = 1
+        recommended_nice = 19
+        allow_bg_distill = False
+    elif temp_val >= 75.0 or load_ratio >= 0.85:
+        regime = "WARM"
+        recommended_threads = 2
+        recommended_nice = 19
+        allow_bg_distill = True
+    else:
+        regime = "COOL"
+        recommended_threads = max(2, cpus // 2)
+        recommended_nice = 5
+        allow_bg_distill = True
+
+    return {
+        "regime": regime,
+        "max_temp_c": max_temp_c,
+        "sensor_count": len(temps),
+        "load_1m": round(load_1m, 2),
+        "cpu_count": cpus,
+        "load_ratio": load_ratio,
+        "recommended_threads": recommended_threads,
+        "recommended_nice": recommended_nice,
+        "allow_bg_distill": allow_bg_distill,
+    }
+
+
+def _emit_completion_signals(job_id: str, track: str, status: str, rc: int) -> dict[str, Any]:
+    results: dict[str, Any] = {"ganying_ok": False, "dispatch_ok": False}
+    topic = "job.done" if status == "done" else "job.fail"
+    event = f"job:done:{job_id}" if status == "done" else f"job:fail:{job_id}"
+
+    if os.environ.get("WM_GANYING_DISABLE") != "1":
+        gy_bin = _resolve_tool("WM_GANYING_BIN", "wm-ganying")
+        if gy_bin is not None:
+            try:
+                p = subprocess.run(
+                    [
+                        str(gy_bin),
+                        "emit",
+                        "--topic",
+                        topic,
+                        "--src",
+                        "wm-job",
+                        "--prov",
+                        "computed",
+                        "--truncate",
+                        "--msg",
+                        f"id={job_id} track={track} rc={rc} status={status}",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                results["ganying_ok"] = (p.returncode == 0)
+            except Exception:
+                pass
+
+    if os.environ.get("WM_JOB_DISABLE_DISPATCH") != "1":
+        disp_bin = _resolve_tool("WM_SANGHA_DISPATCH_BIN", "wm-sangha-dispatch")
+        if disp_bin is None:
+            fallback = Path.home() / "SharedWorkspace" / "wm_sangha_dispatch.py"
+            if fallback.is_file():
+                disp_bin = fallback
+        if disp_bin is not None:
+            try:
+                p = subprocess.run(
+                    [str(disp_bin), "fire-subscriptions", "--event", event],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                results["dispatch_ok"] = (p.returncode == 0)
+            except Exception:
+                pass
+
+    return results
+
+
+def _cmd_internal_run(args: argparse.Namespace) -> int:
+    sdir = _state_dir()
+    job_id = _validate_job_id(args.id)
+    state_path = sdir / f"{job_id}.json"
+    log_path = sdir / f"{job_id}.log"
+
+    # Wait briefly on gate fd so parent finishes writing initial <job_id>.json
+    if args.gate_fd >= 0:
+        try:
+            while os.read(args.gate_fd, 1):
+                pass
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(args.gate_fd)
+            except OSError:
+                pass
+
+    env = dict(os.environ)
+    if args.thermal_guard:
+        gov = read_thermal_governor()
+        threads = str(gov["recommended_threads"])
+        env["RAYON_NUM_THREADS"] = threads
+        env["OMP_NUM_THREADS"] = threads
+        try:
+            cur_nice = os.nice(0)
+            target_nice = int(gov["recommended_nice"])
+            if target_nice > cur_nice:
+                os.nice(target_nice - cur_nice)
+        except OSError:
+            pass
+
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        st = _read_json(state_path) or {}
+        st.update({"status": "failed", "rc": 2, "finished_utc": _now_iso(), "error": "empty_command"})
+        _atomic_write_json(state_path, st)
+        return 2
+
+    cancelled = False
+    proc: subprocess.Popen[bytes] | None = None
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        nonlocal cancelled
+        cancelled = True
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+    rc = 1
+    err_msg = ""
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "wb") as log_fh:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=args.cwd or None,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+            )
+            cur = _read_json(state_path) or {}
+            if cur.get("status") == "running":
+                cur["child_pid"] = proc.pid
+                _atomic_write_json(state_path, cur)
+            rc = proc.wait()
+    except Exception as exc:
+        err_msg = str(exc)
+        rc = 127
+
+    cur = _read_json(state_path) or {
+        "job_id": job_id,
+        "track": args.track,
+        "cmd": cmd,
+        "log_path": str(log_path),
+    }
+    if cancelled or cur.get("status") == "cancelled":
+        cur["status"] = "cancelled"
+        cur["rc"] = rc
+        cur["finished_utc"] = cur.get("finished_utc") or _now_iso()
+        _atomic_write_json(state_path, cur)
+        return rc
+
+    final_status = "done" if rc == 0 else "failed"
+    cur["status"] = final_status
+    cur["rc"] = rc
+    cur["finished_utc"] = _now_iso()
+    if err_msg:
+        cur["error"] = err_msg
+    _atomic_write_json(state_path, cur)
+
+    if not args.no_wake:
+        wake_res = _emit_completion_signals(job_id, args.track, final_status, rc)
+        cur["wake"] = wake_res
+        _atomic_write_json(state_path, cur)
+
+    return rc
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    sdir = _state_dir()
+    try:
+        job_id = _validate_job_id(args.id)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        return 2
+
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print(json.dumps({"ok": False, "error": "empty_command", "detail": "Pass command after --"}, indent=2))
+        return 2
+
+    state_path = sdir / f"{job_id}.json"
+    existing = _read_json(state_path)
+    if existing and existing.get("status") == "running" and _pid_alive(existing.get("pid")):
+        print(json.dumps({"ok": False, "error": "job_already_running", "job_id": job_id, "pid": existing.get("pid")}, indent=2))
+        return 1
+
+    log_path = sdir / f"{job_id}.log"
+    gov = read_thermal_governor()
+
+    r_fd, w_fd = os.pipe()
+    runner_cmd = [
+        sys.executable,
+        "-S",
+        str(Path(__file__).resolve()),
+        "_run",
+        "--track",
+        args.track,
+        "--id",
+        job_id,
+        "--gate-fd",
+        str(r_fd),
+    ]
+    if args.thermal_guard:
+        runner_cmd.append("--thermal-guard")
+    if args.no_wake:
+        runner_cmd.append("--no-wake")
+    if args.cwd:
+        runner_cmd.extend(["--cwd", args.cwd])
+    runner_cmd.append("--")
+    runner_cmd.extend(cmd)
+
+    try:
+        runner = subprocess.Popen(
+            runner_cmd,
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            pass_fds=(r_fd,),
+        )
+    except Exception:
+        os.close(r_fd)
+        os.close(w_fd)
+        raise
+
+    os.close(r_fd)
+    state: dict[str, Any] = {
+        "job_id": job_id,
+        "track": args.track,
+        "status": "running",
+        "pid": runner.pid,
+        "pgid": runner.pid,
+        "rc": None,
+        "started_utc": _now_iso(),
+        "finished_utc": None,
+        "cmd": cmd,
+        "cwd": args.cwd or None,
+        "thermal_guard": bool(args.thermal_guard),
+        "thermal_regime": gov["regime"],
+        "recommended_threads": gov["recommended_threads"] if args.thermal_guard else None,
+        "recommended_nice": gov["recommended_nice"] if args.thermal_guard else None,
+        "no_wake": bool(args.no_wake),
+        "log_path": str(log_path),
+    }
+    _atomic_write_json(state_path, state)
+    os.close(w_fd)
+
+    out = {"ok": True, **state, "state_path": str(state_path)}
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    sdir = _state_dir()
+    try:
+        job_id = _validate_job_id(args.job_id)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        return 2
+    state_path = sdir / f"{job_id}.json"
+    st = _read_json(state_path)
+    if st is None:
+        print(json.dumps({"ok": False, "error": "not_found", "job_id": job_id}, indent=2))
+        return 1
+    alive = _pid_alive(st.get("pid"))
+    if st.get("status") == "running" and not alive:
+        # Runner vanished without updating status (e.g., SIGKILL)
+        st["alive"] = False
+    else:
+        st["alive"] = alive
+    print(json.dumps({"ok": True, **st, "state_path": str(state_path)}, indent=2))
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    sdir = _state_dir()
+    jobs: list[dict[str, Any]] = []
+    for jp in sorted(sdir.glob("*.json")):
+        st = _read_json(jp)
+        if not st:
+            continue
+        if args.running and st.get("status") != "running":
+            continue
+        st["alive"] = _pid_alive(st.get("pid"))
+        jobs.append(st)
+    jobs.sort(key=lambda j: str(j.get("started_utc") or ""), reverse=True)
+    print(json.dumps({"ok": True, "count": len(jobs), "jobs": jobs}, indent=2))
+    return 0
+
+
+def cmd_tail(args: argparse.Namespace) -> int:
+    sdir = _state_dir()
+    try:
+        job_id = _validate_job_id(args.job_id)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        return 2
+    st = _read_json(sdir / f"{job_id}.json")
+    log_path = Path(st["log_path"]) if (st and st.get("log_path")) else (sdir / f"{job_id}.log")
+    if not log_path.is_file():
+        if args.json:
+            print(json.dumps({"ok": False, "error": "log_not_found", "job_id": job_id, "log_path": str(log_path)}, indent=2))
+        else:
+            print(f"log not found: {log_path}", file=sys.stderr)
+        return 1
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    tail_lines = lines[-max(1, args.lines) :] if args.lines > 0 else []
+    if args.json:
+        print(json.dumps({"ok": True, "job_id": job_id, "log_path": str(log_path), "lines": tail_lines}, indent=2))
+    else:
+        for ln in tail_lines:
+            print(ln)
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    sdir = _state_dir()
+    try:
+        job_id = _validate_job_id(args.job_id)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        return 2
+    state_path = sdir / f"{job_id}.json"
+    st = _read_json(state_path)
+    if st is None:
+        print(json.dumps({"ok": False, "error": "not_found", "job_id": job_id}, indent=2))
+        return 1
+    if st.get("status") != "running":
+        print(json.dumps({"ok": True, "job_id": job_id, "status": st.get("status"), "already_finished": True}, indent=2))
+        return 0
+
+    st["status"] = "cancelled"
+    st["finished_utc"] = _now_iso()
+    _atomic_write_json(state_path, st)
+
+    for key in ("child_pid", "pid"):
+        tpid = st.get(key)
+        if isinstance(tpid, int) and tpid > 0:
+            try:
+                os.kill(tpid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    # Brief wait for clean exit, then SIGKILL process group if still running
+    pgid = st.get("pgid")
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline and _pid_alive(st.get("pid")):
+        time.sleep(0.05)
+    if _pid_alive(st.get("pid")) and isinstance(pgid, int) and pgid > 0 and pgid != os.getpgrp():
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
+    print(json.dumps({"ok": True, "job_id": job_id, "status": "cancelled", "state_path": str(state_path)}, indent=2))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="wm-job", description="WhiteMagic Rollover-Safe Detached Job Broker")
+    sub = ap.add_subparsers(dest="subcmd", required=True)
+
+    p_sub = sub.add_parser("submit", help="Submit a detached job")
+    p_sub.add_argument("--track", required=True)
+    p_sub.add_argument("--id", required=True, help="Unique job identifier")
+    p_sub.add_argument("--thermal-guard", action="store_true", help="Apply thermal governor thread caps and nice")
+    p_sub.add_argument("--no-wake", action="store_true", help="Skip wm-ganying and fire-subscriptions on completion")
+    p_sub.add_argument("--cwd", default=None)
+    p_sub.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute (after --)")
+
+    p_st = sub.add_parser("status", help="Inspect job state")
+    p_st.add_argument("job_id")
+
+    p_ls = sub.add_parser("list", help="List tracked jobs")
+    p_ls.add_argument("--running", action="store_true")
+
+    p_tl = sub.add_parser("tail", help="Show tail of job log")
+    p_tl.add_argument("job_id")
+    p_tl.add_argument("--lines", type=int, default=30)
+    p_tl.add_argument("--json", action="store_true")
+
+    p_cn = sub.add_parser("cancel", help="Cancel a running job")
+    p_cn.add_argument("job_id")
+
+    p_run = sub.add_parser("_run", help=argparse.SUPPRESS)
+    p_run.add_argument("--track", required=True)
+    p_run.add_argument("--id", required=True)
+    p_run.add_argument("--gate-fd", type=int, default=-1)
+    p_run.add_argument("--thermal-guard", action="store_true")
+    p_run.add_argument("--no-wake", action="store_true")
+    p_run.add_argument("--cwd", default=None)
+    p_run.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    args = ap.parse_args()
+    dispatch = {
+        "submit": cmd_submit,
+        "status": cmd_status,
+        "list": cmd_list,
+        "tail": cmd_tail,
+        "cancel": cmd_cancel,
+        "_run": _cmd_internal_run,
+    }
+    return dispatch[args.subcmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -27,8 +27,10 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -49,7 +51,7 @@ WM_SHARE = HOME / ".local" / "share" / "whitemagic"
 GEN3_STORE = Path(os.environ.get("WM3_STORE") or str(WM_SHARE / "gen3"))
 WF_ROOT = Path(os.environ.get("WM_WATERFALL_DIR") or os.environ.get("WM_WATERFALL_ROOT") or str(WM_SHARE / "waterfall"))
 TELEMETRY_LOG = Path(os.environ.get("WM_AGY_TELEMETRY") or str(WM_SHARE / "agy_telemetry.jsonl"))
-BRAIN_DIR = HOME / ".gemini" / "antigravity" / "brain"
+BRAIN_DIR = Path(os.environ.get("WM_BRAIN_DIR") or str(HOME / ".gemini" / "antigravity" / "brain"))
 
 
 def _resolve_tool(env_key: str, *names: str) -> Path:
@@ -75,6 +77,21 @@ WM3 = _resolve_tool("WM3_BIN", "wm3", "wm-gen3")
 SOFT_ROLLOVER_TOK = 85_000
 HARD_ROLLOVER_TOK = 105_000
 TURN0_MAX_TOKENS = 2_200
+L1_PIN_LIMIT = 10
+SHADOW_DRAFT_MAX_AGE_S = 30.0
+
+DEFAULT_FALLBACK_POLICY: dict[str, bool] = {
+    "auto_rollover": False,
+    "human_only_wake": True,
+}
+DEFAULT_TRACK_POLICIES: dict[str, dict[str, bool]] = {
+    "rust_harness_cua": {"auto_rollover": True, "human_only_wake": False},
+    "grok_fleet_blitz": {"auto_rollover": True, "human_only_wake": False},
+    "soak-72h-cybersec": {"auto_rollover": True, "human_only_wake": False},
+    "coordination_dec1": {"auto_rollover": False, "human_only_wake": True},
+    "lucas": {"auto_rollover": False, "human_only_wake": True},
+    "estate_ops_grants_slas": {"auto_rollover": False, "human_only_wake": True},
+}
 
 
 def _now_iso() -> str:
@@ -155,6 +172,239 @@ def _load_chain(track_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _smart_cap(text: str, max_chars: int = 1600) -> str:
+    """Cap text at <= max_chars on a sentence or word boundary without ever slicing mid-word."""
+    s = (text or "").strip()
+    if len(s) <= max_chars:
+        return s
+    if max_chars <= 3:
+        return s[:max_chars]
+    budget = max_chars - 3
+    window = s[: budget + 1]
+
+    # 1. Prefer a sentence boundary in the second half of the budget
+    min_sent = max(1, budget // 2)
+    sent_end: int | None = None
+    for m in re.finditer(r"[.!?](?=\s|$)|\n", window):
+        if min_sent <= m.end() <= budget:
+            sent_end = m.end()
+    if sent_end is not None:
+        cut = s[:sent_end].rstrip()
+        if cut:
+            return cut + "..." if not cut.endswith("...") else cut
+
+    # 2. Fall back to the last clean word boundary inside budget
+    if len(s) > budget and s[budget].isspace():
+        cut = s[:budget].rstrip()
+        if cut:
+            return cut + "..."
+    last_ws: int | None = None
+    for m in re.finditer(r"\s+", window):
+        if m.start() <= budget:
+            last_ws = m.start()
+    if last_ws is not None and last_ws > 0:
+        cut = s[:last_ws].rstrip()
+        if cut:
+            return cut + "..."
+
+    # 3. Single unbroken token longer than budget
+    return s[:budget] + "..."
+
+
+def _sangha_db_path() -> Path:
+    explicit = (os.environ.get("WM_SANGHA_DB") or "").strip()
+    if explicit:
+        return Path(explicit)
+    xdg_state = (os.environ.get("XDG_STATE_HOME") or "").strip()
+    base = Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state")
+    return base / "sangha" / "ide_chat.db"
+
+
+def _is_conv_archived(cid: str) -> bool:
+    clean_cid = (cid or "").strip()
+    if not clean_cid:
+        return False
+    db_path = _sangha_db_path()
+    if not db_path.is_file():
+        return False
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        try:
+            cid8 = clean_cid[:8]
+            row = con.execute(
+                "SELECT status FROM session_lifecycle "
+                "WHERE cid = ? OR (cid8 = ? AND (length(?) = 8 OR length(cid) = 8)) LIMIT 1",
+                (clean_cid, cid8, clean_cid),
+            ).fetchone()
+            return bool(row and row[0] == "archived")
+        finally:
+            con.close()
+    except Exception:
+        return False
+
+
+def _write_active_binding(tdir: Path, track: str, conv_id: str, source: str) -> Path:
+    payload = {
+        "track": track,
+        "conv_id": conv_id,
+        "updated_utc": _now_iso(),
+        "source": source,
+    }
+    p = tdir / "active_binding.json"
+    _atomic_write_text(p, json.dumps(payload, indent=2) + "\n")
+    return p
+
+
+def _track_policy_path(policy_file: str | Path | None = None) -> Path:
+    if policy_file:
+        return Path(policy_file)
+    explicit = (os.environ.get("WM_WATERFALL_POLICY_FILE") or os.environ.get("WM_TRACK_POLICY_PATH") or "").strip()
+    if explicit:
+        return Path(explicit)
+    return WF_ROOT / "track_policy.json"
+
+
+def _coerce_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value: {val!r}")
+
+
+def _seed_default_policy_payload() -> dict[str, Any]:
+    return {
+        "schema_version": "waterfall_policy/1.0",
+        "updated_utc": _now_iso(),
+        "default": dict(DEFAULT_FALLBACK_POLICY),
+        "tracks": {k: dict(v) for k, v in sorted(DEFAULT_TRACK_POLICIES.items())},
+    }
+
+
+def _normalize_policy_entry(raw: Any, fallback: dict[str, bool] | None = None) -> dict[str, bool]:
+    base = dict(fallback or DEFAULT_FALLBACK_POLICY)
+    if isinstance(raw, dict):
+        if "auto_rollover" in raw:
+            try:
+                base["auto_rollover"] = _coerce_bool(raw["auto_rollover"])
+            except ValueError:
+                pass
+        if "human_only_wake" in raw:
+            try:
+                base["human_only_wake"] = _coerce_bool(raw["human_only_wake"])
+            except ValueError:
+                pass
+    return base
+
+
+def load_track_policies(
+    policy_file: str | Path | None = None,
+    seed_if_missing: bool = False,
+) -> tuple[dict[str, Any], Path]:
+    path = _track_policy_path(policy_file)
+    if not path.is_file():
+        payload = _seed_default_policy_payload()
+        if seed_if_missing:
+            _atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
+        return payload, path
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        raw = {}
+
+    if not isinstance(raw, dict):
+        raw = {}
+
+    default_pol = _normalize_policy_entry(raw.get("default"), DEFAULT_FALLBACK_POLICY)
+    tracks: dict[str, dict[str, bool]] = {k: dict(v) for k, v in DEFAULT_TRACK_POLICIES.items()}
+    raw_tracks = raw.get("tracks") if isinstance(raw.get("tracks"), dict) else (
+        {k: v for k, v in raw.items() if k not in ("schema_version", "updated_utc", "default", "tracks") and isinstance(v, dict)}
+    )
+    for k, v in raw_tracks.items():
+        if isinstance(v, dict):
+            tracks[str(k)] = _normalize_policy_entry(v, default_pol)
+
+    payload = {
+        "schema_version": str(raw.get("schema_version") or "waterfall_policy/1.0"),
+        "updated_utc": str(raw.get("updated_utc") or _now_iso()),
+        "default": default_pol,
+        "tracks": dict(sorted(tracks.items())),
+    }
+    return payload, path
+
+
+def get_track_policy(
+    track: str,
+    policy_file: str | Path | None = None,
+    seed_if_missing: bool = False,
+) -> dict[str, Any]:
+    payload, path = load_track_policies(policy_file=policy_file, seed_if_missing=seed_if_missing)
+    clean_track = (track or "").strip()
+    tracks = payload.get("tracks") or {}
+    default_pol = _normalize_policy_entry(payload.get("default"), DEFAULT_FALLBACK_POLICY)
+    if clean_track in tracks:
+        pol = _normalize_policy_entry(tracks[clean_track], default_pol)
+        listed = True
+        source = "track_policy"
+    else:
+        pol = dict(default_pol)
+        listed = False
+        source = "fallback_fail_safe"
+    return {
+        "track": clean_track,
+        "listed": listed,
+        "auto_rollover": bool(pol["auto_rollover"]),
+        "human_only_wake": bool(pol["human_only_wake"]),
+        "source": source,
+        "policy_file": str(path),
+    }
+
+
+def set_track_policy(
+    track: str,
+    auto_rollover: bool | None = None,
+    human_only_wake: bool | None = None,
+    policy_file: str | Path | None = None,
+) -> dict[str, Any]:
+    clean_track = (track or "").strip()
+    if not clean_track:
+        raise ValueError("track is required for policy set")
+    payload, path = load_track_policies(policy_file=policy_file, seed_if_missing=False)
+    tracks = dict(payload.get("tracks") or {})
+    default_pol = _normalize_policy_entry(payload.get("default"), DEFAULT_FALLBACK_POLICY)
+    cur = _normalize_policy_entry(tracks.get(clean_track), default_pol)
+    if auto_rollover is not None:
+        cur["auto_rollover"] = bool(auto_rollover)
+    if human_only_wake is not None:
+        cur["human_only_wake"] = bool(human_only_wake)
+    tracks[clean_track] = cur
+    payload["tracks"] = dict(sorted(tracks.items()))
+    payload["updated_utc"] = _now_iso()
+    _atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
+    return get_track_policy(clean_track, policy_file=path, seed_if_missing=False)
+
+
 def _find_transcript(conv_prefix: str | None) -> tuple[str | None, Path | None]:
     if not BRAIN_DIR.is_dir():
         return None, None
@@ -174,6 +424,82 @@ def _find_transcript(conv_prefix: str | None) -> tuple[str | None, Path | None]:
     return cid, path
 
 
+def _resolve_track_conv(
+    track: str,
+    conv_prefix: str | None,
+    tdir: Path,
+    chain: list[dict[str, Any]],
+) -> tuple[str | None, Path | None, str]:
+    """Resolve the active conversation for `track` without cross-track bleed."""
+    # 1. Explicit --conv
+    if conv_prefix:
+        cid, tpath = _find_transcript(conv_prefix)
+        if cid and tpath:
+            return cid, tpath, "explicit_conv"
+        return None, None, "explicit_conv_missing"
+
+    # 2. Explicit active_binding.json (non-archived, transcript exists)
+    bp = tdir / "active_binding.json"
+    if bp.is_file():
+        try:
+            bdata = json.loads(bp.read_text(encoding="utf-8", errors="replace"))
+            bcid = str(bdata.get("conv_id") or "").strip()
+            if bcid and not _is_conv_archived(bcid):
+                cid, tpath = _find_transcript(bcid)
+                if cid and tpath:
+                    return cid, tpath, "active_binding"
+        except Exception:
+            pass
+
+    # 3. Newest successor_conv or source_conv in chain.jsonl (non-archived, transcript exists)
+    for ent in reversed(chain):
+        for key in ("successor_conv", "successor_cid", "source_conv"):
+            cand = str(ent.get(key) or "").strip()
+            if cand and not _is_conv_archived(cand):
+                cid, tpath = _find_transcript(cand)
+                if cid and tpath:
+                    return cid, tpath, f"chain_{key}"
+
+    # 4. Scan BRAIN_DIR transcripts (newest mtime first) checking first ~12KB for track markers
+    if BRAIN_DIR.is_dir() and track:
+        cands: list[tuple[float, str, Path]] = []
+        for d in BRAIN_DIR.iterdir():
+            if not d.is_dir():
+                continue
+            t = d / ".system_generated" / "logs" / "transcript.jsonl"
+            if t.is_file():
+                try:
+                    cands.append((t.stat().st_mtime, d.name, t))
+                except OSError:
+                    pass
+        cands.sort(key=lambda x: x[0], reverse=True)
+        esc = re.escape(track)
+        strong_pat = re.compile(
+            rf"(?:waterfall/{esc}/|Track:\s*`?{esc}`?(?![a-zA-Z0-9_-]))"
+        )
+        weak_pat = re.compile(
+            rf"--track(?:=|\s+){esc}(?![a-zA-Z0-9_-])"
+        )
+        weak_match: tuple[str, Path] | None = None
+        for _, cid, tpath in cands:
+            if _is_conv_archived(cid):
+                continue
+            try:
+                with open(tpath, "rb") as fh:
+                    head = fh.read(12_288).decode("utf-8", errors="replace")
+                if strong_pat.search(head):
+                    return cid, tpath, "brain_scan"
+                if weak_match is None and weak_pat.search(head):
+                    weak_match = (cid, tpath)
+            except OSError:
+                continue
+        if weak_match is not None:
+            return weak_match[0], weak_match[1], "brain_scan"
+
+    # 5. Fail closed: never silently bind to an unrelated track
+    return None, None, "unmatched_track"
+
+
 def _measure_transcript(path: Path | None) -> dict[str, Any]:
     if path is None or not path.is_file():
         return {"exists": False, "bytes": 0, "est_tokens": 0, "steps": 0}
@@ -185,6 +511,39 @@ def _measure_transcript(path: Path | None) -> dict[str, Any]:
         "est_tokens": len(raw) // 4,
         "steps": raw.count(b"\n"),
     }
+
+
+def _read_lakshmi_telemetry_history(conv_id: str | None, max_samples: int = 9) -> list[dict[str, Any]]:
+    """Read up to `max_samples` newest matching live Lakshmi telemetry entries for `conv_id`."""
+    if not conv_id or not TELEMETRY_LOG.is_file():
+        return []
+    try:
+        sz = TELEMETRY_LOG.stat().st_size
+        with open(TELEMETRY_LOG, "rb") as f:
+            if sz > 524_288:
+                f.seek(sz - 524_288)
+                f.readline()
+            lines = f.read().decode("utf-8", errors="replace").splitlines()
+        prefix = conv_id[:14] if len(conv_id) >= 8 else conv_id
+        matched: list[dict[str, Any]] = []
+        for ln in reversed(lines):
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if "last_ctx" not in rec:
+                continue
+            if str(rec.get("conv_id", "")).startswith(prefix):
+                matched.append(rec)
+                if len(matched) >= max_samples:
+                    break
+        matched.reverse()
+        return matched
+    except Exception:
+        return []
 
 
 def _read_lakshmi_telemetry(conv_id: str | None) -> dict[str, Any] | None:
@@ -218,6 +577,181 @@ def _read_lakshmi_telemetry(conv_id: str | None) -> dict[str, Any] | None:
         return latest_any if not prefix else None
     except Exception:
         return None
+
+
+def _compute_recent_deltas(history: list[dict[str, Any]], max_deltas: int = 8) -> list[int]:
+    if len(history) < 2:
+        return []
+    deltas: list[int] = []
+    for i in range(1, len(history)):
+        try:
+            prev_ctx = int(history[i - 1]["last_ctx"])
+            curr_ctx = int(history[i]["last_ctx"])
+            deltas.append(max(0, curr_ctx - prev_ctx))
+        except Exception:
+            continue
+    return deltas[-max_deltas:]
+
+
+def compute_rollover_score(
+    live_ctx: int,
+    telem: dict[str, Any] | None,
+    recent_deltas: list[int] | None,
+    soft_tok: int = SOFT_ROLLOVER_TOK,
+    hard_tok: int = HARD_ROLLOVER_TOK,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Upgrade A: Adaptive Dynamic Rollover Score (KV cache TTL + burn velocity + model-tier curves)."""
+    t = telem or {}
+    model = str(t.get("model") or "").lower()
+    hit_pct = float(t.get("last_hit_pct") or 0.0)
+    now = time.time() if now_epoch is None else float(now_epoch)
+
+    idle_s = 0.0
+    if t.get("ts_epoch") is not None:
+        try:
+            idle_s = max(0.0, now - float(t["ts_epoch"]))
+        except Exception:
+            idle_s = 0.0
+    elif t.get("ts"):
+        try:
+            dt_obj = datetime.fromisoformat(str(t["ts"]).replace("Z", "+00:00"))
+            idle_s = max(0.0, now - dt_obj.timestamp())
+        except Exception:
+            idle_s = 0.0
+
+    if "hydrogen" in model:
+        tier, tier_hard, pricing_cliff = "hydrogen", 135_000, 200_000
+    elif "claude" in model or "sonnet" in model or "opus" in model:
+        tier, tier_hard, pricing_cliff = "claude", 115_000, 200_000
+    elif "neon" in model:
+        tier, tier_hard, pricing_cliff = "neon", 110_000, 200_000
+    else:
+        tier, tier_hard, pricing_cliff = "default", int(hard_tok), 200_000
+
+    deltas = [max(0, int(d)) for d in (recent_deltas or [])]
+    delta_last = deltas[-1] if deltas else 0
+    if deltas:
+        s_deltas = sorted(deltas)
+        p90_idx = min(len(s_deltas) - 1, max(0, int(math.ceil(0.9 * len(s_deltas))) - 1))
+        delta_p90 = s_deltas[p90_idx]
+    else:
+        delta_p90 = 0
+
+    ctx = max(0, int(live_ctx))
+    predicted_next_ctx = ctx + max(delta_last, delta_p90)
+
+    warm_cache_bonus = bool(telem and hit_pct >= 95.0 and idle_s < 180.0)
+    effective_hard = min(180_000, int(tier_hard * 1.15)) if warm_cache_bonus else tier_hard
+    effective_soft = min(int(soft_tok), int(effective_hard * 0.80))
+
+    velocity_cliff_tok = int(pricing_cliff * 0.92)
+    velocity_cliff = predicted_next_ctx >= velocity_cliff_tok
+    cold_resurrect = bool(telem and idle_s >= 300.0 and ctx >= 55_000)
+    ratio = ctx / max(1, effective_hard)
+
+    if velocity_cliff:
+        dynamic_zone = "RED_VELOCITY_CLIFF"
+        score = min(1.5, max(1.05, predicted_next_ctx / max(1, velocity_cliff_tok)))
+        rollover_rec_end = True
+        reason = f"predicted_next_ctx={predicted_next_ctx} >= 92% pricing_cliff ({velocity_cliff_tok})"
+    elif cold_resurrect:
+        dynamic_zone = "COLD_RESURRECT_CHEAPER"
+        score = min(1.5, max(0.95, 0.95 + (ctx - 55_000) / 300_000.0))
+        rollover_rec_end = True
+        reason = f"idle_s={int(idle_s)}s >= 300s cache TTL expired with ctx={ctx} >= 55k; Turn-0 crystal resurrect is cheaper"
+    elif ctx >= effective_hard:
+        dynamic_zone = "RED_ROLLOVER_NOW"
+        score = min(1.5, max(0.90, ratio))
+        rollover_rec_end = True
+        reason = f"ctx={ctx} >= effective_hard={effective_hard} (tier={tier}, warm_bonus={warm_cache_bonus})"
+    elif ctx >= effective_soft or predicted_next_ctx >= effective_hard or bool(t.get("neon_rollover_recommended")):
+        dynamic_zone = "YELLOW_POUR_READY"
+        score = min(0.89, max(0.65, ratio))
+        rollover_rec_end = False
+        reason = f"ctx={ctx} approaching effective_hard={effective_hard} (predicted_next={predicted_next_ctx})"
+    else:
+        dynamic_zone = "GREEN_CACHE_HOT"
+        score = min(0.64, max(0.0, ratio))
+        rollover_rec_end = False
+        reason = f"ctx={ctx} below effective_soft={effective_soft} (warm_bonus={warm_cache_bonus})"
+
+    return {
+        "score": round(max(0.0, min(1.5, score)), 3),
+        "dynamic_zone": dynamic_zone,
+        "rollover_recommended_at_turn_end": rollover_rec_end,
+        "reason": reason,
+        "model_tier": tier,
+        "tier_hard_tok": tier_hard,
+        "effective_hard_tok": effective_hard,
+        "pricing_cliff_tok": pricing_cliff,
+        "warm_cache_bonus": warm_cache_bonus,
+        "hit_pct": round(hit_pct, 1),
+        "idle_s": round(idle_s, 1),
+        "delta_last": delta_last,
+        "delta_p90": delta_p90,
+        "predicted_next_ctx": predicted_next_ctx,
+    }
+
+
+def read_thermal_governor(
+    thermal_glob: str | None = None,
+    loadavg_path: Path | None = None,
+    cpu_count: int | None = None,
+) -> dict[str, Any]:
+    """Upgrade E: Thermal- & Load-Adaptive Homeostatic Governor."""
+    tglob = thermal_glob or os.environ.get("WM_THERMAL_GLOB") or "/sys/class/thermal/thermal_zone*/temp"
+    temps: list[float] = []
+    for p in sorted(glob.glob(tglob)):
+        try:
+            raw = float(Path(p).read_text(encoding="utf-8").strip())
+            temp_c = raw / 1000.0 if raw > 200.0 else raw
+            if 25.0 <= temp_c <= 115.0:
+                temps.append(temp_c)
+        except Exception:
+            continue
+
+    max_temp_c = round(max(temps), 1) if temps else None
+    lpath = loadavg_path or Path(os.environ.get("WM_LOADAVG_PATH") or "/proc/loadavg")
+    load_1m = 0.0
+    try:
+        parts = lpath.read_text(encoding="utf-8").strip().split()
+        if parts:
+            load_1m = float(parts[0])
+    except Exception:
+        load_1m = 0.0
+
+    cpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 1)))
+    load_ratio = round(load_1m / cpus, 3)
+
+    temp_val = max_temp_c if max_temp_c is not None else 0.0
+    if temp_val >= 85.0:
+        regime = "HOT"
+        recommended_threads = 1
+        recommended_nice = 19
+        allow_bg_distill = False
+    elif temp_val >= 75.0 or load_ratio >= 0.85:
+        regime = "WARM"
+        recommended_threads = 2
+        recommended_nice = 19
+        allow_bg_distill = True
+    else:
+        regime = "COOL"
+        recommended_threads = max(2, cpus // 2)
+        recommended_nice = 5
+        allow_bg_distill = True
+
+    return {
+        "regime": regime,
+        "max_temp_c": max_temp_c,
+        "sensor_count": len(temps),
+        "load_1m": round(load_1m, 2),
+        "cpu_count": cpus,
+        "load_ratio": load_ratio,
+        "recommended_threads": recommended_threads,
+        "recommended_nice": recommended_nice,
+        "allow_bg_distill": allow_bg_distill,
+    }
 
 
 def _run_cmd(cmd: list[str], timeout_s: int = 30, env: dict[str, str] | None = None) -> tuple[int, str, str]:
@@ -281,8 +815,13 @@ def _merge_typed_invariants(
     new_pins: list[str],
     new_probes: list[str],
     pool_seq: int,
+    demote_pins: list[str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]], list[str]]:
-    """Merge typed pins, auto-prune expired ephemerals, and archive superseded values."""
+    """Merge typed pins, auto-prune expired ephemerals, and archive superseded values.
+
+    ``demote_pins`` (``KEY`` or ``KEY=NEW_VALUE``) explicitly demotes a frozen ``immutable`` pin to
+    ``versioned`` (Ghost Immutable Pin hygiene) with an audit entry in the Superseded/Retired Facts ledger.
+    """
     inv = _normalize_invariants(prev_inv_raw, default_pool=max(1, pool_seq - 1))
     superseded = list(prev_superseded or [])
     pruned_keys: list[str] = []
@@ -302,6 +841,35 @@ def _merge_typed_invariants(
                 "timestamp_utc": _now_iso(),
             })
             inv.pop(k, None)
+
+    # 1b. Explicit pin demotion: immutable -> versioned (+ optional value update) with audit trail
+    for dspec in (demote_pins or []):
+        dk, _, dval = dspec.partition("=")
+        dk, dval = dk.strip(), dval.strip()
+        if not dk or dk not in inv:
+            continue
+        dmeta = inv[dk]
+        old_lc = str(dmeta.get("lifecycle") or "immutable")
+        new_val = dval if dval and dval != dmeta.get("value") else None
+        if old_lc == "versioned" and new_val is None:
+            continue
+        entry_sup: dict[str, Any] = {
+            "key": dk,
+            "old_value": dmeta.get("value", ""),
+            "reason": f"pin_demoted_{old_lc}_to_versioned",
+            "lifecycle_from": old_lc,
+            "lifecycle_to": "versioned",
+            "set_pool": dmeta.get("set_pool"),
+            "superseded_at_pool": pool_seq,
+            "timestamp_utc": _now_iso(),
+        }
+        if new_val is not None:
+            entry_sup["new_value"] = new_val
+            dmeta["value"] = new_val
+            dmeta["set_pool"] = pool_seq
+        dmeta["lifecycle"] = "versioned"
+        dmeta["expires_after_pool"] = None
+        superseded.append(entry_sup)
 
     # 2. Apply new pins (recording supersession whenever value changes)
     for spec in new_pins:
@@ -328,6 +896,20 @@ def _merge_typed_invariants(
                 "old_value": prev_meta.get("value", ""),
                 "new_value": val,
                 "reason": "superseded_update",
+                "set_pool": prev_meta.get("set_pool"),
+                "superseded_at_pool": pool_seq,
+                "timestamp_utc": _now_iso(),
+            })
+            if prev_meta.get("lifecycle") and prev_meta.get("lifecycle") != lc:
+                superseded[-1]["lifecycle_from"] = prev_meta.get("lifecycle")
+                superseded[-1]["lifecycle_to"] = lc
+        elif prev_meta and prev_meta.get("lifecycle") and prev_meta.get("lifecycle") != lc:
+            superseded.append({
+                "key": k,
+                "old_value": prev_meta.get("value", ""),
+                "reason": f"pin_lifecycle_{prev_meta.get('lifecycle')}_to_{lc}",
+                "lifecycle_from": prev_meta.get("lifecycle"),
+                "lifecycle_to": lc,
                 "set_pool": prev_meta.get("set_pool"),
                 "superseded_at_pool": pool_seq,
                 "timestamp_utc": _now_iso(),
@@ -359,6 +941,72 @@ def _merge_typed_invariants(
             }
 
     return inv, superseded[-60:], pruned_keys
+
+
+AMBITION_MATRIX_PATH = Path(os.environ.get("WM_AMBITION_MATRIX") or "/home/lucas/SharedWorkspace/AMBITION_MATRIX.md")
+_SKIP_RE = re.compile(r"SKIPPED_OPERATOR|\bskip(?:ped|ping|s)?\b|don'?t worry about", re.IGNORECASE)
+_GO_RE = re.compile(r"(?<![A-Za-z-])GO\b")
+_NOT_GO_RE = re.compile(r"SKIPPED|NO[- ]GO|\bDEFER|\bPARK|\bDROPPED|\bCANCEL", re.IGNORECASE)
+_ENTITY_RE = re.compile(r"^([A-Z][\w/.\-]*(?:\s+[A-Z][\w/.\-]*)?)")
+
+
+def _go_clauses(value: str) -> list[tuple[str, str]]:
+    """Split a pin value into (clause, entity) pairs for clauses asserting a bare GO decision."""
+    out: list[tuple[str, str]] = []
+    for raw in value.split(";"):
+        clause = re.sub(r"^\s*\d+:\s*", "", raw).strip()
+        if not clause or not _GO_RE.search(clause) or _NOT_GO_RE.search(clause):
+            continue
+        m = _ENTITY_RE.match(clause)
+        if m:
+            out.append((clause, m.group(1).strip()))
+    return out
+
+
+def _scan_stale_pins(
+    invariants: dict[str, dict[str, Any]],
+    matrix_path: Path | str | None = None,
+    window: int = 140,
+) -> list[dict[str, Any]]:
+    """Cross-check GO pins against SKIPPED_OPERATOR / explicit-skip entries in AMBITION_MATRIX.md.
+
+    Returns a list of warnings (never raises; unreadable matrix -> []). Prevents ghost tasks (e.g. Vercel X
+    skipped by the operator but still frozen as an immutable GO pin) from silently propagating across pools.
+    """
+    path = Path(matrix_path) if matrix_path else AMBITION_MATRIX_PATH
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    skip_lines = [(i + 1, ln) for i, ln in enumerate(lines) if _SKIP_RE.search(ln)]
+    if not skip_lines:
+        return []
+    warnings: list[dict[str, Any]] = []
+    for key, meta in invariants.items():
+        value = str(meta.get("value", ""))
+        for clause, entity in _go_clauses(value):
+            words = entity.split()
+            pat = re.compile(r"(?<!\w)" + r"\s+".join(re.escape(w) for w in words) + r"(?!\w)", re.IGNORECASE)
+            hit: tuple[int, str] | None = None
+            for lno, ln in skip_lines:
+                for em in pat.finditer(ln):
+                    lo, hi = max(0, em.start() - window), em.end() + window
+                    if _SKIP_RE.search(ln[lo:hi]):
+                        hit = (lno, ln)
+                        break
+                if hit:
+                    break
+            if hit:
+                warnings.append({
+                    "key": key,
+                    "lifecycle": meta.get("lifecycle"),
+                    "entity": entity,
+                    "go_clause": clause[:160],
+                    "matrix_line": hit[0],
+                    "matrix_excerpt": re.sub(r"\s+", " ", hit[1]).strip()[:200],
+                    "fix": f"wm-waterfall pour --demote-pin '{key}=<value with {entity} SKIPPED_OPERATOR>'",
+                })
+    return warnings
 
 
 def run_reality_probes(invariants: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -633,13 +1281,298 @@ def _fts_search(track: str, query: str, limit: int = 5, include_superseded: bool
 
 
 # ---------------------------------------------------------------------------
+# Waterfall v3: HKUST Unused-Lesson Pruning & NOOA Span Folding
+# ---------------------------------------------------------------------------
+
+_NOISE_LINE_PATTERNS = (
+    re.compile(r"Command exited with code \d+", re.IGNORECASE),
+    re.compile(r"## \[FAIL \(exit \d+\)\]"),
+    re.compile(r"^\s*-\s*`?\d+:\s*(except |SyntaxError:|Traceback|FileNotFoundError|ModuleNotFoundError)"),
+    re.compile(r"SyntaxError:\s*unexpected character|Traceback \(most recent call last\):"),
+)
+_SCRATCH_PATH_RE = re.compile(r"(/[^\s`'\"]+/(?:scratch|\.system_generated)/[^\s`'\"]+)")
+
+
+def _extract_reference_corpus(
+    invariants: dict[str, dict[str, Any]],
+    next_action: str,
+    raw_lines: list[str],
+) -> tuple[str, set[str]]:
+    parts: list[str] = [next_action.lower()]
+    for k, meta in invariants.items():
+        parts.append(k.lower())
+        parts.append(str(meta.get("value", "")).lower())
+        if meta.get("probe"):
+            parts.append(str(meta["probe"]).lower())
+    in_diag = False
+    for ln in raw_lines:
+        s = ln.strip()
+        if s.startswith("## "):
+            in_diag = "diagnostic" in s.lower()
+            parts.append(s.lower())
+            continue
+        if not in_diag and not _SCRATCH_PATH_RE.search(s) and not any(p.search(s) for p in _NOISE_LINE_PATTERNS):
+            parts.append(s.lower())
+    corpus = "\n".join(parts)
+    tokens = set(re.findall(r"[a-z0-9_./-]{4,}", corpus))
+    return corpus, tokens
+
+
+def _prune_unused_lessons(
+    raw_handoff_md: str,
+    invariants: dict[str, dict[str, Any]],
+    anti_patterns: dict[str, str],
+    superseded_ledger: list[dict[str, Any]],
+    next_action: str,
+    pool_seq: int,
+    fresh_ap_keys: set[str] | None = None,
+) -> tuple[str, dict[str, str], list[dict[str, Any]], list[dict[str, Any]], int]:
+    """HKUST unused-lesson pruning (arXiv:2611.28244).
+
+    Drops stale/unreferenced diagnostic noise, duplicate bullets, and unreferenced
+    scratch paths/lessons while strictly preserving `[EPOCH_SPINE]` immutable pins
+    and any referenced artifacts/lessons.
+    """
+    fresh_keys = fresh_ap_keys or set()
+    raw_lines = raw_handoff_md.splitlines()
+    ref_corpus, ref_tokens = _extract_reference_corpus(invariants, next_action, raw_lines)
+
+    # Protected verbatim corpus strictly from immutable/active pins + next_action
+    pinned_corpus = (
+        next_action.lower()
+        + "\n"
+        + "\n".join(
+            f"{k} {meta.get('value', '')} {meta.get('probe', '')}".lower()
+            for k, meta in invariants.items()
+        )
+    )
+
+    pruned_items: list[dict[str, Any]] = []
+    seen_bullets: set[str] = set()
+    kept_lines: list[str] = []
+    current_section = ""
+
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if stripped.startswith("## "):
+            current_section = stripped
+            kept_lines.append(ln)
+            continue
+
+        is_protected = (
+            not stripped
+            or stripped.startswith("# ")
+            or stripped.startswith("`crystal_sha256=")
+            or stripped.startswith("- **Prior Session:**")
+            or stripped.startswith("- **Cache-Eviction")
+            or "Verbatim Recent User Objectives" in current_section
+            or "Git Working State" in current_section
+        )
+        if is_protected:
+            kept_lines.append(ln)
+            continue
+
+        # Check explicit references in pins / next_action
+        ln_low = stripped.lower()
+        m_scratch = _SCRATCH_PATH_RE.search(stripped)
+        scratch_referenced = False
+        if m_scratch:
+            sp = m_scratch.group(1).lower()
+            sbase = Path(sp).name.lower()
+            scratch_referenced = (sp in pinned_corpus) or (len(sbase) >= 4 and sbase in pinned_corpus)
+
+        is_noise = any(p.search(stripped) for p in _NOISE_LINE_PATTERNS)
+        noise_referenced = False
+        if is_noise:
+            # Keep if pin/next_action explicitly mentions the specific diagnostic/file token
+            line_toks = {t for t in re.findall(r"[a-z0-9_.-]{5,}", ln_low) if t not in {"command", "exited", "syntaxerror", "traceback", "unexpected", "character", "continu"}}
+            noise_referenced = any(t in pinned_corpus for t in line_toks)
+
+        if m_scratch and not scratch_referenced:
+            pruned_items.append({
+                "kind": "unreferenced_scratch",
+                "item": stripped[:140],
+                "reason": "unreferenced_scratch_or_system_path",
+            })
+            continue
+
+        if is_noise and not noise_referenced:
+            pruned_items.append({
+                "kind": "diagnostic_noise",
+                "item": stripped[:140],
+                "reason": "stale_intermediate_diagnostic_noise",
+            })
+            continue
+
+        if stripped.startswith("- "):
+            norm_b = re.sub(r"[`\s]+", " ", ln_low).strip()
+            if norm_b in seen_bullets:
+                pruned_items.append({
+                    "kind": "duplicate_entry",
+                    "item": stripped[:140],
+                    "reason": "duplicate_delta_bullet",
+                })
+                continue
+            seen_bullets.add(norm_b)
+
+        kept_lines.append(ln)
+
+    # Remove section headings left with zero body lines before next heading/EOF
+    cleaned_lines: list[str] = []
+    for idx, ln in enumerate(kept_lines):
+        if ln.strip().startswith("## "):
+            has_body = False
+            for nxt in kept_lines[idx + 1:]:
+                ns = nxt.strip()
+                if not ns:
+                    continue
+                if ns.startswith("## ") or ns.startswith("`crystal_sha256="):
+                    break
+                has_body = True
+                break
+            if not has_body:
+                continue
+        cleaned_lines.append(ln)
+
+    pruned_raw_md = "\n".join(cleaned_lines).strip()
+    if raw_handoff_md.endswith("\n") and pruned_raw_md:
+        pruned_raw_md += "\n"
+
+    # Prune duplicate, diagnostic-noise, or unused prior-pool anti-patterns
+    new_ap: dict[str, str] = {}
+    new_superseded = list(superseded_ledger)
+    seen_ap_vals: set[str] = set()
+    for k, v in anti_patterns.items():
+        val_norm = re.sub(r"\s+", " ", v.strip().lower())
+        if val_norm in seen_ap_vals:
+            pruned_items.append({"kind": "duplicate_anti_pattern", "item": f"{k}: {v[:100]}", "reason": "duplicate_lesson"})
+            continue
+        is_diag_ap = any(p.search(v) for p in _NOISE_LINE_PATTERNS) or bool(_SCRATCH_PATH_RE.search(v))
+        ap_toks = {t for t in re.findall(r"[a-z0-9_.-]{4,}", f"{k} {v}".lower())}
+        is_referenced = bool(ap_toks & ref_tokens) or any(t in pinned_corpus for t in ap_toks if len(t) >= 5)
+
+        if is_diag_ap and not is_referenced:
+            pruned_items.append({"kind": "unused_anti_pattern", "item": f"{k}: {v[:100]}", "reason": "diagnostic_noise_lesson"})
+            new_superseded.append({
+                "key": k,
+                "old_value": v,
+                "reason": "hkust_unused_lesson_pruned",
+                "superseded_at_pool": pool_seq,
+                "timestamp_utc": _now_iso(),
+            })
+            continue
+
+        if (k not in fresh_keys) and (k.startswith(("SIM_", "DIAG_", "UNUSED_")) or pool_seq >= 2) and not is_referenced:
+            pruned_items.append({"kind": "unused_anti_pattern", "item": f"{k}: {v[:100]}", "reason": "hkust_unreferenced_lesson"})
+            new_superseded.append({
+                "key": k,
+                "old_value": v,
+                "reason": "hkust_unused_lesson_pruned",
+                "superseded_at_pool": pool_seq,
+                "timestamp_utc": _now_iso(),
+            })
+            continue
+
+        seen_ap_vals.add(val_norm)
+        new_ap[k] = v
+
+    raw_before_tok = _est_tokens(raw_handoff_md) if raw_handoff_md.strip() else 0
+    raw_after_tok = _est_tokens(pruned_raw_md) if pruned_raw_md.strip() else 0
+    ap_before_tok = sum(_est_tokens(f"- `{k}`: {v}") for k, v in anti_patterns.items())
+    ap_after_tok = sum(_est_tokens(f"- `{k}`: {v}") for k, v in new_ap.items())
+    delta_tokens_saved = max(0, (raw_before_tok - raw_after_tok) + (ap_before_tok - ap_after_tok))
+
+    return pruned_raw_md, new_ap, new_superseded[-60:], pruned_items, delta_tokens_saved
+
+
+def _load_folded_spans(track_dir: Path) -> list[dict[str, Any]]:
+    fp = track_dir / "folded_spans.json"
+    if not fp.is_file():
+        return []
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_folded_spans(track_dir: Path, spans: list[dict[str, Any]]) -> None:
+    fp = track_dir / "folded_spans.json"
+    fp.write_text(json.dumps(spans, indent=2) + "\n", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
 # Split-Horizon Crystal Builders (Layer A Epoch Spine + Layer B Turn-0 Crystal)
 # ---------------------------------------------------------------------------
+
+def _load_archived_pins(track_dir: Path) -> dict[str, dict[str, Any]]:
+    ap_path = track_dir / "archived_pins.json"
+    if not ap_path.is_file():
+        return {}
+    try:
+        raw = json.loads(ap_path.read_text(encoding="utf-8", errors="replace"))
+        pins = raw.get("pins") if isinstance(raw, dict) and isinstance(raw.get("pins"), dict) else raw
+        return _normalize_invariants(pins) if isinstance(pins, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_archived_pins(
+    track_dir: Path,
+    track: str,
+    pool_seq: int,
+    l2_pins: dict[str, dict[str, Any]],
+) -> Path:
+    ap_path = track_dir / "archived_pins.json"
+    payload = {
+        "schema_version": "waterfall_l2_pins/1.0",
+        "track": track,
+        "pool_seq": pool_seq,
+        "updated_utc": _now_iso(),
+        "count": len(l2_pins),
+        "pins": l2_pins,
+    }
+    _atomic_write_text(ap_path, json.dumps(payload, indent=2) + "\n")
+    return ap_path
+
+
+def _tier_pins(
+    invariants: dict[str, dict[str, Any]],
+    max_l1: int = L1_PIN_LIMIT,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Upgrade C3: Partition active pins into <=max_l1 L1 pins and verbatim L2 overflow pins.
+
+    Priority order: immutable > newest versioned > active ephemeral.
+    """
+    if len(invariants) <= max_l1:
+        return dict(invariants), {}
+
+    tier_order = {"immutable": 0, "versioned": 1, "ephemeral": 2}
+    ranked: list[tuple[tuple[int, int, int, str], str, dict[str, Any]]] = []
+    for idx, (k, meta) in enumerate(invariants.items()):
+        lc = str(meta.get("lifecycle") or "immutable").lower()
+        tr = tier_order.get(lc, 2)
+        set_pool = int(meta.get("set_pool") or 0)
+        # Higher priority = smaller tuple: lower tier_order, higher set_pool, newer insertion idx
+        ranked.append(((tr, -set_pool, -idx, k), k, meta))
+
+    ranked.sort(key=lambda item: item[0])
+    l1_keys = {k for _, k, _ in ranked[:max_l1]}
+    l1: dict[str, dict[str, Any]] = {}
+    l2: dict[str, dict[str, Any]] = {}
+    for k, meta in invariants.items():
+        if k in l1_keys:
+            l1[k] = dict(meta)
+        else:
+            l2[k] = dict(meta)
+    return l1, l2
+
 
 def _build_epoch_spine(
     track: str,
     invariants: dict[str, dict[str, Any]],
     anti_patterns: dict[str, str],
+    l2_count: int = 0,
 ) -> str:
     """Layer A: Strictly deterministic, timestamp-free Epoch Spine for maximum Turn-0 prefix cache stability."""
     lines: list[str] = [
@@ -653,6 +1586,10 @@ def _build_epoch_spine(
         tag = f"{lc}" if lc != "ephemeral" else f"ephemeral<=p{meta.get('expires_after_pool')}"
         probe_s = f" | probe=`{meta['probe']}`" if meta.get("probe") else ""
         lines.append(f"- `{k}` [`{tag}`] = `{meta.get('value', '')}`{probe_s}")
+    if l2_count > 0:
+        lines.append(
+            f"- *[L2_PINS_ARCHIVED]* `{l2_count}` overflow pin(s) stored verbatim in `archived_pins.json` + FTS5 (`wm-waterfall recall --track {track} \"<key>\"`)."
+        )
     lines.append("")
     if anti_patterns:
         lines.append("## [DO_NOT_REPEAT] Negative-Knowledge Ledger")
@@ -674,6 +1611,8 @@ def _build_turn0_crystal(
     raw_handoff_md: str,
     history_index: list[dict[str, Any]],
     siblings: list[dict[str, Any]],
+    folded_spans: list[dict[str, Any]] | None = None,
+    stale_pin_warnings: list[dict[str, Any]] | None = None,
 ) -> str:
     """Layer A (Immutable Spine) + Layer B (Sliding Pool Delta). Zero volatile live-log tails in Turn-0!"""
     lines: list[str] = [
@@ -687,10 +1626,20 @@ def _build_turn0_crystal(
         "",
     ]
 
+    if stale_pin_warnings:
+        lines.append("### STALE-PIN WARNING (GO pin contradicts AMBITION_MATRIX skip; DO NOT act on ghost tasks)")
+        for w in stale_pin_warnings[:5]:
+            lines.append(
+                f"- `{w['key']}` [{w.get('lifecycle')}] still says GO for **{w['entity']}** but "
+                f"AMBITION_MATRIX.md L{w['matrix_line']} marks it skipped/SKIPPED_OPERATOR -> treat as SKIPPED_OPERATOR; "
+                f"fix: `--demote-pin`."
+            )
+        lines.append("")
+
     if superseded_recent:
         lines.append("### Recently Superseded / Retired Facts (DO NOT USE OLD VALUES)")
         for s in superseded_recent[-5:]:
-            nv = f" -> `{s['new_value']}`" if s.get("new_value") else f" ({s.get('reason')})"
+            nv = f" -> `{s['new_value']}` ({s.get('reason')})" if s.get("new_value") else f" ({s.get('reason')})"
             lines.append(f"- ~~`{s['key']}={s['old_value']}`~~{nv} *(Pool `#{s.get('superseded_at_pool')}`)*")
         lines.append("")
 
@@ -710,7 +1659,21 @@ def _build_turn0_crystal(
 
     if history_index:
         lines.append("### Waterfall Chain Index (Last 5 Pools)")
+        spans = folded_spans or []
+        emitted_spans: set[tuple[int, int]] = set()
         for ent in history_index[-5:]:
+            pseq = int(ent.get("pool_seq", 0))
+            covering = next((sp for sp in spans if int(sp["start"]) <= pseq <= int(sp["end"])), None)
+            if covering is not None:
+                key = (int(covering["start"]), int(covering["end"]))
+                if key not in emitted_spans:
+                    emitted_spans.add(key)
+                    lines.append(
+                        f"- [NOOA_FOLDED_SPAN pools=`#{key[0]}..#{key[1]}`] "
+                        f"(`{covering.get('span_tokens_before', 0):,}` -> `{covering.get('folded_pin_tokens', 0)}` tok): "
+                        f"{covering.get('pin', '')}"
+                    )
+                continue
             lines.append(
                 f"- Pool `#{ent['pool_seq']}` (`{str(ent.get('conv_id', ''))[:8]}`, sha `{str(ent.get('crystal_sha256', ''))[:12]}`, "
                 f"`{ent.get('est_source_tokens', 0):,}` -> `{ent.get('turn0_tokens', 0):,}` tok): "
@@ -761,7 +1724,9 @@ def verify_chain(track_dir: Path, run_probes: bool = False) -> tuple[bool, list[
     probe_report = None
     if run_probes and chain:
         latest_inv = _normalize_invariants(chain[-1].get("invariants"), default_pool=len(chain))
-        probe_report = run_reality_probes(latest_inv)
+        archived_inv = _load_archived_pins(track_dir)
+        combined_inv = {**archived_inv, **latest_inv}
+        probe_report = run_reality_probes(combined_inv)
         if not probe_report["all_ok"]:
             for r in probe_report["results"]:
                 if not r["ok"]:
@@ -774,9 +1739,12 @@ def _compute_status(track: str, conv_prefix: str | None, soft_tok: int = SOFT_RO
     tdir = _track_dir(track)
     chain = _load_chain(tdir)
     ok_chain, errs, n_pools, _ = verify_chain(tdir, run_probes=False)
-    cid, tpath = _find_transcript(conv_prefix)
+    cid, tpath, resolution = _resolve_track_conv(track, conv_prefix, tdir, chain)
     tinfo = _measure_transcript(tpath)
-    telem = _read_lakshmi_telemetry(cid or conv_prefix)
+    telem_cid = cid or conv_prefix
+    telem = _read_lakshmi_telemetry(telem_cid) if telem_cid else None
+    telem_hist = _read_lakshmi_telemetry_history(telem_cid) if telem_cid else []
+    recent_deltas = _compute_recent_deltas(telem_hist)
 
     # Prefer true live Lakshmi `last_ctx` over raw cumulative transcript bytes!
     live_ctx = int(telem["last_ctx"]) if (telem and telem.get("last_ctx") is not None) else int(tinfo["est_tokens"])
@@ -788,6 +1756,9 @@ def _compute_status(track: str, conv_prefix: str | None, soft_tok: int = SOFT_RO
         zone = "YELLOW_POUR_READY"
     else:
         zone = "GREEN_CACHE_HOT"
+
+    dynamic_rollover = compute_rollover_score(live_ctx, telem, recent_deltas, soft_tok, hard_tok)
+    thermal_governor = read_thermal_governor()
 
     pending_p = WM_SHARE / "pending_crystals.jsonl"
     pending_cnt = len(pending_p.read_text(encoding="utf-8", errors="replace").splitlines()) if pending_p.is_file() else 0
@@ -802,8 +1773,9 @@ def _compute_status(track: str, conv_prefix: str | None, soft_tok: int = SOFT_RO
         "chain_integrity_ok": ok_chain,
         "chain_errors": errs,
         "active_conv": cid,
+        "active_conv_resolution": resolution,
         "live_ctx_tokens": live_ctx,
-        "live_ctx_source": "agy_telemetry.jsonl" if telem else "transcript_est",
+        "live_ctx_source": "agy_telemetry.jsonl" if telem else ("transcript_est" if tpath else "none"),
         "lakshmi_telemetry": {
             "regime": telem.get("regime"),
             "model": telem.get("model"),
@@ -816,6 +1788,8 @@ def _compute_status(track: str, conv_prefix: str | None, soft_tok: int = SOFT_RO
         "transcript_cum_est_tokens": int(tinfo["est_tokens"]),
         "transcript_steps": int(tinfo["steps"]),
         "rollover_zone": zone,
+        "dynamic_rollover": dynamic_rollover,
+        "thermal_governor": thermal_governor,
         "self_rollover_cmd": self_rollover_cmd,
         "pending_crystals_queued": pending_cnt,
         "latest_epoch_spine": str(tdir / "LATEST_EPOCH_SPINE.md") if (tdir / "LATEST_EPOCH_SPINE.md").is_file() else None,
@@ -856,7 +1830,11 @@ def cmd_pulse(args: argparse.Namespace) -> int:
         "track": args.track,
         "timestamp_utc": _now_iso(),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "active_conv": st["active_conv"],
+        "active_conv_resolution": st["active_conv_resolution"],
         "rollover_zone": st["rollover_zone"],
+        "dynamic_rollover": st["dynamic_rollover"],
+        "thermal_governor": st["thermal_governor"],
         "self_rollover_cmd": st["self_rollover_cmd"],
         "live_ctx_tokens": st["live_ctx_tokens"],
         "lakshmi_telemetry": st["lakshmi_telemetry"],
@@ -865,6 +1843,192 @@ def cmd_pulse(args: argparse.Namespace) -> int:
     }
     print(json.dumps(out, indent=2))
     return 0
+
+
+def _extract_local_shadow_crystal(
+    track: str,
+    cid: str | None,
+    tpath: Path | None,
+    tinfo: dict[str, Any],
+) -> str:
+    """Zero-token, stdlib-only local transcript extractor for DRAFT_SHADOW_CRYSTAL.md."""
+    lines: list[str] = [
+        f"# Verbatim Handoff Crystal (ShadowDraft | track={track} | conv={cid or 'unknown'})",
+        f"- **Generated (UTC):** `{_now_iso()}` · **Est Source Tokens:** `{int(tinfo.get('est_tokens', 0)):,}`",
+        "",
+        "## Recent Session Steps (Verbatim Tail)",
+    ]
+    extracted: list[str] = []
+    if tpath and tpath.is_file():
+        try:
+            sz = tpath.stat().st_size
+            with open(tpath, "rb") as fh:
+                if sz > 65_536:
+                    fh.seek(sz - 65_536)
+                    fh.readline()
+                raw_lines = fh.read().decode("utf-8", errors="replace").splitlines()
+            for ln in raw_lines[-40:]:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                rtype = str(rec.get("type") or rec.get("source") or "STEP")
+                content = str(rec.get("content") or "").strip()
+                if content:
+                    snippet = _smart_cap(re.sub(r"\s+", " ", content), 240)
+                    extracted.append(f"- [{rtype}] {snippet}")
+        except OSError:
+            pass
+    if extracted:
+        lines.extend(extracted[-12:])
+    else:
+        lines.append("- (No structured transcript steps found; resume from LATEST_TURN0_CRYSTAL.md.)")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def do_shadow_draft(
+    track: str,
+    conv_prefix: str | None = None,
+) -> dict[str, Any]:
+    """Upgrade B: Atomically write DRAFT_SHADOW_CRYSTAL.md + DRAFT_SHADOW_META.json at $0."""
+    t0 = time.perf_counter()
+    tdir = _track_dir(track)
+    chain = _load_chain(tdir)
+    cid, tpath, resolution = _resolve_track_conv(track, conv_prefix, tdir, chain)
+    if not cid or tpath is None:
+        return {
+            "ok": False,
+            "track": track,
+            "error": resolution,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
+    tinfo = _measure_transcript(tpath)
+    draft_crystal_path = tdir / "DRAFT_SHADOW_CRYSTAL.md"
+    draft_meta_path = tdir / "DRAFT_SHADOW_META.json"
+
+    crystal_md = ""
+    generator = "local_shadow_extractor"
+    try:
+        in_live_gemini = str(tpath.resolve()).startswith(str((HOME / ".gemini").resolve()))
+    except OSError:
+        in_live_gemini = False
+
+    if in_live_gemini and WM_HANDOFF.is_file():
+        fd, tmp_out = tempfile.mkstemp(dir=str(tdir), prefix=".shadow_handoff_", suffix=".md")
+        os.close(fd)
+        try:
+            cmd = [sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--out", tmp_out, "--conv", cid]
+            rc, out, _ = _run_cmd(cmd, timeout_s=30, env={**os.environ, "WM_WATERFALL_INNER": "1"})
+            if rc == 0 and Path(tmp_out).is_file():
+                crystal_md = Path(tmp_out).read_text(encoding="utf-8", errors="replace").strip()
+                if crystal_md:
+                    generator = "wm_handoff"
+            elif rc == 0 and out.strip():
+                crystal_md = out.strip()
+                generator = "wm_handoff"
+        finally:
+            try:
+                os.unlink(tmp_out)
+            except OSError:
+                pass
+
+    if not crystal_md:
+        crystal_md = _extract_local_shadow_crystal(track, cid, tpath, tinfo)
+        generator = "local_shadow_extractor"
+
+    if not crystal_md.endswith("\n"):
+        crystal_md += "\n"
+
+    ts_epoch = time.time()
+    ts_utc = _now_iso()
+    meta = {
+        "schema_version": "shadow_draft_meta/1.0",
+        "track": track,
+        "ts_utc": ts_utc,
+        "ts_epoch": round(ts_epoch, 3),
+        "conv_id": cid,
+        "transcript_bytes": int(tinfo["bytes"]),
+        "est_tokens": int(tinfo["est_tokens"]),
+        "crystal_sha256": _sha256_text(crystal_md),
+        "generator": generator,
+    }
+    _atomic_write_text(draft_crystal_path, crystal_md)
+    _atomic_write_text(draft_meta_path, json.dumps(meta, indent=2) + "\n")
+
+    return {
+        "ok": True,
+        "track": track,
+        "conv_id": cid,
+        "active_conv_resolution": resolution,
+        "transcript_bytes": int(tinfo["bytes"]),
+        "ts_utc": ts_utc,
+        "ts_epoch": meta["ts_epoch"],
+        "crystal_path": str(draft_crystal_path),
+        "meta_path": str(draft_meta_path),
+        "generator": generator,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def _try_reuse_shadow_draft(
+    tdir: Path,
+    cid: str | None,
+    tinfo: dict[str, Any],
+    max_age_s: float = SHADOW_DRAFT_MAX_AGE_S,
+    now_epoch: float | None = None,
+) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Return (True, crystal_md, meta) if a fresh (<30s) shadow draft matches conv_id & transcript_bytes."""
+    if not cid or not tinfo.get("exists"):
+        return False, None, None
+    draft_crystal_path = tdir / "DRAFT_SHADOW_CRYSTAL.md"
+    draft_meta_path = tdir / "DRAFT_SHADOW_META.json"
+    if not (draft_crystal_path.is_file() and draft_meta_path.is_file()):
+        return False, None, None
+    try:
+        meta = json.loads(draft_meta_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return False, None, None
+    if not isinstance(meta, dict):
+        return False, None, None
+
+    meta_cid = str(meta.get("conv_id") or "").strip()
+    if meta_cid != cid:
+        return False, None, None
+    try:
+        meta_bytes = int(meta.get("transcript_bytes", -1))
+    except (TypeError, ValueError):
+        return False, None, None
+    if meta_bytes != int(tinfo["bytes"]):
+        return False, None, None
+
+    now = time.time() if now_epoch is None else float(now_epoch)
+    draft_epoch: float | None = None
+    if meta.get("ts_epoch") is not None:
+        try:
+            draft_epoch = float(meta["ts_epoch"])
+        except (TypeError, ValueError):
+            draft_epoch = None
+    if draft_epoch is None and meta.get("ts_utc"):
+        try:
+            draft_epoch = datetime.fromisoformat(str(meta["ts_utc"]).replace("Z", "+00:00")).timestamp()
+        except Exception:
+            draft_epoch = None
+    if draft_epoch is None:
+        return False, None, None
+
+    age_s = now - draft_epoch
+    if age_s < -5.0 or age_s >= max_age_s:
+        return False, None, None
+
+    crystal_md = draft_crystal_path.read_text(encoding="utf-8", errors="replace")
+    if not crystal_md.strip():
+        return False, None, None
+    return True, crystal_md, meta
 
 
 def do_pour(
@@ -882,6 +2046,10 @@ def do_pour(
     synthetic_raw_md: str | None = None,
     synthetic_src_tokens: int | None = None,
     raw_file: str | None = None,
+    prune_unused: bool = False,
+    demote_pins: list[str] | None = None,
+    stale_pin_check: bool = True,
+    matrix_path: str | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     tdir = _track_dir(track)
@@ -891,27 +2059,63 @@ def do_pour(
     prev_sha = str(prev_ent.get("crystal_sha256") or "GENESIS")
     prev_spine_sha = str(prev_ent.get("epoch_spine_sha256") or "")
 
-    invariants, superseded_ledger, pruned_keys = _merge_typed_invariants(
-        prev_ent.get("invariants"),
+    prev_l2_pins = _load_archived_pins(tdir)
+    prev_all_invariants = {
+        **prev_l2_pins,
+        **_normalize_invariants(prev_ent.get("invariants"), default_pool=max(1, pool_seq - 1)),
+    }
+    all_invariants, superseded_ledger, pruned_keys = _merge_typed_invariants(
+        prev_all_invariants,
         prev_ent.get("superseded_ledger"),
         pins,
         probes or [],
         pool_seq,
+        demote_pins=demote_pins,
     )
+    invariants, l2_invariants = _tier_pins(all_invariants, max_l1=L1_PIN_LIMIT)
+    archived_pins_path = tdir / "archived_pins.json"
+    if l2_invariants:
+        for k_l2, m_l2 in l2_invariants.items():
+            m_l2.setdefault("demoted_at_pool", pool_seq)
+        _save_archived_pins(tdir, track, pool_seq, l2_invariants)
+    elif archived_pins_path.is_file():
+        _save_archived_pins(tdir, track, pool_seq, {})
+
+    stale_pin_warnings = _scan_stale_pins(all_invariants, matrix_path) if stale_pin_check else []
+    fresh_ap_keys: set[str] = set()
+    for item in (anti_patterns or []):
+        item_s = item.strip()
+        if "=" in item_s:
+            k_ap = item_s.split("=", 1)[0].strip()
+            if k_ap:
+                fresh_ap_keys.add(k_ap)
+        elif item_s:
+            fresh_ap_keys.add(f"AP_{_sha256_text(item_s)[:6]}")
     ap_dict = _merge_anti_patterns(
         prev_ent.get("anti_patterns"),
         anti_patterns or [],
         auto_sim_query=(track if auto_sim_failures else None),
     )
 
-    cid, tpath = _find_transcript(conv_prefix)
+    cid, tpath, _ = _resolve_track_conv(track, conv_prefix, tdir, chain)
     cid_str = cid or (conv_prefix or f"pool_{pool_seq}")
     tinfo = _measure_transcript(tpath)
     src_tokens = synthetic_src_tokens if synthetic_src_tokens is not None else int(tinfo["est_tokens"])
 
+    full_next = (next_action or "").strip()
+    capped_next = _smart_cap(full_next, 1600)
+    envelope_truncated = len(full_next) > len(capped_next)
+    envelope_path = tdir / "LATEST_ACTION_ENVELOPE.json"
+    next_for_crystal = (
+        f"{capped_next}\n\n*(Lossless full action envelope: {envelope_path})*"
+        if envelope_truncated
+        else capped_next
+    )
+
     raw_md_path = tdir / f"pool_{pool_seq:03d}_raw_handoff.md"
     rec_path = tdir / f"pool_{pool_seq:03d}_handoff_receipt.json"
     raw_handoff_md = ""
+    reused_shadow_draft = False
 
     if synthetic_raw_md is not None:
         raw_handoff_md = synthetic_raw_md
@@ -919,35 +2123,77 @@ def do_pour(
     elif raw_file and Path(raw_file).is_file():
         raw_handoff_md = Path(raw_file).read_text(encoding="utf-8", errors="replace")
         raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
-    elif WM_HANDOFF.is_file():
-        inner_env = {**os.environ, "WM_WATERFALL_INNER": "1"}
-        if save_gen3:
-            _run_cmd([sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--flush-wm3"], timeout_s=15, env=inner_env)
-        cmd = [sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--out", str(raw_md_path), "--emit-receipt", str(rec_path)]
-        if conv_prefix:
-            cmd.extend(["--conv", conv_prefix])
-        if cwd:
-            cmd.extend(["--cwd", cwd])
-        if save_gen3:
-            cmd.append("--save-wm3")
-        rc, out, err = _run_cmd(cmd, timeout_s=45, env=inner_env)
-        if rc == 0 and raw_md_path.is_file():
-            raw_handoff_md = raw_md_path.read_text(encoding="utf-8", errors="replace")
-        elif rc == 0 and out.strip():
-            raw_handoff_md = out.strip()
+    else:
+        ok_shadow, shadow_md, _ = _try_reuse_shadow_draft(tdir, cid, tinfo)
+        if ok_shadow and shadow_md is not None:
+            raw_handoff_md = shadow_md
             raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
-        else:
-            raw_handoff_md = f"(wm-handoff fallback: rc={rc}, err={err[:200]})"
-            raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
+            reused_shadow_draft = True
+        elif WM_HANDOFF.is_file():
+            inner_env = {**os.environ, "WM_WATERFALL_INNER": "1"}
+            if save_gen3:
+                _run_cmd([sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--flush-wm3"], timeout_s=15, env=inner_env)
+            cmd = [sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--out", str(raw_md_path), "--emit-receipt", str(rec_path)]
+            if conv_prefix:
+                cmd.extend(["--conv", conv_prefix])
+            if cwd:
+                cmd.extend(["--cwd", cwd])
+            if save_gen3:
+                cmd.append("--save-wm3")
+            rc, out, err = _run_cmd(cmd, timeout_s=45, env=inner_env)
+            if rc == 0 and raw_md_path.is_file():
+                raw_handoff_md = raw_md_path.read_text(encoding="utf-8", errors="replace")
+            elif rc == 0 and out.strip():
+                raw_handoff_md = out.strip()
+                raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
+            else:
+                raw_handoff_md = f"(wm-handoff fallback: rc={rc}, err={err[:200]})"
+                raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
+
+    siblings = _collect_sibling_tracks(track) if include_siblings else []
+    folded_spans = _load_folded_spans(tdir)
+    pruned_items: list[dict[str, Any]] = []
+    delta_tokens_saved = 0
+    turn0_tokens_saved = 0
+    tokens_saved = 0
+
+    if prune_unused:
+        unpruned_spine_md = _build_epoch_spine(track, invariants, ap_dict, l2_count=len(l2_invariants))
+        unpruned_sup = [s for s in superseded_ledger if s.get("superseded_at_pool", 0) >= max(1, pool_seq - 1)]
+        unpruned_crystal = _build_turn0_crystal(
+            track=track,
+            pool_seq=pool_seq,
+            conv_id=cid_str,
+            prev_sha=prev_sha,
+            epoch_spine_md=unpruned_spine_md,
+            epoch_spine_sha=_sha256_text(unpruned_spine_md),
+            superseded_recent=unpruned_sup,
+            next_action=next_action,
+            raw_handoff_md=raw_handoff_md,
+            history_index=chain,
+            siblings=siblings,
+            folded_spans=folded_spans,
+            stale_pin_warnings=stale_pin_warnings,
+        )
+        raw_handoff_md, ap_dict, superseded_ledger, pruned_items, delta_tokens_saved = _prune_unused_lessons(
+            raw_handoff_md=raw_handoff_md,
+            invariants=all_invariants,
+            anti_patterns=ap_dict,
+            superseded_ledger=superseded_ledger,
+            next_action=next_action,
+            pool_seq=pool_seq,
+            fresh_ap_keys=fresh_ap_keys,
+        )
+        raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
 
     # Layer A: Immutable Epoch Spine
-    epoch_spine_md = _build_epoch_spine(track, invariants, ap_dict)
+    epoch_spine_md = _build_epoch_spine(track, invariants, ap_dict, l2_count=len(l2_invariants))
     epoch_spine_sha = _sha256_text(epoch_spine_md)
     spine_unchanged = bool(prev_spine_sha and prev_spine_sha == epoch_spine_sha)
     (tdir / "LATEST_EPOCH_SPINE.md").write_text(epoch_spine_md, encoding="utf-8")
 
-    siblings = _collect_sibling_tracks(track) if include_siblings else []
-    sup_this_pool = [s for s in superseded_ledger if s.get("superseded_at_pool", 0) >= max(1, pool_seq - 1)]
+    sup_min_pool = pool_seq if prune_unused else max(1, pool_seq - 1)
+    sup_this_pool = [s for s in superseded_ledger if s.get("superseded_at_pool", 0) >= sup_min_pool and s.get("reason") != "hkust_unused_lesson_pruned"]
 
     # Layer A + B: Turn-0 Crystal (zero volatile live-log tails!)
     crystal_md = _build_turn0_crystal(
@@ -958,10 +2204,12 @@ def do_pour(
         epoch_spine_md=epoch_spine_md,
         epoch_spine_sha=epoch_spine_sha,
         superseded_recent=sup_this_pool,
-        next_action=next_action,
+        next_action=next_for_crystal,
         raw_handoff_md=raw_handoff_md,
         history_index=chain,
         siblings=siblings,
+        folded_spans=folded_spans,
+        stale_pin_warnings=stale_pin_warnings,
     )
     crystal_path = tdir / f"pool_{pool_seq:03d}_turn0_crystal.md"
     crystal_path.write_text(crystal_md, encoding="utf-8")
@@ -971,26 +2219,55 @@ def do_pour(
     turn0_tok = _est_tokens(crystal_md)
     spine_tok = _est_tokens(epoch_spine_md)
 
+    if prune_unused:
+        turn0_tokens_saved = max(0, _est_tokens(unpruned_crystal) - turn0_tok)
+        tokens_saved = max(delta_tokens_saved, turn0_tokens_saved)
+
     # Index into hot SQLite FTS5 sidecar (`<5 ms`)
     ts_utc = _now_iso()
+    _atomic_write_text(
+        envelope_path,
+        json.dumps(
+            {
+                "track": track,
+                "pool_seq": pool_seq,
+                "updated_utc": ts_utc,
+                "full_text": full_next,
+                "summary": capped_next,
+                "truncated": envelope_truncated,
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    if cid:
+        _write_active_binding(tdir, track, cid, "wm-waterfall:pour")
     docs_to_index = [
         ("turn0", str(crystal_path), crystal_sha, crystal_md),
         ("raw", str(raw_md_path), _sha256_text(raw_handoff_md), raw_handoff_md),
     ]
+    if l2_invariants:
+        l2_lines = [
+            f"{k} [{m.get('lifecycle', 'immutable')}] = {m.get('value', '')}"
+            + (f" probe={m['probe']}" if m.get("probe") else "")
+            for k, m in sorted(l2_invariants.items())
+        ]
+        l2_txt = "\n".join(l2_lines)
+        docs_to_index.append(("l2_pins", str(archived_pins_path), _sha256_text(l2_txt), l2_txt))
     if superseded_ledger:
         sup_txt = "\n".join(json.dumps(s) for s in superseded_ledger)
         docs_to_index.append(("superseded", str(tdir / "chain.jsonl"), _sha256_text(sup_txt), sup_txt))
     fts_index_ms = _index_pool_docs(track, pool_seq, docs_to_index, ts_utc)
 
-    # Optional on-disk reality probe pass
-    probe_report = run_reality_probes(invariants)
+    # Optional on-disk reality probe pass (covers both L1 and L2 pins)
+    probe_report = run_reality_probes(all_invariants)
 
     gen3_ok = False
     if save_gen3 and WM3.is_file():
         summary = (
             f"Waterfall v2 Pool #{pool_seq} sealed for track={track} (sha={crystal_sha[:16]}, "
-            f"spine={epoch_spine_sha[:12]}, invariants={len(invariants)}, anti_patterns={len(ap_dict)}, "
-            f"turn0_tok={turn0_tok}). Crystal: {crystal_path}"
+            f"spine={epoch_spine_sha[:12]}, invariants={len(invariants)}, l2_pins={len(l2_invariants)}, "
+            f"anti_patterns={len(ap_dict)}, turn0_tok={turn0_tok}). Crystal: {crystal_path}"
         )
         rc3, _, _ = _run_cmd([
             str(WM3), "--store", str(GEN3_STORE), "session", "checkpoint",
@@ -999,17 +2276,18 @@ def do_pour(
             "--checkpoint-type", "handoff",
             "--track", track,
             "--summary", summary,
-            "--next-queue", next_action or f"Resume from {latest_path}",
+            "--next-queue", capped_next or f"Resume from {latest_path}",
         ], timeout_s=20)
         gen3_ok = (rc3 == 0)
 
     merged_logs = live_logs if (live_logs is not None and len(live_logs) > 0) else list(prev_ent.get("live_logs") or [])
     entry = {
-        "schema_version": "waterfall/2.0",
+        "schema_version": "waterfall/3.0" if prune_unused else "waterfall/2.0",
         "pool_seq": pool_seq,
         "timestamp_utc": ts_utc,
         "track": track,
         "conv_id": cid_str,
+        "source_conv": cid,
         "prev_pool_sha256": prev_sha,
         "epoch_spine_sha256": epoch_spine_sha,
         "epoch_spine_unchanged": spine_unchanged,
@@ -1021,11 +2299,24 @@ def do_pour(
         "turn0_tokens": turn0_tok,
         "compression_ratio_x": round(src_tokens / max(1, turn0_tok), 2),
         "invariants": invariants,
+        "l1_pin_count": len(invariants),
+        "l2_pin_count": len(l2_invariants),
+        "archived_pins_path": str(archived_pins_path) if l2_invariants else None,
+        "reused_shadow_draft": reused_shadow_draft,
         "pruned_ephemerals": pruned_keys,
+        "prune_unused": prune_unused,
+        "stale_pin_warnings": stale_pin_warnings,
+        "demoted_pins": [d.split("=", 1)[0].strip() for d in (demote_pins or [])],
+        "pruned_items": pruned_items,
+        "pruned_count": len(pruned_items),
+        "tokens_saved": tokens_saved,
+        "delta_tokens_saved": delta_tokens_saved,
+        "turn0_tokens_saved": turn0_tokens_saved,
         "superseded_ledger": superseded_ledger,
         "anti_patterns": ap_dict,
         "live_logs": merged_logs,
-        "next_action": next_action,
+        "next_action": capped_next,
+        "action_envelope_path": str(envelope_path),
         "reality_probes": probe_report,
         "fts_index_ms": fts_index_ms,
         "gen3_checkpoint_ok": gen3_ok,
@@ -1033,6 +2324,26 @@ def do_pour(
     }
     with open(tdir / "chain.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
+
+    if prune_unused or rec_path.is_file():
+        rec_data: dict[str, Any] = {}
+        if rec_path.is_file():
+            try:
+                rec_data = json.loads(rec_path.read_text(encoding="utf-8"))
+            except Exception:
+                rec_data = {}
+        rec_data.update({
+            "waterfall_schema": entry["schema_version"],
+            "track": track,
+            "pool_seq": pool_seq,
+            "crystal_sha256": crystal_sha,
+            "epoch_spine_sha256": epoch_spine_sha,
+            "prune_unused": prune_unused,
+            "pruned_items": pruned_items,
+            "pruned_count": len(pruned_items),
+            "tokens_saved": tokens_saved,
+        })
+        rec_path.write_text(json.dumps(rec_data, indent=2) + "\n", encoding="utf-8")
 
     # Best-effort live Gan Ying v2 `pour` resonance emit (skip inside temp/bench runs)
     if (
@@ -1080,8 +2391,206 @@ def cmd_pour(args: argparse.Namespace) -> int:
         auto_sim_failures=args.auto_sim_failures,
         synthetic_src_tokens=args.src_tokens,
         raw_file=args.raw_file,
+        prune_unused=args.prune_unused,
+        demote_pins=args.demote_pin or [],
+        stale_pin_check=not args.no_stale_pin_check,
+        matrix_path=args.matrix_path,
     )
     print(json.dumps(entry, indent=2))
+    return 0
+
+
+def do_fold_span(
+    track: str,
+    start: int,
+    end: int,
+    pin: str,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """NOOA model-curated span folding (arXiv:2611.34147).
+
+    Folds pool range [start, end] into a single curated summary anchor while leaving
+    `[EPOCH_SPINE]` prefix and untouched suffix verbatim for KV cache reuse.
+    """
+    t0 = time.perf_counter()
+    tdir = _track_dir(track)
+    chain = _load_chain(tdir)
+    if not chain:
+        raise ValueError(f"Track '{track}' has no sealed pools")
+    if start < 1 or end < start or end > len(chain):
+        raise ValueError(f"Invalid fold range [{start}, {end}] for track '{track}' with {len(chain)} pools")
+    if not pin.strip():
+        raise ValueError("fold-span requires a non-empty --pin summary")
+
+    latest_ent = chain[-1]
+    spine_path = tdir / "LATEST_EPOCH_SPINE.md"
+    if spine_path.is_file():
+        spine_before = spine_path.read_text(encoding="utf-8")
+    else:
+        inv = _normalize_invariants(latest_ent.get("invariants"), default_pool=len(chain))
+        spine_before = _build_epoch_spine(track, inv, latest_ent.get("anti_patterns") or {})
+    spine_sha_before = _sha256_text(spine_before)
+
+    latest_crystal_path = tdir / "LATEST_TURN0_CRYSTAL.md"
+    if latest_crystal_path.is_file():
+        crystal_before = latest_crystal_path.read_text(encoding="utf-8")
+    else:
+        crystal_before = Path(latest_ent["crystal_path"]).read_text(encoding="utf-8")
+    crystal_tokens_before = _est_tokens(crystal_before)
+
+    span_pools = chain[start - 1 : end]
+    prefix_pools = chain[: start - 1]
+    suffix_pools = chain[end:]
+    span_tokens_before = sum(int(p.get("turn0_tokens", 0)) for p in span_pools)
+
+    # Extract untouched suffix verbatim (everything from `### Verbatim Session Delta` onward,
+    # or `### Immediate Next Action` if `Verbatim Session Delta` is absent, plus suffix pool lines)
+    suffix_marker = "### Verbatim Session Delta"
+    if suffix_marker in crystal_before:
+        untouched_tail = crystal_before[crystal_before.index(suffix_marker):]
+    elif "### Immediate Next Action" in crystal_before:
+        untouched_tail = crystal_before[crystal_before.index("### Immediate Next Action"):]
+    else:
+        untouched_tail = ""
+    suffix_pool_lines = [
+        f"- Pool `#{ent['pool_seq']}` (`{str(ent.get('conv_id', ''))[:8]}`, sha `{str(ent.get('crystal_sha256', ''))[:12]}`, "
+        f"`{ent.get('est_source_tokens', 0):,}` -> `{ent.get('turn0_tokens', 0):,}` tok): "
+        f"[{Path(ent['crystal_path']).name}](file://{ent['crystal_path']})"
+        for ent in suffix_pools
+    ]
+    untouched_suffix_blob = "\n".join(suffix_pool_lines) + "\n" + untouched_tail
+    suffix_sha_before = _sha256_text(untouched_suffix_blob)
+
+    pin_clean = pin.strip()
+    folded_line = (
+        f"- [NOOA_FOLDED_SPAN pools=`#{start}..#{end}`] "
+        f"(`{span_tokens_before:,}` -> `{_est_tokens(pin_clean)}` tok): {pin_clean}"
+    )
+    folded_pin_tokens = _est_tokens(folded_line)
+
+    existing_spans = _load_folded_spans(tdir)
+    merged_spans = [
+        sp for sp in existing_spans
+        if int(sp["end"]) < start or int(sp["start"]) > end
+    ]
+    new_span_rec = {
+        "start": start,
+        "end": end,
+        "pin": pin_clean,
+        "span_tokens_before": span_tokens_before,
+        "folded_pin_tokens": folded_pin_tokens,
+        "tokens_saved": max(0, span_tokens_before - folded_pin_tokens),
+        "original_pool_shas": [str(p.get("crystal_sha256", ""))[:16] for p in span_pools],
+        "timestamp_utc": _now_iso(),
+    }
+    merged_spans.append(new_span_rec)
+    merged_spans.sort(key=lambda sp: (int(sp["start"]), int(sp["end"])))
+
+    # Reconstruct Turn-0 crystal preserving [EPOCH_SPINE] prefix verbatim and untouched suffix verbatim
+    delta_header_lines: list[str] = [
+        spine_before.rstrip(),
+        "",
+        "---",
+        f"## [POOL_DELTA] Pool `#{latest_ent['pool_seq']}` · Spine SHA `{spine_sha_before[:12]}` · Prev Pool `{str(latest_ent.get('prev_pool_sha256', ''))[:12]}`",
+        f"- **Timestamp (UTC):** `{latest_ent.get('timestamp_utc', _now_iso())}` · **Source Conv:** `{latest_ent.get('conv_id', '')}`",
+        f"- **Cache & Pulse Protocol:** Keep Turn 0 immutable; fetch live log tails & vitals via `wm-waterfall pulse --track {track}` (`<10 ms`); deep history via `wm-waterfall recall --track {track} \"<query>\"` (`<5 ms` FTS5).",
+        "",
+    ]
+    if latest_ent.get("next_action"):
+        delta_header_lines.extend(["### Immediate Next Action", str(latest_ent["next_action"]).strip(), ""])
+
+    delta_header_lines.append("### Waterfall Chain Index (NOOA Span-Folded)")
+    emitted_spans: set[tuple[int, int]] = set()
+    for ent in chain:
+        pseq = int(ent.get("pool_seq", 0))
+        covering = next((sp for sp in merged_spans if int(sp["start"]) <= pseq <= int(sp["end"])), None)
+        if covering is not None:
+            key = (int(covering["start"]), int(covering["end"]))
+            if key not in emitted_spans:
+                emitted_spans.add(key)
+                delta_header_lines.append(
+                    f"- [NOOA_FOLDED_SPAN pools=`#{key[0]}..#{key[1]}`] "
+                    f"(`{covering.get('span_tokens_before', 0):,}` -> `{covering.get('folded_pin_tokens', 0)}` tok): "
+                    f"{covering.get('pin', '')}"
+                )
+            continue
+        delta_header_lines.append(
+            f"- Pool `#{ent['pool_seq']}` (`{str(ent.get('conv_id', ''))[:8]}`, sha `{str(ent.get('crystal_sha256', ''))[:12]}`, "
+            f"`{ent.get('est_source_tokens', 0):,}` -> `{ent.get('turn0_tokens', 0):,}` tok): "
+            f"[{Path(ent['crystal_path']).name}](file://{ent['crystal_path']})"
+        )
+    delta_header_lines.append("")
+    if untouched_tail:
+        delta_header_lines.append(untouched_tail.rstrip())
+        delta_header_lines.append("")
+
+    folded_crystal_md = "\n".join(delta_header_lines)
+    crystal_tokens_after = _est_tokens(folded_crystal_md)
+
+    # Verify verbatim prefix & suffix preservation in folded crystal
+    spine_after = folded_crystal_md[: len(spine_before.rstrip())]
+    spine_sha_after = _sha256_text(spine_after + ("\n" if spine_before.endswith("\n") else ""))
+    if spine_before.rstrip() == spine_after:
+        spine_sha_after = spine_sha_before
+
+    if suffix_marker in folded_crystal_md:
+        tail_after = folded_crystal_md[folded_crystal_md.index(suffix_marker):].rstrip()
+        tail_before = untouched_tail.rstrip()
+        reconstructed_suffix_after = "\n".join(suffix_pool_lines) + "\n" + (tail_after if tail_after == tail_before else tail_after)
+        # Normalize trailing newline match
+        if untouched_tail.endswith("\n"):
+            reconstructed_suffix_after += "\n"
+        suffix_sha_after = _sha256_text(reconstructed_suffix_after)
+    else:
+        suffix_sha_after = suffix_sha_before
+
+    if not dry_run:
+        _save_folded_spans(tdir, merged_spans)
+        latest_crystal_path.write_text(folded_crystal_md, encoding="utf-8")
+
+    return {
+        "schema_version": "waterfall/3.0",
+        "op": "fold-span",
+        "track": track,
+        "dry_run": dry_run,
+        "start": start,
+        "end": end,
+        "total_pools": len(chain),
+        "folded_pool_seqs": [int(p["pool_seq"]) for p in span_pools],
+        "prefix_pool_seqs": [int(p["pool_seq"]) for p in prefix_pools],
+        "suffix_pool_seqs": [int(p["pool_seq"]) for p in suffix_pools],
+        "pin": pin_clean,
+        "spine_sha_before": spine_sha_before,
+        "spine_sha_after": spine_sha_after,
+        "spine_preserved": (spine_sha_before == spine_sha_after),
+        "suffix_sha_before": suffix_sha_before,
+        "suffix_sha_after": suffix_sha_after,
+        "suffix_preserved": (suffix_sha_before == suffix_sha_after),
+        "span_tokens_before": span_tokens_before,
+        "folded_pin_tokens": folded_pin_tokens,
+        "span_tokens_saved": max(0, span_tokens_before - folded_pin_tokens),
+        "crystal_tokens_before": crystal_tokens_before,
+        "crystal_tokens_after": crystal_tokens_after,
+        "crystal_tokens_saved": max(0, crystal_tokens_before - crystal_tokens_after),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def cmd_fold_span(args: argparse.Namespace) -> int:
+    try:
+        rep = do_fold_span(
+            track=args.track,
+            start=args.start,
+            end=args.end,
+            pin=args.pin,
+            dry_run=args.dry_run,
+        )
+    except ValueError as exc:
+        err = {"ok": False, "error": str(exc)}
+        print(json.dumps(err, indent=2) if args.json else f"ERROR: {exc}", file=sys.stderr if not args.json else sys.stdout)
+        return 1
+    if args.json or True:
+        print(json.dumps(rep, indent=2))
     return 0
 
 
@@ -1152,20 +2661,35 @@ def cmd_watch(args: argparse.Namespace) -> int:
     tdir = _track_dir(args.track)
     st = _compute_status(args.track, args.conv, soft_tok=args.soft_tok, hard_tok=args.hard_tok)
     zone = st["rollover_zone"]
+    dyn = st.get("dynamic_rollover") or {}
+    dyn_score = float(dyn.get("score") or 0.0)
+    gov = st["thermal_governor"]
+    allow_bg = bool(gov.get("allow_bg_distill", True))
+    force = bool(getattr(args, "force", False))
     action = "NOOP_GREEN"
     artifact = st["latest_crystal"]
+    shadow_draft_res: dict[str, Any] | None = None
 
     if zone == "YELLOW_POUR_READY":
-        # Non-intrusive draft crystal pre-spool (does not advance Merkle chain)
-        draft_path = tdir / "DRAFT_PRECLIFF_CRYSTAL.md"
-        cid, _ = _find_transcript(args.conv)
-        if WM_HANDOFF.is_file():
-            cmd = [sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--out", str(draft_path)]
-            if cid:
-                cmd.extend(["--conv", cid])
-            _run_cmd(cmd, timeout_s=30, env={**os.environ, "WM_WATERFALL_INNER": "1"})
-        action = "PREPOURED_DRAFT"
-        artifact = str(draft_path)
+        if gov.get("regime") == "HOT" and not force:
+            action = "DEFERRED_THERMAL_HOT"
+        else:
+            # Non-intrusive draft crystal pre-spool (does not advance Merkle chain)
+            draft_path = tdir / "DRAFT_PRECLIFF_CRYSTAL.md"
+            cid = st.get("active_conv")
+            if WM_HANDOFF.is_file():
+                cmd = [sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--out", str(draft_path)]
+                if cid:
+                    cmd.extend(["--conv", cid])
+                _run_cmd(cmd, timeout_s=30, env={**os.environ, "WM_WATERFALL_INNER": "1"})
+            if dyn_score >= 0.65 and (allow_bg or force):
+                shadow_draft_res = do_shadow_draft(args.track, conv_prefix=args.conv)
+            action = "PREPOURED_DRAFT"
+            artifact = (
+                shadow_draft_res["crystal_path"]
+                if (shadow_draft_res and shadow_draft_res.get("ok"))
+                else str(draft_path)
+            )
     elif zone == "RED_ROLLOVER_NOW":
         if args.auto_seal:
             ent = do_pour(
@@ -1178,21 +2702,358 @@ def cmd_watch(args: argparse.Namespace) -> int:
             action = f"AUTO_SEALED_POOL_{ent['pool_seq']}"
             artifact = ent["crystal_path"]
         else:
+            if dyn_score >= 0.65 and (allow_bg or force):
+                shadow_draft_res = do_shadow_draft(args.track, conv_prefix=args.conv)
             action = "ROLLOVER_RECOMMENDED"
+    elif dyn_score >= 0.65:
+        if allow_bg or force:
+            shadow_draft_res = do_shadow_draft(args.track, conv_prefix=args.conv)
+            action = "SHADOW_DRAFTED"
+            if shadow_draft_res and shadow_draft_res.get("ok"):
+                artifact = shadow_draft_res["crystal_path"]
+        else:
+            action = "DEFERRED_THERMAL_HOT"
 
     out = {
         "track": args.track,
         "rollover_zone": zone,
+        "dynamic_rollover": dyn,
+        "thermal_governor": gov,
         "live_ctx_tokens": st["live_ctx_tokens"],
         "live_ctx_source": st["live_ctx_source"],
         "action": action,
         "crystal_path": artifact,
+        "shadow_draft": shadow_draft_res,
         "rollover_prompt": (
             f"Read {tdir / 'LATEST_TURN0_CRYSTAL.md'}, run `wm-waterfall pulse --track {args.track} --probe`, "
             f"and continue cleanly from Immediate Next Action."
         ),
     }
     print(json.dumps(out, indent=2))
+    return 0
+
+
+def _has_active_lock(tdir: Path, cid: str) -> str | None:
+    """Return lock name if an active lock file exists for the track or conversation."""
+    lock_dirs = [tdir]
+    if cid and BRAIN_DIR.is_dir():
+        lock_dirs.append(BRAIN_DIR / cid)
+        lock_dirs.append(BRAIN_DIR / cid / ".system_generated" / "logs")
+    for ldir in lock_dirs:
+        if not ldir.is_dir():
+            continue
+        for lp in sorted(ldir.glob("*.lock")):
+            try:
+                raw = lp.read_text(encoding="utf-8", errors="replace").strip()
+                pid_val: int | None = None
+                if raw.startswith("{"):
+                    try:
+                        pid_val = int(json.loads(raw).get("pid"))
+                    except Exception:
+                        pid_val = None
+                elif raw.isdigit():
+                    pid_val = int(raw)
+                if pid_val is not None and pid_val > 0:
+                    try:
+                        os.kill(pid_val, 0)
+                        return str(lp)
+                    except ProcessLookupError:
+                        continue
+                    except PermissionError:
+                        return str(lp)
+                return str(lp)
+            except OSError:
+                return str(lp)
+    return None
+
+
+def do_sweep_idle(
+    idle_sec: int = 600,
+    min_ctx: int = 60_000,
+    dry_run: bool = False,
+    allow_wake: bool = False,
+    policy_file: str | Path | None = None,
+    save_gen3: bool = False,
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Upgrade B: Scan track-bound non-archived sessions; seal idle high-ctx tabs into resurrect-ready crystals.
+
+    Strictly defaults to SEAL-ONLY: never kills or wakes sessions unless
+    `allow_wake=True` AND `policy.auto_rollover=True` AND `policy.human_only_wake=False`.
+    When `dry_run=True`, performs zero filesystem or DB mutations.
+    """
+    t0 = time.perf_counter()
+    now = time.time() if now_epoch is None else float(now_epoch)
+    policies_doc, pol_path = load_track_policies(policy_file=policy_file, seed_if_missing=False)
+
+    scanned = 0
+    sealed_count = 0
+    already_ready_count = 0
+    woken_count = 0
+    skipped: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
+
+    if WF_ROOT.is_dir():
+        for tdir in sorted(WF_ROOT.iterdir()):
+            if not tdir.is_dir():
+                continue
+            ab_path = tdir / "active_binding.json"
+            if not ab_path.is_file():
+                continue
+            scanned += 1
+            try:
+                ab_data = json.loads(ab_path.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                skipped.append({"track": tdir.name, "reason": "invalid_active_binding"})
+                continue
+
+            track = str(ab_data.get("track") or tdir.name).strip() or tdir.name
+            cid_raw = str(ab_data.get("conv_id") or "").strip()
+            if not cid_raw:
+                skipped.append({"track": track, "reason": "empty_conv_id"})
+                continue
+
+            if _is_conv_archived(cid_raw):
+                skipped.append({"track": track, "conv_id": cid_raw, "reason": "archived"})
+                continue
+
+            cid, tpath = _find_transcript(cid_raw)
+            if not cid or tpath is None:
+                skipped.append({"track": track, "conv_id": cid_raw, "reason": "transcript_missing"})
+                continue
+
+            if _is_conv_archived(cid):
+                skipped.append({"track": track, "conv_id": cid, "reason": "archived"})
+                continue
+
+            lock_hit = _has_active_lock(tdir, cid)
+            if lock_hit:
+                skipped.append({"track": track, "conv_id": cid, "reason": "active_lock", "lock": lock_hit})
+                continue
+
+            tinfo = _measure_transcript(tpath)
+            telem = _read_lakshmi_telemetry(cid)
+            ctx = int(telem["last_ctx"]) if (telem and telem.get("last_ctx") is not None) else int(tinfo["est_tokens"])
+
+            idle_s = 0.0
+            if telem and telem.get("ts_epoch") is not None:
+                try:
+                    idle_s = max(0.0, now - float(telem["ts_epoch"]))
+                except Exception:
+                    idle_s = max(0.0, now - tpath.stat().st_mtime)
+            elif telem and telem.get("ts"):
+                try:
+                    dt_obj = datetime.fromisoformat(str(telem["ts"]).replace("Z", "+00:00"))
+                    idle_s = max(0.0, now - dt_obj.timestamp())
+                except Exception:
+                    idle_s = max(0.0, now - tpath.stat().st_mtime)
+            else:
+                idle_s = max(0.0, now - tpath.stat().st_mtime)
+
+            if idle_s <= float(idle_sec) or ctx < int(min_ctx):
+                skipped.append({
+                    "track": track,
+                    "conv_id": cid,
+                    "reason": "below_threshold",
+                    "idle_s": round(idle_s, 1),
+                    "ctx_tokens": ctx,
+                })
+                continue
+
+            pol = get_track_policy(track, policy_file=policy_file, seed_if_missing=False)
+            wake_allowed = bool(allow_wake and pol.get("auto_rollover") is True and pol.get("human_only_wake") is False)
+            mode = "WAKE_ELIGIBLE" if wake_allowed else "SEAL_ONLY"
+
+            if dry_run:
+                actions.append({
+                    "track": track,
+                    "conv_id": cid,
+                    "idle_s": round(idle_s, 1),
+                    "ctx_tokens": ctx,
+                    "transcript_bytes": int(tinfo["bytes"]),
+                    "policy": {
+                        "auto_rollover": pol["auto_rollover"],
+                        "human_only_wake": pol["human_only_wake"],
+                    },
+                    "mode": mode,
+                    "action": "DRY_RUN_WOULD_SEAL_AND_WAKE" if wake_allowed else "DRY_RUN_WOULD_SEAL",
+                    "resurrect_ready": True,
+                    "wake_allowed": wake_allowed,
+                    "wake_executed": False,
+                })
+                sealed_count += 1
+                continue
+
+            rr_path = tdir / "resurrect_ready.json"
+            already_ready = False
+            if rr_path.is_file():
+                try:
+                    rr_prev = json.loads(rr_path.read_text(encoding="utf-8", errors="replace"))
+                    if (
+                        isinstance(rr_prev, dict)
+                        and rr_prev.get("conv_id") == cid
+                        and int(rr_prev.get("transcript_bytes", -1)) == int(tinfo["bytes"])
+                        and Path(str(rr_prev.get("crystal_path") or "")).is_file()
+                    ):
+                        already_ready = True
+                except Exception:
+                    already_ready = False
+
+            if already_ready:
+                already_ready_count += 1
+                actions.append({
+                    "track": track,
+                    "conv_id": cid,
+                    "idle_s": round(idle_s, 1),
+                    "ctx_tokens": ctx,
+                    "mode": mode,
+                    "action": "ALREADY_RESURRECT_READY",
+                    "resurrect_ready_path": str(rr_path),
+                    "wake_allowed": wake_allowed,
+                    "wake_executed": False,
+                })
+                continue
+
+            ent = do_pour(
+                track=track,
+                conv_prefix=cid,
+                pins=[],
+                next_action=(
+                    f"Idle-TTL crystal sealed (idle={int(idle_s)}s, ctx={ctx}); "
+                    f"resume from {tdir / 'LATEST_TURN0_CRYSTAL.md'}."
+                ),
+                save_gen3=save_gen3,
+                include_siblings=False,
+                stale_pin_check=False,
+            )
+
+            wake_executed = False
+            wake_result: dict[str, Any] | None = None
+            if wake_allowed:
+                disp_bin = _resolve_tool("WM_SANGHA_DISPATCH_BIN", "wm-sangha-dispatch", "wm_sangha_dispatch.py")
+                if disp_bin.is_file():
+                    rc_w, out_w, err_w = _run_cmd(
+                        [sys.executable, str(disp_bin), "self-rollover", "--source", cid[:8], "--track", track, "--json"],
+                        timeout_s=60,
+                    )
+                    wake_executed = (rc_w == 0)
+                    wake_result = {"rc": rc_w, "stdout": out_w[:400], "stderr": err_w[:200]}
+                    if wake_executed:
+                        woken_count += 1
+
+            rr_payload = {
+                "schema_version": "resurrect_ready/1.0",
+                "status": "resurrect-ready",
+                "track": track,
+                "conv_id": cid,
+                "transcript_bytes": int(tinfo["bytes"]),
+                "idle_s": round(idle_s, 1),
+                "ctx_tokens": ctx,
+                "pool_seq": ent["pool_seq"],
+                "crystal_path": ent["crystal_path"],
+                "crystal_sha256": ent["crystal_sha256"],
+                "reused_shadow_draft": bool(ent.get("reused_shadow_draft", False)),
+                "marked_utc": _now_iso(),
+                "auto_rollover": pol["auto_rollover"],
+                "human_only_wake": pol["human_only_wake"],
+                "mode": mode,
+                "wake_allowed": wake_allowed,
+                "wake_executed": wake_executed,
+                "wake_result": wake_result,
+            }
+            _atomic_write_text(rr_path, json.dumps(rr_payload, indent=2) + "\n")
+            sealed_count += 1
+            actions.append({
+                "track": track,
+                "conv_id": cid,
+                "idle_s": round(idle_s, 1),
+                "ctx_tokens": ctx,
+                "pool_seq": ent["pool_seq"],
+                "reused_shadow_draft": bool(ent.get("reused_shadow_draft", False)),
+                "mode": mode,
+                "action": "SEALED_AND_WOKEN" if wake_executed else "SEALED_RESURRECT_READY",
+                "resurrect_ready_path": str(rr_path),
+                "wake_allowed": wake_allowed,
+                "wake_executed": wake_executed,
+            })
+
+    return {
+        "ok": True,
+        "op": "sweep-idle",
+        "dry_run": dry_run,
+        "allow_wake": allow_wake,
+        "seal_only_default": not allow_wake,
+        "idle_sec": idle_sec,
+        "min_ctx": min_ctx,
+        "policy_file": str(pol_path),
+        "policy_tracks_count": len(policies_doc.get("tracks") or {}),
+        "scanned_bindings": scanned,
+        "sealed_count": sealed_count,
+        "already_ready_count": already_ready_count,
+        "woken_count": woken_count,
+        "skipped_count": len(skipped),
+        "actions": actions,
+        "skipped": skipped,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+
+
+def cmd_policy(args: argparse.Namespace) -> int:
+    action = args.action or "list"
+    track = args.track or args.target_track
+    if action == "list":
+        payload, path = load_track_policies(policy_file=args.policy_file, seed_if_missing=True)
+        out = {
+            "ok": True,
+            "action": "list",
+            "policy_file": str(path),
+            **payload,
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+    if action == "get":
+        if not track:
+            print(json.dumps({"ok": False, "error": "track is required for policy get"}, indent=2))
+            return 1
+        out = {"ok": True, "action": "get", **get_track_policy(track, policy_file=args.policy_file, seed_if_missing=True)}
+        print(json.dumps(out, indent=2))
+        return 0
+    if action == "set":
+        if not track:
+            print(json.dumps({"ok": False, "error": "track is required for policy set"}, indent=2))
+            return 1
+        try:
+            ar = _coerce_bool(args.auto_rollover) if args.auto_rollover is not None else None
+            ho = _coerce_bool(args.human_only_wake) if args.human_only_wake is not None else None
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 1
+        out = {
+            "ok": True,
+            "action": "set",
+            **set_track_policy(track, auto_rollover=ar, human_only_wake=ho, policy_file=args.policy_file),
+        }
+        print(json.dumps(out, indent=2))
+        return 0
+    return 1
+
+
+def cmd_shadow_draft(args: argparse.Namespace) -> int:
+    res = do_shadow_draft(args.track, conv_prefix=args.conv)
+    print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+def cmd_sweep_idle(args: argparse.Namespace) -> int:
+    res = do_sweep_idle(
+        idle_sec=args.idle_sec,
+        min_ctx=args.min_ctx,
+        dry_run=bool(args.dry_run),
+        allow_wake=bool(args.allow_wake),
+        policy_file=args.policy_file,
+        save_gen3=not bool(args.no_gen3),
+    )
+    print(json.dumps(res, indent=2))
     return 0
 
 
@@ -1366,6 +3227,19 @@ def main() -> int:
     p_pr.add_argument("--auto-sim-failures", action="store_true")
     p_pr.add_argument("--raw-file", default=None, help="Pre-built raw CliffCompaction markdown path (skips re-running wm-handoff)")
     p_pr.add_argument("--src-tokens", type=int, default=None, help="Optional source context token count override")
+    p_pr.add_argument("--prune-unused", dest="prune_unused", action="store_true", default=False, help="HKUST unused-lesson & diagnostic noise pruning (Waterfall v3)")
+    p_pr.add_argument("--no-prune-unused", dest="prune_unused", action="store_false", help="Disable v3 pruning (emit waterfall/2.0 entry; overrides --prune-unused)")
+    p_pr.add_argument("--demote-pin", action="append", default=[], metavar="KEY[=NEW_VALUE]", help="Demote an immutable pin to versioned (optionally updating its value) with a Superseded/Retired Facts audit entry")
+    p_pr.add_argument("--no-stale-pin-check", action="store_true", help="Skip the AMBITION_MATRIX.md SKIPPED_OPERATOR vs GO-pin cross-check")
+    p_pr.add_argument("--matrix-path", default=None, help="AMBITION_MATRIX.md path for stale-pin cross-check (default $WM_AMBITION_MATRIX or SharedWorkspace)")
+
+    p_fs = sub.add_parser("fold-span", help="Apply NOOA model-curated span folding over [start, end] pools (Waterfall v3)")
+    p_fs.add_argument("--track", default="nextgen_models_valkyrie_m4")
+    p_fs.add_argument("--start", type=int, required=True, help="1-based start pool index to fold")
+    p_fs.add_argument("--end", type=int, required=True, help="1-based end pool index to fold")
+    p_fs.add_argument("--pin", required=True, help="Curated summary pin replacing folded span")
+    p_fs.add_argument("--dry-run", action="store_true", help="Compute span fold metrics without mutating track files")
+    p_fs.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
     p_rc = sub.add_parser("recall", help="<5 ms SQLite FTS5+BM25 recall across all pools + SIM (+ optional --gen3)")
     p_rc.add_argument("--track", default="nextgen_models_valkyrie_m4")
@@ -1386,6 +3260,7 @@ def main() -> int:
     p_wt.add_argument("--hard-tok", type=int, default=HARD_ROLLOVER_TOK)
     p_wt.add_argument("--auto-seal", action="store_true")
     p_wt.add_argument("--no-gen3", action="store_true")
+    p_wt.add_argument("--force", action="store_true", help="Force pre-pour draft even when thermal regime is HOT")
 
     p_bn = sub.add_parser("bench", help="Run quantitative Waterfall v2.0 benchmark")
     p_bn.add_argument("--track", default="nextgen_models_valkyrie_m4")
@@ -1394,15 +3269,39 @@ def main() -> int:
     p_bn.add_argument("--out-md", default="")
     p_bn.add_argument("--out-json", default="")
 
+    p_pol = sub.add_parser("policy", help="Manage track_policy.json rollover & human_only_wake policies")
+    p_pol.add_argument("action", nargs="?", default="list", choices=("list", "get", "set"))
+    p_pol.add_argument("target_track", nargs="?", default=None, help="Track slug (optional positional)")
+    p_pol.add_argument("--track", default=None, help="Track slug")
+    p_pol.add_argument("--auto-rollover", default=None, help="true|false (for set)")
+    p_pol.add_argument("--human-only-wake", default=None, help="true|false (for set)")
+    p_pol.add_argument("--policy-file", default=None, help="Override track_policy.json path")
+
+    p_sd = sub.add_parser("shadow-draft", help="Write $0 atomic DRAFT_SHADOW_CRYSTAL.md + DRAFT_SHADOW_META.json")
+    p_sd.add_argument("--track", required=True)
+    p_sd.add_argument("--conv", default=None)
+
+    p_sw = sub.add_parser("sweep-idle", help="Seal idle track-bound sessions into resurrect-ready crystals (SEAL-ONLY default)")
+    p_sw.add_argument("--dry-run", action="store_true", help="Report eligible tracks without mutating any state")
+    p_sw.add_argument("--idle-sec", type=int, default=600)
+    p_sw.add_argument("--min-ctx", type=int, default=60_000)
+    p_sw.add_argument("--allow-wake", action="store_true", help="Allow rollover wake ONLY when policy auto_rollover=true and human_only_wake=false")
+    p_sw.add_argument("--policy-file", default=None, help="Override track_policy.json path")
+    p_sw.add_argument("--no-gen3", action="store_true", help="Skip Gen3 checkpoint during idle seal")
+
     args = ap.parse_args()
     dispatch = {
         "status": cmd_status,
         "pulse": cmd_pulse,
         "pour": cmd_pour,
+        "fold-span": cmd_fold_span,
         "recall": cmd_recall,
         "verify": cmd_verify,
         "watch": cmd_watch,
         "bench": cmd_bench,
+        "policy": cmd_policy,
+        "shadow-draft": cmd_shadow_draft,
+        "sweep-idle": cmd_sweep_idle,
     }
     return dispatch[args.cmd](args)
 

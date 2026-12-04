@@ -320,7 +320,50 @@ class PreToolGuardV411Tests(unittest.TestCase):
                 },
                 self._guard_env(root),
             )
-            self.assertEqual(decision.get("decision"), "block", json.dumps(decision))
+            self.assertEqual(decision.get("decision"), "deny", json.dumps(decision))
+
+    def test_neon_browser_omitted_model_rewrites_flash(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v411-guard-") as tmp:
+            root = Path(tmp)
+            transcript = _neon_transcript(root)
+            decision = self._run_guard(
+                {
+                    "conversationId": "v411-browser-omit",
+                    "transcriptPath": str(transcript),
+                    "toolCall": {
+                        "name": "invoke_subagent",
+                        "args": {
+                            "TypeName": "browser",
+                            "Prompt": "inspect page",
+                        },
+                    },
+                },
+                self._guard_env(root),
+            )
+            self.assertEqual(decision.get("decision"), "allow", json.dumps(decision))
+            self.assertEqual((decision.get("overwrite") or {}).get("Model"), "flash", json.dumps(decision))
+
+    def test_neon_browser_inherit_force_ask(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="v411-guard-") as tmp:
+            root = Path(tmp)
+            transcript = _neon_transcript(root)
+            decision = self._run_guard(
+                {
+                    "conversationId": "v411-browser-inherit",
+                    "transcriptPath": str(transcript),
+                    "toolCall": {
+                        "name": "invoke_subagent",
+                        "args": {
+                            "TypeName": "browser",
+                            "Model": "inherit",
+                            "Prompt": "inspect page",
+                        },
+                    },
+                },
+                self._guard_env(root),
+            )
+            self.assertEqual(decision.get("decision"), "force_ask", json.dumps(decision))
+            self.assertIn("MODEL_PLACEHOLDER_M530", decision.get("reason", ""))
 
     def test_neon_fresh_verifier_inherit_rewrites_flash(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v411-guard-") as tmp:
@@ -363,7 +406,7 @@ class PreToolGuardV411Tests(unittest.TestCase):
                 },
                 self._guard_env(root),
             )
-            self.assertEqual(decision.get("decision"), "block", json.dumps(decision))
+            self.assertEqual(decision.get("decision"), "deny", json.dumps(decision))
 
     def test_write_file_30kb_force_ask(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v411-guard-") as tmp:
@@ -394,7 +437,7 @@ class PreToolGuardV411Tests(unittest.TestCase):
                 },
                 self._guard_env(root, {"WM_SWARM_ALLOWED_PATHS": "plugin/hooks/"}),
             )
-            self.assertEqual(decision.get("decision"), "block", json.dumps(decision))
+            self.assertEqual(decision.get("decision"), "deny", json.dumps(decision))
 
     def test_swarm_add_allows_and_writes_gas_beacon(self) -> None:
         with tempfile.TemporaryDirectory(prefix="v411-guard-") as tmp:
