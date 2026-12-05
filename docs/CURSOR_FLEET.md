@@ -177,7 +177,7 @@ Dispatch multiple distinct Cursor model families **blind in parallel** on the sa
 cursor-fleet council \
   --campaign security-council \
   --files "src/auth.py" \
-  --models "grok-4.7-high,composer-2.5,claude-sonnet-5-thinking-high" \
+  --models "grok-4.7-high-fast,composer-2.5,grok-4.7-high" \
   --judge-model "grok-4.7-high" \
   --prompt "Review this auth module for bypasses, race conditions, and edge cases." \
   --report-md /tmp/council_report.md
