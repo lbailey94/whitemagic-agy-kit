@@ -1,0 +1,38 @@
+{
+  "id": "estate-council",
+  "description": "Reusable Grok/Composer 2-stage estate/grants/W3C synthesis & red-team council pipeline",
+  "cwd": ".",
+  "state_dir": "${WM_GROK_STATE_DIR}",
+  "timeout_fallback_model": "auto",
+  "max_usd": 2.5,
+  "wake_hooks": {
+    "enabled": true,
+    "on_stage": true,
+    "on_campaign": true,
+    "wm_job_wake": true,
+    "fire_subscriptions": true
+  },
+  "stages": [
+    {
+      "name": "synthesis-prep",
+      "type": "map",
+      "preset": "synthesis",
+      "model": "grok-4.7-medium-fast",
+      "batch_size": 2,
+      "max_tool_calls": 0,
+      "parse_json": true,
+      "files": ["*.md"],
+      "instruction": "Extract key claims, factual gaps, voice-polish notes, and red-team objections from each draft artifact. Return ONLY a JSON array: [{\"id\": \"<file>\", \"claims\": [], \"gaps\": [], \"polish_notes\": \"...\"}]."
+    },
+    {
+      "name": "estate-council",
+      "type": "council",
+      "preset": "synthesis",
+      "from_prev": true,
+      "models": ["grok-4.7-high-fast", "composer-2.5", "grok-4.7-high"],
+      "judge_model": "grok-4.7-high",
+      "timeout_fallback_model": "auto",
+      "prompt": "Conduct a blind Grok/Composer council red-team review and voice-polish synthesis over the artifacts below. Preserve all factual accuracy, deadlines, and policy constraints."
+    }
+  ]
+}

@@ -47,7 +47,12 @@ SHORTHAND_TIERS = ("low", "medium", "high", "xhigh")
 EXPLICIT_MODEL_RE = re.compile(
     r"^(?:cursor-)?grok-\d+\.\d+(?:-(?:low|medium|high|xhigh))?(?:-fast)?$"
 )
+FORBIDDEN_MODEL_RE = re.compile(r"claude", re.IGNORECASE)
 ANY_CURSOR_MODEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$")
+DEFAULT_SLICE_MAX_BYTES = 14800
+LARGE_FILE_LINES_THRESHOLD = 1000
+REPO_TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates" / "grok_pipelines"
+INSTALLED_TEMPLATES_DIR = Path.home() / ".local" / "share" / "whitemagic" / "templates" / "grok_pipelines"
 RATE_LIMIT_RE = re.compile(
     r"(?:\b429\b|rate[\s_-]*limit|too many requests|overloaded|capacity|quota exceeded)",
     re.IGNORECASE,
@@ -381,14 +386,18 @@ def resolve_fleet_model(
 ) -> str:
     """Resolve tier shorthand or explicit Grok model string. Defaults to standard non-fast.
 
-    Set allow_any_model=True (or WM_GROK_ALLOW_ANY_MODEL=1) to also allow any valid
-    cursor-agent model slug (e.g., auto, composer-2.5, gpt-5.3-codex-high, claude-sonnet-5-thinking-high).
+    Set allow_any_model=True (or WM_GROK_ALLOW_ANY_MODEL=1) to also allow approved
+    non-Claude cursor-agent model slugs (e.g., auto, composer-2.5, gpt-5.3-codex-high).
     """
     fam = (family or os.environ.get("WM_GROK_FAMILY") or DEFAULT_FAMILY).strip().lower()
     if not re.match(r"^(?:cursor-)?grok-\d+\.\d+$", fam):
         raise ValueError(f"Invalid WM_GROK_FAMILY '{fam}'")
 
     tok = (raw or "medium").strip().lower()
+    if FORBIDDEN_MODEL_RE.search(tok):
+        raise ValueError(
+            f"Forbidden model '{raw}': Claude models are disallowed by Strict No-Claude Policy"
+        )
     if tok in SHORTHAND_TIERS:
         return f"{fam}-{tok}"
     if tok.endswith("-fast") and tok[:-5] in SHORTHAND_TIERS:
@@ -400,7 +409,7 @@ def resolve_fleet_model(
         return tok
     raise ValueError(
         f"Unsupported Grok model '{raw}'. Use low|medium|high|xhigh|*-fast, explicit grok-X.Y-*, "
-        f"or pass --allow-any-model for non-Grok Cursor models"
+        f"or pass --allow-any-model for approved non-Claude Cursor models"
     )
 
 
@@ -420,16 +429,21 @@ def step_down_timeout_model(
     fallback_spec: str | None,
     allow_any_model: bool = False,
 ) -> str | None:
-    """Compute a faster fallback model after a wall timeout ('auto' ladder or explicit model)."""
+    """Compute a faster non-Claude fallback model after a wall timeout ('auto' ladder or explicit model)."""
     if not fallback_spec:
         return None
     spec = str(fallback_spec).strip().lower()
     if not spec or spec in ("none", "off", "false"):
         return None
+    if FORBIDDEN_MODEL_RE.search(spec):
+        return None
     cur = resolve_fleet_model(current_model, allow_any_model=allow_any_model)
     if spec == "auto":
         m = re.match(r"^((?:cursor-)?grok-\d+\.\d+)-(low|medium|high|xhigh)(-fast)?$", cur)
         if not m:
+            if cur.startswith("composer-"):
+                fam = (os.environ.get("WM_GROK_FAMILY") or DEFAULT_FAMILY).strip().lower()
+                return f"{fam}-high-fast"
             return None
         fam = m.group(1)
         cur_tier = m.group(2) + (m.group(3) or "")
@@ -440,6 +454,439 @@ def step_down_timeout_model(
         return cand if cand != cur else None
     cand = resolve_fleet_model(spec, allow_any_model=allow_any_model)
     return cand if cand != cur else None
+
+
+def _resolve_cli_tool(env_key: str, *names: str) -> Path | None:
+    explicit = (os.environ.get(env_key) or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        return p if p.is_file() else None
+    here = Path(__file__).resolve().parent
+    local_bin = Path.home() / ".local" / "bin"
+    for base in (here, local_bin):
+        for name in names:
+            cand = base / name
+            if cand.is_file():
+                return cand
+    for name in names:
+        w = shutil.which(name)
+        if w:
+            return Path(w)
+    return None
+
+
+def _count_file_lines(path: Path) -> int:
+    try:
+        with path.open("rb") as fp:
+            return sum(1 for _ in fp)
+    except OSError:
+        return 0
+
+
+def _smart_model_for_files(
+    model_str: str,
+    files: list[Path],
+    *,
+    smart_fast: bool = True,
+    line_threshold: int = LARGE_FILE_LINES_THRESHOLD,
+) -> tuple[str, int]:
+    """Promote `<fam>-high` -> `<fam>-high-fast` when targeting large (>1000L) files."""
+    max_lines = 0
+    for fp in files:
+        lc = _count_file_lines(fp)
+        if lc > max_lines:
+            max_lines = lc
+    if not smart_fast or max_lines <= line_threshold:
+        return model_str, max_lines
+    m = re.match(r"^((?:cursor-)?grok-\d+\.\d+)-high$", model_str.strip().lower())
+    if m:
+        return f"{m.group(1)}-high-fast", max_lines
+    return model_str, max_lines
+
+
+_SLICE_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "from", "that", "this", "into", "over",
+        "under", "only", "must", "should", "will", "when", "where", "which",
+        "make", "keep", "file", "files", "code", "test", "tests", "clean",
+        "implement", "verify", "check", "update", "return", "json", "true",
+        "false", "none", "auto", "high", "medium", "low", "fast", "stage",
+    }
+)
+
+
+def _extract_prompt_symbols(text: str, limit: int = 8) -> list[str]:
+    if not text:
+        return []
+    cands: list[str] = []
+    seen: set[str] = set()
+    # Backticked identifiers and file/symbol tokens first
+    for m in re.finditer(r"`([A-Za-z_][A-Za-z0-9_.:/-]{2,64})`", text):
+        tok = m.group(1).split("/")[-1].split(".")[0].split(":")[-1]
+        if len(tok) >= 3 and tok.lower() not in _SLICE_STOPWORDS and tok not in seen:
+            seen.add(tok)
+            cands.append(tok)
+    for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]{3,48})\b", text):
+        tok = m.group(1)
+        if tok.lower() in _SLICE_STOPWORDS:
+            continue
+        if "_" in tok or (any(c.isupper() for c in tok[1:]) and any(c.islower() for c in tok)):
+            if tok not in seen:
+                seen.add(tok)
+                cands.append(tok)
+    return cands[:limit]
+
+
+def _run_codegraph(cmd_args: list[str], cwd: Path, timeout_sec: int = 4) -> str:
+    cg = _resolve_cli_tool("WM_CODEGRAPH_BIN", "wm-codegraph")
+    if cg is None:
+        return ""
+    try:
+        proc = subprocess.run(
+            [str(cg)] + cmd_args,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return ""
+        out = (proc.stdout or "").strip()
+        if out.startswith("No indexed file matching"):
+            return ""
+        return out
+    except Exception:
+        return ""
+
+
+def _python_fallback_outline(text: str, max_entries: int = 40) -> list[tuple[int, str]]:
+    pat = re.compile(
+        r"^\s*(?:async\s+def\s+|def\s+|class\s+|pub\s+(?:fn|struct|enum|trait|impl)\s+|"
+        r"fn\s+|struct\s+|impl\s+|(?:export\s+)?(?:async\s+)?function\s+|##\s+)"
+    )
+    entries: list[tuple[int, str]] = []
+    for idx, line in enumerate(text.splitlines(), 1):
+        if pat.match(line):
+            entries.append((idx, line.strip()[:120]))
+            if len(entries) >= max_entries:
+                break
+    return entries
+
+
+def _discover_target_files(
+    cwd: Path,
+    query: str,
+    explicit_files: list[str] | None = None,
+    limit: int = 6,
+) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            rp = p.resolve()
+        except OSError:
+            return
+        if rp in seen or not rp.is_file():
+            return
+        seen.add(rp)
+        found.append(rp)
+
+    for pattern in (explicit_files or []):
+        p_obj = Path(pattern)
+        matches = (
+            sorted(Path(p_obj.anchor).glob(str(p_obj.relative_to(p_obj.anchor))))
+            if p_obj.is_absolute()
+            else sorted(cwd.glob(pattern))
+        )
+        for m in matches:
+            _add(m)
+            if len(found) >= limit:
+                return found
+
+    if explicit_files:
+        return found[:limit]
+
+    # Auto-discover files from query paths, codegraph symbols, and git ls-files
+    q_low = (query or "").lower()
+    repo_files: list[Path] = []
+    try:
+        gl = subprocess.run(
+            ["git", "-C", str(cwd), "ls-files"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if gl.returncode == 0:
+            for rel in gl.stdout.splitlines()[:800]:
+                if rel.strip():
+                    repo_files.append(cwd / rel.strip())
+    except Exception:
+        pass
+    if not repo_files and cwd.is_dir():
+        skip_dirs = {".git", "node_modules", "__pycache__", ".venv", "target", ".pytest_cache"}
+        for root, dirs, fnames in os.walk(cwd):
+            dirs[:] = [d for d in sorted(dirs) if d not in skip_dirs]
+            for fn in sorted(fnames):
+                repo_files.append(Path(root) / fn)
+                if len(repo_files) >= 500:
+                    break
+            if len(repo_files) >= 500:
+                break
+
+    for rf in repo_files:
+        try:
+            rel_s = str(rf.relative_to(cwd))
+        except ValueError:
+            rel_s = rf.name
+        if rel_s.lower() in q_low or (len(rf.name) >= 5 and rf.name.lower() in q_low):
+            _add(rf)
+            if len(found) >= limit:
+                return found[:limit]
+
+    syms = _extract_prompt_symbols(query, limit=6)
+    for sym in syms:
+        defs_out = _run_codegraph(["defs", sym, "--root", str(cwd)], cwd)
+        for m in re.finditer(r"@ `([^`:]+):L\d+", defs_out):
+            _add(cwd / m.group(1))
+            if len(found) >= limit:
+                return found[:limit]
+
+    # Fallback: grep-like scan in repo text files for symbols
+    if len(found) < limit and syms:
+        for rf in repo_files[:200]:
+            if rf.suffix.lower() in (".png", ".jpg", ".pdf", ".db", ".sqlite", ".pyc", ".so", ".bin"):
+                continue
+            try:
+                if rf.stat().st_size > 512_000:
+                    continue
+                txt = rf.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if any(s in txt for s in syms):
+                _add(rf)
+                if len(found) >= limit:
+                    break
+
+    # Final fallback: top structural files from codegraph overview or small repo files
+    if not found:
+        ov = _run_codegraph(["overview", "--root", str(cwd)], cwd)
+        for m in re.finditer(r"^- `([^`]+)`", ov, re.MULTILINE):
+            _add(cwd / m.group(1))
+            if len(found) >= limit:
+                break
+    if not found:
+        for rf in repo_files[:limit]:
+            _add(rf)
+    return found[:limit]
+
+
+def build_auto_slice_pack(
+    cwd: Path,
+    files: list[Path] | None = None,
+    *,
+    query: str = "",
+    max_bytes: int = DEFAULT_SLICE_MAX_BYTES,
+) -> dict[str, Any]:
+    """Build a surgical <15KB context pack via wm-codegraph outlines/callers + targeted line windows."""
+    cap = max(2048, min(15200, int(max_bytes or DEFAULT_SLICE_MAX_BYTES)))
+    target_files = list(files) if files else _discover_target_files(cwd, query, limit=6)
+    syms = _extract_prompt_symbols(query, limit=6)
+    sections: list[str] = ["[AUTO-SLICE CONTEXT PACK (<15KB) — SURGICAL OUTLINE & WINDOWS]"]
+    used_codegraph = False
+    max_line_count = 0
+    rel_paths: list[str] = []
+
+    if not files:
+        ov = _run_codegraph(["overview", "--root", str(cwd)], cwd)
+        if ov:
+            used_codegraph = True
+            sections.append("\n".join(ov.splitlines()[:18]))
+
+    cg_sym_blocks: list[str] = []
+    for sym in syms[:4]:
+        d_out = _run_codegraph(["defs", sym, "--root", str(cwd)], cwd)
+        c_out = _run_codegraph(["callers", sym, "--root", str(cwd), "--depth", "2"], cwd)
+        if d_out and "(0 exact, 0 partial)" not in d_out:
+            used_codegraph = True
+            cg_sym_blocks.append("\n".join(d_out.splitlines()[:8]))
+        if c_out and "Callers (0)" not in c_out and "## Callers" in c_out:
+            used_codegraph = True
+            cg_sym_blocks.append("\n".join(c_out.splitlines()[:10]))
+    if cg_sym_blocks:
+        sections.append("## CodeGraph Symbols & Callers\n" + "\n".join(cg_sym_blocks[:6]))
+
+    per_file_budget = max(1600, (cap - 1800) // max(1, len(target_files)))
+    for fp in target_files:
+        try:
+            rel = str(fp.resolve().relative_to(cwd.resolve()))
+        except ValueError:
+            rel = str(fp)
+        rel_paths.append(rel)
+        try:
+            raw_text = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = raw_text.splitlines()
+        n_lines = len(lines)
+        if n_lines > max_line_count:
+            max_line_count = n_lines
+
+        f_parts: list[str] = [f"### FILE: {rel} ({n_lines}L)"]
+        skel = _run_codegraph(["skeleton", rel, "--root", str(cwd)], cwd)
+        if skel:
+            used_codegraph = True
+            f_parts.append("\n".join(skel.splitlines()[:28]))
+        else:
+            outline = _python_fallback_outline(raw_text, max_entries=24)
+            if outline:
+                f_parts.append("Outline:\n" + "\n".join(f"  L{ln}: {sig}" for ln, sig in outline))
+
+        # Targeted line windows around query symbol matches (or head window if compact/no match)
+        hit_lines: list[int] = []
+        if syms:
+            for idx, ln_txt in enumerate(lines, 1):
+                if any(s in ln_txt for s in syms):
+                    hit_lines.append(idx)
+                    if len(hit_lines) >= 6:
+                        break
+        windows: list[tuple[int, int]] = []
+        if n_lines <= 120 and len(raw_text.encode("utf-8")) <= per_file_budget:
+            windows.append((1, n_lines))
+        elif hit_lines:
+            for hl in hit_lines[:4]:
+                ws = max(1, hl - 6)
+                we = min(n_lines, hl + 26)
+                if windows and ws <= windows[-1][1] + 3:
+                    windows[-1] = (windows[-1][0], max(windows[-1][1], we))
+                else:
+                    windows.append((ws, we))
+        else:
+            windows.append((1, min(n_lines, 55)))
+            if n_lines > 80:
+                windows.append((max(56, n_lines - 24), n_lines))
+
+        win_lines: list[str] = []
+        for ws, we in windows:
+            win_lines.append(f"-- Window L{ws}-L{we} --")
+            for ln_no in range(ws, we + 1):
+                win_lines.append(f"L{ln_no}: {lines[ln_no - 1]}")
+        win_block = "\n".join(win_lines)
+        if len(win_block.encode("utf-8")) > per_file_budget:
+            win_block = win_block.encode("utf-8")[:per_file_budget].decode("utf-8", errors="ignore") + "\n... [window trimmed]"
+        f_parts.append(win_block)
+        sections.append("\n".join(f_parts))
+
+    pack = "\n\n".join(sections)
+    pack_bytes = pack.encode("utf-8")
+    if len(pack_bytes) > cap:
+        trim_msg = "\n... [auto-slice capped <15KB]"
+        keep = max(512, cap - len(trim_msg.encode("utf-8")))
+        pack = pack_bytes[:keep].decode("utf-8", errors="ignore").rsplit("\n", 1)[0] + trim_msg
+    return {
+        "pack": pack,
+        "bytes": len(pack.encode("utf-8")),
+        "files": rel_paths,
+        "max_line_count": max_line_count,
+        "used_codegraph": used_codegraph,
+    }
+
+
+def _resolve_pipeline_spec(raw_spec: str, cwd: Path | None = None) -> Path | None:
+    cand = Path(raw_spec)
+    if cand.is_file():
+        return cand.resolve()
+    if cwd is not None and (cwd / raw_spec).is_file():
+        return (cwd / raw_spec).resolve()
+    names = [raw_spec] if raw_spec.endswith(".json") else [raw_spec, f"{raw_spec}.json"]
+    for base in (REPO_TEMPLATES_DIR, INSTALLED_TEMPLATES_DIR):
+        for nm in names:
+            p = base / Path(nm).name
+            if p.is_file():
+                return p.resolve()
+    return None
+
+
+def _emit_fleet_wake_hooks(
+    *,
+    event_kind: str,
+    campaign_id: str,
+    ok: bool,
+    stage_name: str | None = None,
+    wake_cfg: dict[str, Any] | None = None,
+    summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Emit GanYing resonance frame and Sangha wait-subscription wake (wm-job compatible)."""
+    cfg = wake_cfg or {}
+    results: dict[str, Any] = {"ganying_ok": False, "dispatch_ok": False, "topic": None, "event": None}
+    status_tag = "done" if ok else "fail"
+    if stage_name:
+        topic = str(cfg.get("ganying_topic_stage") or f"grok_fleet.stage_{status_tag}")
+        event = f"grok_fleet:stage:{status_tag}:{campaign_id}:{stage_name}"
+    else:
+        topic = str(cfg.get("ganying_topic_campaign") or ("job.done" if (cfg.get("wm_job_wake") and ok) else ("job.fail" if cfg.get("wm_job_wake") else f"grok_fleet.campaign_{status_tag}")))
+        event = f"job:{status_tag}:{campaign_id}" if cfg.get("wm_job_wake") else f"grok_fleet:campaign:{status_tag}:{campaign_id}"
+    results["topic"] = topic
+    results["event"] = event
+
+    usd = float((summary or {}).get("est_actual_usd") or (summary or {}).get("total_est_usd") or 0.0)
+    msg = (
+        f"cid={campaign_id} stage={stage_name or '*'} status={status_tag} usd={usd:.4f}"
+    )[:480]
+
+    if os.environ.get("WM_GANYING_DISABLE") != "1":
+        gy_bin = _resolve_cli_tool("WM_GANYING_BIN", "wm-ganying")
+        if gy_bin is not None:
+            try:
+                p = subprocess.run(
+                    [
+                        str(gy_bin),
+                        "emit",
+                        "--topic",
+                        topic,
+                        "--src",
+                        "wm-grok-fleet",
+                        "--prov",
+                        "computed",
+                        "--truncate",
+                        "--msg",
+                        msg,
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                results["ganying_ok"] = (p.returncode == 0)
+            except Exception:
+                pass
+
+    if os.environ.get("WM_JOB_DISABLE_DISPATCH") != "1" and _parse_bool(cfg.get("fire_subscriptions", True), True):
+        disp_bin = _resolve_cli_tool("WM_SANGHA_DISPATCH_BIN", "wm-sangha-dispatch")
+        if disp_bin is None:
+            fallback = Path.home() / "SharedWorkspace" / "wm_sangha_dispatch.py"
+            if fallback.is_file():
+                disp_bin = fallback
+        if disp_bin is not None:
+            try:
+                p = subprocess.run(
+                    [str(disp_bin), "fire-subscriptions", "--event", event],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                results["dispatch_ok"] = (p.returncode == 0)
+            except Exception:
+                pass
+
+    return results
 
 
 def _load_swarm_module() -> Any:
@@ -657,6 +1104,31 @@ class FleetStore:
                     );
                     CREATE INDEX IF NOT EXISTS idx_jobs_campaign_status
                         ON jobs(campaign_id, status, priority, id);
+                    CREATE TABLE IF NOT EXISTS job_attempts (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id TEXT NOT NULL,
+                        campaign_id TEXT NOT NULL,
+                        attempt INTEGER NOT NULL,
+                        model TEXT,
+                        resolved_model TEXT,
+                        status TEXT,
+                        wall_s REAL,
+                        api_ms INTEGER,
+                        input_tokens INTEGER,
+                        cache_read_tokens INTEGER,
+                        cache_write_tokens INTEGER,
+                        output_tokens INTEGER,
+                        reasoning_tokens INTEGER,
+                        stream_events INTEGER,
+                        tool_calls INTEGER,
+                        est_actual_usd REAL,
+                        telemetry_estimated INTEGER DEFAULT 0,
+                        error TEXT,
+                        started_at TEXT,
+                        finished_at TEXT
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_job_attempts_job
+                        ON job_attempts(campaign_id, job_id, attempt);
                     """
                 )
             finally:
@@ -842,6 +1314,88 @@ class FleetStore:
             finally:
                 conn.close()
 
+    def record_attempt(
+        self,
+        campaign_id: str,
+        job_id: str,
+        attempt: int,
+        model: str | None,
+        res: dict[str, Any],
+        status: str,
+        started_at: str | None = None,
+    ) -> None:
+        rm = str(res.get("resolved_model") or model or "").lower()
+        mult = 2.0 if rm.endswith("-fast") else 1.0
+        jin = int(res.get("input_tokens") or 0)
+        jcr = int(res.get("cache_read_tokens") or 0)
+        jcw = int(res.get("cache_write_tokens") or 0)
+        jout = int(res.get("output_tokens") or 0)
+        jrs = int(res.get("reasoning_tokens") or 0)
+        est_usd = round(mult * (jin * 2.0 + jcr * 0.2 + jcw * 0.2 + jout * 6.0) / 1_000_000.0, 8)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO job_attempts(
+                        job_id, campaign_id, attempt, model, resolved_model, status,
+                        wall_s, api_ms, input_tokens, cache_read_tokens, cache_write_tokens,
+                        output_tokens, reasoning_tokens, stream_events, tool_calls,
+                        est_actual_usd, telemetry_estimated, error, started_at, finished_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        campaign_id,
+                        int(attempt),
+                        model,
+                        res.get("resolved_model") or model,
+                        status,
+                        res.get("wall_s"),
+                        res.get("api_ms"),
+                        jin,
+                        jcr,
+                        jcw,
+                        jout,
+                        jrs,
+                        int(res.get("stream_events") or 0),
+                        int(res.get("tool_calls") or 0),
+                        est_usd,
+                        1 if res.get("telemetry_estimated") else 0,
+                        res.get("error"),
+                        started_at,
+                        utc_now_iso(),
+                    ),
+                )
+            finally:
+                conn.close()
+
+    def job_cumulative_telemetry(self, job_id: str) -> dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM job_attempts WHERE job_id = ? ORDER BY attempt ASC, id ASC",
+                        (job_id,),
+                    ).fetchall()
+                ]
+            finally:
+                conn.close()
+        if not rows:
+            return {}
+        return {
+            "input_tokens": sum(int(r.get("input_tokens") or 0) for r in rows),
+            "cache_read_tokens": sum(int(r.get("cache_read_tokens") or 0) for r in rows),
+            "cache_write_tokens": sum(int(r.get("cache_write_tokens") or 0) for r in rows),
+            "output_tokens": sum(int(r.get("output_tokens") or 0) for r in rows),
+            "reasoning_tokens": sum(int(r.get("reasoning_tokens") or 0) for r in rows),
+            "stream_events": sum(int(r.get("stream_events") or 0) for r in rows),
+            "tool_calls": sum(int(r.get("tool_calls") or 0) for r in rows),
+            "wall_s": round(sum(float(r.get("wall_s") or 0.0) for r in rows), 2),
+        }
+
     def campaign_summary(self, campaign_id: str | None = None) -> dict[str, Any]:
         with self._lock:
             conn = self._connect()
@@ -855,50 +1409,93 @@ class FleetStore:
                         dict(r)
                         for r in conn.execute("SELECT * FROM jobs WHERE campaign_id = ?", (campaign_id,)).fetchall()
                     ]
+                    attempts = [
+                        dict(r)
+                        for r in conn.execute("SELECT * FROM job_attempts WHERE campaign_id = ?", (campaign_id,)).fetchall()
+                    ]
                 else:
                     camps = [
                         dict(r)
                         for r in conn.execute("SELECT * FROM campaigns ORDER BY created_at DESC").fetchall()
                     ]
                     jobs = [dict(r) for r in conn.execute("SELECT * FROM jobs").fetchall()]
+                    attempts = [dict(r) for r in conn.execute("SELECT * FROM job_attempts").fetchall()]
             finally:
                 conn.close()
+
+        attempts_by_job: dict[str, list[dict[str, Any]]] = {}
+        for a in attempts:
+            attempts_by_job.setdefault(str(a["job_id"]), []).append(a)
 
         counts: dict[str, int] = {}
         wall_vals: list[float] = []
         tot_in = tot_cr = tot_cw = tot_out = tot_reason = tot_tools = 0
         est_actual_usd = 0.0
+        retry_overhead_usd = 0.0
+        telemetry_estimated_jobs = 0
+        total_attempts = 0
         for j in jobs:
             st = j.get("status") or "unknown"
             counts[st] = counts.get(st, 0) + 1
             if j.get("wall_s") is not None:
                 wall_vals.append(float(j["wall_s"]))
-            jin = int(j.get("input_tokens") or 0)
-            jcr = int(j.get("cache_read_tokens") or 0)
-            jcw = int(j.get("cache_write_tokens") or 0)
-            jout = int(j.get("output_tokens") or 0)
-            jrs = int(j.get("reasoning_tokens") or 0)
-            tot_in += jin
-            tot_cr += jcr
-            tot_cw += jcw
-            tot_out += jout
-            tot_reason += jrs
-            tot_tools += int(j.get("tool_calls") or 0)
-            jm = str(j.get("resolved_model") or j.get("model") or "").lower()
-            mult = 2.0 if jm.endswith("-fast") else 1.0
-            est_actual_usd += mult * (jin * 2.0 + jcr * 0.2 + jout * 6.0) / 1_000_000.0
+            j_atts = attempts_by_job.get(str(j["id"]))
+            if j_atts:
+                total_attempts += len(j_atts)
+                if any(a.get("telemetry_estimated") for a in j_atts):
+                    telemetry_estimated_jobs += 1
+                for idx_a, a in enumerate(j_atts):
+                    ain = int(a.get("input_tokens") or 0)
+                    acr = int(a.get("cache_read_tokens") or 0)
+                    acw = int(a.get("cache_write_tokens") or 0)
+                    aout = int(a.get("output_tokens") or 0)
+                    ars = int(a.get("reasoning_tokens") or 0)
+                    tot_in += ain
+                    tot_cr += acr
+                    tot_cw += acw
+                    tot_out += aout
+                    tot_reason += ars
+                    tot_tools += int(a.get("tool_calls") or 0)
+                    if a.get("est_actual_usd") is not None:
+                        au = float(a["est_actual_usd"])
+                    else:
+                        am = str(a.get("resolved_model") or a.get("model") or "").lower()
+                        mult = 2.0 if am.endswith("-fast") else 1.0
+                        au = mult * (ain * 2.0 + acr * 0.2 + acw * 0.2 + aout * 6.0) / 1_000_000.0
+                    est_actual_usd += au
+                    if idx_a < len(j_atts) - 1:
+                        retry_overhead_usd += au
+            else:
+                total_attempts += int(j.get("attempts") or (1 if j.get("wall_s") is not None else 0))
+                jin = int(j.get("input_tokens") or 0)
+                jcr = int(j.get("cache_read_tokens") or 0)
+                jcw = int(j.get("cache_write_tokens") or 0)
+                jout = int(j.get("output_tokens") or 0)
+                jrs = int(j.get("reasoning_tokens") or 0)
+                tot_in += jin
+                tot_cr += jcr
+                tot_cw += jcw
+                tot_out += jout
+                tot_reason += jrs
+                tot_tools += int(j.get("tool_calls") or 0)
+                jm = str(j.get("resolved_model") or j.get("model") or "").lower()
+                mult = 2.0 if jm.endswith("-fast") else 1.0
+                est_actual_usd += mult * (jin * 2.0 + jcr * 0.2 + jcw * 0.2 + jout * 6.0) / 1_000_000.0
 
         denom_in = tot_in + tot_cr
         cache_hit_pct = round((100.0 * tot_cr / denom_in), 2) if denom_in > 0 else 0.0
         reasoning_pct = round((100.0 * tot_reason / tot_out), 2) if tot_out > 0 else 0.0
         # Reference Grok 4.7 $2/M input, $6/M output base rates (approximate 0.1x cache read)
         est_std_usd = round(
-            (tot_in * 2.0 + tot_cr * 0.2 + tot_out * 6.0) / 1_000_000.0,
+            (tot_in * 2.0 + tot_cr * 0.2 + tot_cw * 0.2 + tot_out * 6.0) / 1_000_000.0,
             6,
         )
+        est_actual_rounded = round(est_actual_usd, 6)
         return {
             "campaigns": camps,
             "total_jobs": len(jobs),
+            "total_attempts": total_attempts,
+            "telemetry_estimated_jobs": telemetry_estimated_jobs,
             "counts": counts,
             "wall_s_sum": round(sum(wall_vals), 2),
             "wall_s_avg": round(sum(wall_vals) / len(wall_vals), 2) if wall_vals else 0.0,
@@ -913,9 +1510,10 @@ class FleetStore:
                 "reasoning_pct": reasoning_pct,
             },
             "est_standard_usd": est_std_usd,
-            "est_actual_usd": round(est_actual_usd, 6),
+            "est_actual_usd": est_actual_rounded,
+            "retry_overhead_usd": round(retry_overhead_usd, 6),
             "est_fast_usd": round(est_std_usd * 2.0, 6),
-            "est_cursor_quota_pct": round(est_std_usd / CURSOR_USD_PER_1PCT, 2),
+            "est_cursor_quota_pct": round(est_actual_rounded / CURSOR_USD_PER_1PCT, 2),
         }
 
     def list_campaigns(self) -> list[dict[str, Any]]:
@@ -1128,14 +1726,43 @@ def exec_stream_worker(
     session_id: str | None = None
     actual_model: str = resolved_req_model
     api_ms: int | None = None
-    usage: dict[str, Any] = {}
+    usage: dict[str, int] = {
+        "inputTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "outputTokens": 0,
+        "reasoningTokens": 0,
+    }
     result_text: str | None = None
     assistant_chunks: list[str] = []
+    thinking_chunks: list[str] = []
     is_error = False
     stream_events = 0
     tool_calls = 0
     tool_exceeded = False
     timeout_reason: str | None = None
+
+    def _merge_usage(cand: Any) -> None:
+        if not isinstance(cand, dict):
+            return
+        keymap = (
+            ("inputTokens", ("inputTokens", "input_tokens", "promptTokenCount", "prompt_tokens")),
+            ("cacheReadTokens", ("cacheReadTokens", "cache_read_tokens", "cache_read_input_tokens", "cachedContentTokenCount")),
+            ("cacheWriteTokens", ("cacheWriteTokens", "cache_write_tokens", "cache_creation_input_tokens")),
+            ("outputTokens", ("outputTokens", "output_tokens", "candidatesTokenCount", "completion_tokens")),
+            ("reasoningTokens", ("reasoningTokens", "reasoning_tokens", "thoughtsTokenCount")),
+        )
+        for std_k, aliases in keymap:
+            for al in aliases:
+                val = cand.get(al)
+                if val is not None:
+                    try:
+                        ival = int(val)
+                        if ival > usage[std_k]:
+                            usage[std_k] = ival
+                    except (TypeError, ValueError):
+                        pass
+                    break
 
     proc = subprocess.Popen(
         cmd,
@@ -1192,8 +1819,13 @@ def exec_stream_worker(
         if etype == "system" and subtype == "init":
             if obj.get("model"):
                 actual_model = str(obj["model"])
-        elif etype == "thinking" and subtype == "completed":
-            thinking_done_ts = now_ev
+        elif etype == "thinking":
+            if obj.get("text"):
+                thinking_chunks.append(str(obj["text"]))
+            elif obj.get("delta"):
+                thinking_chunks.append(str(obj["delta"]))
+            if subtype == "completed":
+                thinking_done_ts = now_ev
         elif etype == "tool_call":
             if subtype != "completed":
                 tool_calls += 1
@@ -1201,6 +1833,7 @@ def exec_stream_worker(
                     tool_exceeded = True
         elif etype == "assistant":
             msg = obj.get("message") or {}
+            _merge_usage(msg.get("usage"))
             for block in msg.get("content") or []:
                 if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
                     assistant_chunks.append(str(block["text"]))
@@ -1209,10 +1842,13 @@ def exec_stream_worker(
             is_error = bool(obj.get("is_error"))
             if obj.get("duration_api_ms") is not None:
                 api_ms = int(obj["duration_api_ms"])
-            if isinstance(obj.get("usage"), dict):
-                usage = obj["usage"]
             if obj.get("result") is not None:
                 result_text = str(obj["result"])
+
+        _merge_usage(obj.get("usage"))
+        _merge_usage(obj.get("usageMetadata"))
+        if isinstance(obj.get("message"), dict):
+            _merge_usage(obj["message"].get("usage"))
 
     try:
         with open(stream_log_path, "w", encoding="utf-8") as log_fp:
@@ -1384,6 +2020,26 @@ def exec_stream_worker(
     is_wall = bool(timeout_reason and "wall timeout" in timeout_reason)
     is_action_req = "ActionRequiredError" in combined_err
     retryable = bool((not quota_exhausted) and (not is_action_req) and (rate_limited or is_stall or (is_wall and retry_wall_timeouts)))
+
+    in_tok = int(usage.get("inputTokens") or 0)
+    cr_tok = int(usage.get("cacheReadTokens") or 0)
+    cw_tok = int(usage.get("cacheWriteTokens") or 0)
+    out_tok = int(usage.get("outputTokens") or 0)
+    rs_tok = int(usage.get("reasoningTokens") or 0)
+    telemetry_estimated = False
+    if (in_tok == 0 and out_tok == 0 and rs_tok == 0) and (
+        stream_events > 0 or assistant_chunks or thinking_chunks or (not ok and wall_s > 0.0)
+    ):
+        telemetry_estimated = True
+        in_tok = max(1, len(prompt.encode("utf-8")) // 4)
+        out_text_est = final_text or "".join(assistant_chunks)
+        think_text_est = "".join(thinking_chunks)
+        if out_text_est:
+            out_tok = max(1, len(out_text_est.encode("utf-8")) // 4)
+        if think_text_est:
+            rs_tok = max(1, len(think_text_est.encode("utf-8")) // 4)
+            out_tok = max(out_tok, rs_tok)
+
     return {
         "ok": ok,
         "retryable": retryable,
@@ -1395,11 +2051,12 @@ def exec_stream_worker(
         "resolved_model": actual_model,
         "wall_s": wall_s,
         "api_ms": api_ms,
-        "input_tokens": int(usage.get("inputTokens") or 0),
-        "cache_read_tokens": int(usage.get("cacheReadTokens") or 0),
-        "cache_write_tokens": int(usage.get("cacheWriteTokens") or 0),
-        "output_tokens": int(usage.get("outputTokens") or 0),
-        "reasoning_tokens": int(usage.get("reasoningTokens") or 0),
+        "input_tokens": in_tok,
+        "cache_read_tokens": cr_tok,
+        "cache_write_tokens": cw_tok,
+        "output_tokens": out_tok,
+        "reasoning_tokens": rs_tok,
+        "telemetry_estimated": telemetry_estimated,
         "stream_events": stream_events,
         "tool_calls": tool_calls,
         "output_path": str(output_path),
@@ -1593,7 +2250,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         0,
         int(raw_sg if raw_sg is not None else preset_cfg.get("streaming_grace", 60)),
     )
-    timeout_fallback_model = getattr(args, "timeout_fallback_model", None) or preset_cfg.get("timeout_fallback_model")
+    raw_tfm = getattr(args, "timeout_fallback_model", None)
+    timeout_fallback_model = (
+        raw_tfm
+        if raw_tfm is not None
+        else preset_cfg.get("timeout_fallback_model", "auto")
+    )
+    smart_fast = not bool(getattr(args, "no_smart_fast", False))
+    wake_enabled = bool(getattr(args, "wake", False)) or os.environ.get("WM_GROK_WAKE", "") == "1"
     read_sem = threading.Semaphore(read_conc)
     write_sem = threading.Semaphore(write_conc)
     backoff = BackoffCoordinator()
@@ -1680,7 +2344,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         with budget_lock:
             if budget_capped.is_set():
                 return True
-            cur_usd = float(store.campaign_summary(cid).get("est_standard_usd", 0.0))
+            cur_usd = float(store.campaign_summary(cid).get("est_actual_usd", 0.0))
             if cur_usd >= max_usd:
                 budget_capped.set()
                 print(
@@ -1728,6 +2392,19 @@ def cmd_run(args: argparse.Namespace) -> int:
             if _halt_requested():
                 return
 
+            if smart_fast and str(job_run.get("model") or "").strip().lower().endswith("-high"):
+                # Smart grok-4.7-high-fast promotion if prompt references a >1000L file in cwd
+                p_txt = ""
+                try:
+                    p_txt = Path(job_run["prompt_path"]).read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    pass
+                ref_files = _discover_target_files(Path(job_run["cwd"]), p_txt, limit=4) if p_txt else []
+                smart_m, _ = _smart_model_for_files(str(job_run["model"]), ref_files, smart_fast=True)
+                if smart_m != job_run["model"]:
+                    job_run["model"] = smart_m
+
+            att_started_iso = utc_now_iso()
             with sem:
                 if _halt_requested():
                     return
@@ -1746,6 +2423,28 @@ def cmd_run(args: argparse.Namespace) -> int:
                     retry_wall_timeouts=retry_wall_timeouts,
                     allow_any_model=allow_any_model,
                 )
+                if res.get("quota_exhausted"):
+                    quota_halted.set()
+
+            att_status = (
+                "done"
+                if res["ok"]
+                else (
+                    "quota_paused"
+                    if res.get("quota_exhausted")
+                    else ("wall_timeout" if res.get("wall_timed_out") else "failed")
+                )
+            )
+            store.record_attempt(
+                cid,
+                job_run["id"],
+                attempt,
+                job_run.get("model"),
+                res,
+                att_status,
+                started_at=att_started_iso,
+            )
+            cum_tel = store.job_cumulative_telemetry(job_run["id"])
 
             if res["ok"]:
                 backoff.record_success()
@@ -1757,15 +2456,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                         "model": job_run.get("model"),
                         "session_id": res.get("session_id"),
                         "resolved_model": res.get("resolved_model"),
-                        "wall_s": res.get("wall_s"),
+                        "wall_s": cum_tel.get("wall_s", res.get("wall_s")),
                         "api_ms": res.get("api_ms"),
-                        "input_tokens": res.get("input_tokens", 0),
-                        "cache_read_tokens": res.get("cache_read_tokens", 0),
-                        "cache_write_tokens": res.get("cache_write_tokens", 0),
-                        "output_tokens": res.get("output_tokens", 0),
-                        "reasoning_tokens": res.get("reasoning_tokens", 0),
-                        "stream_events": res.get("stream_events", 0),
-                        "tool_calls": res.get("tool_calls", 0),
+                        "input_tokens": cum_tel.get("input_tokens", res.get("input_tokens", 0)),
+                        "cache_read_tokens": cum_tel.get("cache_read_tokens", res.get("cache_read_tokens", 0)),
+                        "cache_write_tokens": cum_tel.get("cache_write_tokens", res.get("cache_write_tokens", 0)),
+                        "output_tokens": cum_tel.get("output_tokens", res.get("output_tokens", 0)),
+                        "reasoning_tokens": cum_tel.get("reasoning_tokens", res.get("reasoning_tokens", 0)),
+                        "stream_events": cum_tel.get("stream_events", res.get("stream_events", 0)),
+                        "tool_calls": cum_tel.get("tool_calls", res.get("tool_calls", 0)),
                         "output_path": res.get("output_path"),
                         "stream_log_path": res.get("stream_log_path"),
                         "patch_path": res.get("patch_path"),
@@ -1779,13 +2478,13 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "job_id": job_run["id"],
                     "stage": job_run.get("stage"),
                     "model": res.get("resolved_model") or job_run.get("model"),
-                    "wall_s": res.get("wall_s"),
+                    "wall_s": cum_tel.get("wall_s", res.get("wall_s")),
                     "output_path": res.get("output_path"),
-                    "input_tokens": res.get("input_tokens", 0),
-                    "cache_read_tokens": res.get("cache_read_tokens", 0),
-                    "output_tokens": res.get("output_tokens", 0),
-                    "reasoning_tokens": res.get("reasoning_tokens", 0),
-                    "tool_calls": res.get("tool_calls", 0),
+                    "input_tokens": cum_tel.get("input_tokens", res.get("input_tokens", 0)),
+                    "cache_read_tokens": cum_tel.get("cache_read_tokens", res.get("cache_read_tokens", 0)),
+                    "output_tokens": cum_tel.get("output_tokens", res.get("output_tokens", 0)),
+                    "reasoning_tokens": cum_tel.get("reasoning_tokens", res.get("reasoning_tokens", 0)),
+                    "tool_calls": cum_tel.get("tool_calls", res.get("tool_calls", 0)),
                     "finished_at": fin_iso,
                 })
                 _emit_progress(job_run["id"], "OK", res)
@@ -1797,7 +2496,14 @@ def cmd_run(args: argparse.Namespace) -> int:
                     job_run["id"],
                     {
                         "status": "pending",
-                        "wall_s": res.get("wall_s"),
+                        "wall_s": cum_tel.get("wall_s", res.get("wall_s")),
+                        "input_tokens": cum_tel.get("input_tokens", res.get("input_tokens", 0)),
+                        "cache_read_tokens": cum_tel.get("cache_read_tokens", res.get("cache_read_tokens", 0)),
+                        "cache_write_tokens": cum_tel.get("cache_write_tokens", res.get("cache_write_tokens", 0)),
+                        "output_tokens": cum_tel.get("output_tokens", res.get("output_tokens", 0)),
+                        "reasoning_tokens": cum_tel.get("reasoning_tokens", res.get("reasoning_tokens", 0)),
+                        "stream_events": cum_tel.get("stream_events", res.get("stream_events", 0)),
+                        "tool_calls": cum_tel.get("tool_calls", res.get("tool_calls", 0)),
                         "error": f"quota_paused: {res.get('error')}",
                         "finished_at": None,
                     },
@@ -1844,15 +2550,15 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "model": job_run.get("model"),
                     "session_id": res.get("session_id"),
                     "resolved_model": res.get("resolved_model"),
-                    "wall_s": res.get("wall_s"),
+                    "wall_s": cum_tel.get("wall_s", res.get("wall_s")),
                     "api_ms": res.get("api_ms"),
-                    "input_tokens": res.get("input_tokens", 0),
-                    "cache_read_tokens": res.get("cache_read_tokens", 0),
-                    "cache_write_tokens": res.get("cache_write_tokens", 0),
-                    "output_tokens": res.get("output_tokens", 0),
-                    "reasoning_tokens": res.get("reasoning_tokens", 0),
-                    "stream_events": res.get("stream_events", 0),
-                    "tool_calls": res.get("tool_calls", 0),
+                    "input_tokens": cum_tel.get("input_tokens", res.get("input_tokens", 0)),
+                    "cache_read_tokens": cum_tel.get("cache_read_tokens", res.get("cache_read_tokens", 0)),
+                    "cache_write_tokens": cum_tel.get("cache_write_tokens", res.get("cache_write_tokens", 0)),
+                    "output_tokens": cum_tel.get("output_tokens", res.get("output_tokens", 0)),
+                    "reasoning_tokens": cum_tel.get("reasoning_tokens", res.get("reasoning_tokens", 0)),
+                    "stream_events": cum_tel.get("stream_events", res.get("stream_events", 0)),
+                    "tool_calls": cum_tel.get("tool_calls", res.get("tool_calls", 0)),
                     "output_path": res.get("output_path"),
                     "stream_log_path": res.get("stream_log_path"),
                     "patch_path": res.get("patch_path"),
@@ -1941,6 +2647,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"[fleet][hint] {h}", file=sys.stderr, flush=True)
 
     summary["ok"] = failed_cnt == 0
+    if wake_enabled and not suppress_stdout:
+        summary["wake"] = _emit_fleet_wake_hooks(
+            event_kind="campaign",
+            campaign_id=cid,
+            ok=bool(summary["ok"]),
+            wake_cfg={"wm_job_wake": True},
+            summary=summary,
+        )
     if not suppress_stdout:
         print(json.dumps(summary, indent=2))
     return 0 if failed_cnt == 0 else 1
@@ -2391,7 +3105,7 @@ def _discover_cursor_models(cursor_bin: str) -> tuple[list[str], list[str]]:
             if not s or " - " not in s or s.lower().startswith("available models"):
                 continue
             mid = s.split(" - ", 1)[0].strip()
-            if not mid:
+            if not mid or FORBIDDEN_MODEL_RE.search(mid):
                 continue
             if "grok" in mid.lower():
                 grok_models.append(mid)
@@ -2701,9 +3415,11 @@ def _build_run_namespace(
     allow_any_model: bool,
     quiet: bool,
     streaming_grace: int | None = None,
-    timeout_fallback_model: str | None = None,
+    timeout_fallback_model: str | None = "auto",
     model: str | None = None,
     suppress_stdout: bool = False,
+    no_smart_fast: bool = False,
+    wake: bool = False,
 ) -> argparse.Namespace:
     return argparse.Namespace(
         campaign=campaign,
@@ -2731,6 +3447,8 @@ def _build_run_namespace(
         artifact_dir=artifact_dir,
         allow_any_model=allow_any_model,
         quiet=quiet,
+        no_smart_fast=no_smart_fast,
+        wake=wake,
         _suppress_stdout=suppress_stdout,
     )
 
@@ -2813,7 +3531,9 @@ def _enqueue_and_run_inline(
         allow_any_model=bool(getattr(args, "allow_any_model", False)),
         quiet=bool(getattr(args, "quiet", False)),
         streaming_grace=getattr(args, "streaming_grace", None),
-        timeout_fallback_model=getattr(args, "timeout_fallback_model", None),
+        timeout_fallback_model=getattr(args, "timeout_fallback_model", "auto"),
+        no_smart_fast=bool(getattr(args, "no_smart_fast", False)),
+        wake=bool(getattr(args, "wake", False)),
         suppress_stdout=True,
     )
     rc = cmd_run(run_ns)
@@ -2871,13 +3591,25 @@ def cmd_ask(args: argparse.Namespace) -> int:
         args.model or preset_cfg.get("model") or "medium",
         allow_any_model=bool(args.allow_any_model),
     )
-    cwd = str(Path(args.cwd or os.getcwd()).resolve())
+    cwd_path = Path(args.cwd or os.getcwd()).resolve()
+    cwd = str(cwd_path)
     prompts: list[str] = list(args.prompts or [])
     if args.prompt_file:
         prompts.append(Path(args.prompt_file).read_text(encoding="utf-8"))
     if not prompts:
         print(json.dumps({"ok": False, "error": "provide at least one prompt argument or --prompt-file"}))
         return 1
+
+    auto_slice = bool(getattr(args, "auto_slice", False))
+    smart_fast = not bool(getattr(args, "no_smart_fast", False))
+    slice_max_bytes = min(15200, max(2048, int(getattr(args, "slice_max_kb", 14) or 14) * 1024))
+    explicit_files = getattr(args, "files", None)
+    if explicit_files or auto_slice:
+        target_files = _discover_target_files(cwd_path, prompts[0], explicit_files=explicit_files, limit=6)
+        model, _ = _smart_model_for_files(model, target_files, smart_fast=smart_fast)
+        if auto_slice and target_files:
+            pack_res = build_auto_slice_pack(cwd_path, target_files, query=prompts[0], max_bytes=slice_max_bytes)
+            prompts = [f"{p}\n\n{pack_res['pack']}" for p in prompts]
 
     cid = sanitize_id(
         args.campaign or f"ask-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
@@ -2911,6 +3643,9 @@ def cmd_map(args: argparse.Namespace) -> int:
         allow_any_model=bool(args.allow_any_model),
     )
     cwd = Path(args.cwd or os.getcwd()).resolve()
+    auto_slice = bool(getattr(args, "auto_slice", False))
+    smart_fast = not bool(getattr(args, "no_smart_fast", False))
+    slice_max_bytes = min(15200, max(2048, int(getattr(args, "slice_max_kb", 14) or 14) * 1024))
     inline_files = bool(args.inline_files) or bool(preset_cfg.get("inline_files", False))
     max_file_bytes = max(1024, int((args.max_file_kb or 64) * 1024))
 
@@ -2931,6 +3666,7 @@ def cmd_map(args: argparse.Namespace) -> int:
 
     items: list[dict[str, Any]] = []
     seen_files: set[Path] = set()
+    matched_paths: list[Path] = []
     for pattern in (args.files or []):
         p_obj = Path(pattern)
         if p_obj.is_absolute():
@@ -2944,19 +3680,27 @@ def cmd_map(args: argparse.Namespace) -> int:
             if rm in seen_files:
                 continue
             seen_files.add(rm)
+            matched_paths.append(rm)
             try:
                 rel = str(rm.relative_to(cwd))
             except ValueError:
                 rel = str(rm)
-            if inline_files:
+            if auto_slice:
+                bs = max(1, int(args.batch_size or 1))
+                per_pack = max(2048, slice_max_bytes // bs)
+                s_res = build_auto_slice_pack(cwd, [rm], query=instruction, max_bytes=per_pack)
+                items.append({"id": rel, "body": s_res["pack"], "line_count": s_res["max_line_count"]})
+            elif inline_files:
                 raw_bytes = rm.read_bytes()
                 truncated = len(raw_bytes) > max_file_bytes
                 body = raw_bytes[:max_file_bytes].decode("utf-8", errors="replace")
                 if truncated:
                     body += f"\n... [truncated at {max_file_bytes} bytes of {len(raw_bytes)}]"
-                items.append({"id": rel, "body": f"FILE: {rel}\n```\n{body}\n```"})
+                items.append({"id": rel, "body": f"FILE: {rel}\n```\n{body}\n```", "line_count": body.count("\n") + 1})
             else:
-                items.append({"id": rel, "body": f"Inspect file `{rel}` in workspace `{cwd}`."})
+                items.append({"id": rel, "body": f"Inspect file `{rel}` in workspace `{cwd}`.", "line_count": _count_file_lines(rm)})
+
+    model, _ = _smart_model_for_files(model, matched_paths, smart_fast=smart_fast)
 
     if args.items_jsonl:
         for idx, raw_line in enumerate(Path(args.items_jsonl).read_text(encoding="utf-8").splitlines(), 1):
@@ -3111,6 +3855,10 @@ def cmd_map(args: argparse.Namespace) -> int:
         artifact_dir=str(art_dir),
         allow_any_model=bool(getattr(args, "allow_any_model", False)),
         quiet=bool(getattr(args, "quiet", False)),
+        streaming_grace=getattr(args, "streaming_grace", None),
+        timeout_fallback_model=getattr(args, "timeout_fallback_model", "auto"),
+        no_smart_fast=bool(getattr(args, "no_smart_fast", False)),
+        wake=bool(getattr(args, "wake", False)),
         suppress_stdout=True,
     )
     rc_map = cmd_run(map_run_ns)
@@ -3441,6 +4189,15 @@ def cmd_race(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": "--prompt or --prompt-file is required for `race`"}))
         return 1
 
+    auto_slice = bool(getattr(args, "auto_slice", False))
+    smart_fast = not bool(getattr(args, "no_smart_fast", False))
+    slice_max_bytes = min(15200, max(2048, int(getattr(args, "slice_max_kb", 14) or 14) * 1024))
+    slice_block = ""
+    target_files = _discover_target_files(cwd, prompt_base, explicit_files=getattr(args, "files", None), limit=6) if (auto_slice or getattr(args, "files", None)) else []
+    if auto_slice and target_files:
+        pack_res = build_auto_slice_pack(cwd, target_files, query=prompt_base, max_bytes=slice_max_bytes)
+        slice_block = "\n\n" + pack_res["pack"]
+
     raw_models = [m.strip() for m in str(args.models or "").split(",") if m.strip()]
     allow_any = bool(args.allow_any_model) or bool(raw_models)
     raw_strats = [s.strip() for s in (args.strategies or []) if s.strip()]
@@ -3449,14 +4206,17 @@ def cmd_race(args: argparse.Namespace) -> int:
     if raw_models and raw_strats:
         for idx, (m_raw, strat) in enumerate(zip(raw_models, raw_strats), 1):
             m = resolve_fleet_model(m_raw, allow_any_model=allow_any)
+            m, _ = _smart_model_for_files(m, target_files, smart_fast=smart_fast)
             candidates.append((f"cand-{idx:02d}-{sanitize_id(m, 20)}", m, strat))
     elif raw_models:
         for idx, m_raw in enumerate(raw_models, 1):
             m = resolve_fleet_model(m_raw, allow_any_model=allow_any)
+            m, _ = _smart_model_for_files(m, target_files, smart_fast=smart_fast)
             strat = DEFAULT_RACE_STRATEGIES[(idx - 1) % len(DEFAULT_RACE_STRATEGIES)]
             candidates.append((f"cand-{idx:02d}-{sanitize_id(m, 20)}", m, strat))
     else:
         m = resolve_fleet_model(args.model or "high", allow_any_model=bool(args.allow_any_model))
+        m, _ = _smart_model_for_files(m, target_files, smart_fast=smart_fast)
         strats = raw_strats if raw_strats else DEFAULT_RACE_STRATEGIES[: max(1, int(args.n or 3))]
         for idx, strat in enumerate(strats, 1):
             candidates.append((f"cand-{idx:02d}", m, strat))
@@ -3475,6 +4235,7 @@ def cmd_race(args: argparse.Namespace) -> int:
             "- Do NOT spend turns running prolonged exploratory micro-benchmarks before writing your edit.\n"
             "- Keep the diff focused and clean.\n"
             + (f"- Run `{args.verify_cmd}` at most ONCE to confirm your edit passes, then finish immediately.\n" if args.verify_cmd else "")
+            + slice_block
         )
         digest = hashlib.sha256(f"{cid}:{idx}:{model_str}:{strat}".encode("utf-8")).hexdigest()[:8]
         jid = sanitize_id(f"{label}-{digest}", 64)
@@ -3564,6 +4325,10 @@ def cmd_race(args: argparse.Namespace) -> int:
         artifact_dir=str(art_dir),
         allow_any_model=allow_any,
         quiet=bool(getattr(args, "quiet", False)),
+        streaming_grace=getattr(args, "streaming_grace", None),
+        timeout_fallback_model=getattr(args, "timeout_fallback_model", "auto"),
+        no_smart_fast=bool(getattr(args, "no_smart_fast", False)),
+        wake=bool(getattr(args, "wake", False)),
         suppress_stdout=True,
     )
     cmd_run(run_ns)
@@ -3649,14 +4414,17 @@ def cmd_council(args: argparse.Namespace) -> int:
         print(json.dumps({"ok": False, "error": "--prompt or --prompt-file is required for `council`"}))
         return 1
 
+    auto_slice = bool(getattr(args, "auto_slice", False))
+    smart_fast = not bool(getattr(args, "no_smart_fast", False))
+    slice_max_bytes = min(15200, max(2048, int(getattr(args, "slice_max_kb", 14) or 14) * 1024))
     max_file_bytes = max(1024, int((args.max_file_kb or 64) * 1024))
     inlined_blocks: list[str] = []
-    for pattern in (args.files or []):
-        p_obj = Path(pattern)
-        matches = sorted(Path(p_obj.anchor).glob(str(p_obj.relative_to(p_obj.anchor)))) if p_obj.is_absolute() else sorted(cwd.glob(pattern))
-        for m in matches:
-            if not m.is_file():
-                continue
+    matched_files = _discover_target_files(cwd, prompt_base, explicit_files=getattr(args, "files", None), limit=8) if (auto_slice or getattr(args, "files", None)) else []
+    if auto_slice and matched_files:
+        pack_res = build_auto_slice_pack(cwd, matched_files, query=prompt_base, max_bytes=slice_max_bytes)
+        inlined_blocks.append(pack_res["pack"])
+    else:
+        for m in matched_files:
             raw_bytes = m.read_bytes()
             body = raw_bytes[:max_file_bytes].decode("utf-8", errors="replace")
             if len(raw_bytes) > max_file_bytes:
@@ -3669,7 +4437,7 @@ def cmd_council(args: argparse.Namespace) -> int:
 
     full_prompt = prompt_base + ("\n\n" + "\n\n".join(inlined_blocks) if inlined_blocks else "")
     raw_models = [m.strip() for m in str(args.models or "grok-4.7-medium,grok-4.7-high,grok-4.7-xhigh").split(",") if m.strip()]
-    panel_models = [resolve_fleet_model(m, allow_any_model=True) for m in raw_models]
+    panel_models = [_smart_model_for_files(resolve_fleet_model(m, allow_any_model=True), matched_files, smart_fast=smart_fast)[0] for m in raw_models]
     judge_model = resolve_fleet_model(args.judge_model or "high", allow_any_model=True)
     preset_name = args.preset or "synthesis"
     preset_cfg = FLEET_PRESETS.get(preset_name, {})
@@ -3764,6 +4532,8 @@ def cmd_council(args: argparse.Namespace) -> int:
         artifact_dir=str(art_dir),
         allow_any_model=True,
         quiet=bool(getattr(args, "quiet", False)),
+        timeout_fallback_model=getattr(args, "timeout_fallback_model", "auto"),
+        no_smart_fast=not smart_fast,
         suppress_stdout=True,
     )
     rc_panel = cmd_run(panel_ns)
@@ -3953,13 +4723,23 @@ class _SafeFormatDict(dict):
 
 
 def cmd_pipeline(args: argparse.Namespace) -> int:
-    spec_path = Path(args.spec).resolve()
-    if not spec_path.is_file():
-        print(json.dumps({"ok": False, "error": f"pipeline spec not found: {spec_path}"}))
+    base_hint = Path(args.cwd).resolve() if getattr(args, "cwd", None) else Path.cwd()
+    spec_path = _resolve_pipeline_spec(str(args.spec), cwd=base_hint)
+    if not spec_path or not spec_path.is_file():
+        print(json.dumps({"ok": False, "error": f"pipeline spec not found: {args.spec}"}))
         return 1
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     pid = sanitize_id(args.campaign or spec.get("id") or spec_path.stem, 48)
     base_cwd = Path(args.cwd or spec.get("cwd") or spec_path.parent).resolve()
+
+    spec_sd = spec.get("state_dir")
+    if not getattr(args, "state_dir", None) and spec_sd:
+        sd_exp = Path(os.path.expandvars(str(spec_sd))).expanduser()
+        if not args.db_path:
+            args.db_path = str(sd_exp / "fleet.db")
+        if not args.artifact_dir:
+            args.artifact_dir = str(sd_exp / "artifacts")
+
     db_path = Path(args.db_path or spec.get("db_path") or default_db_path())
     art_dir = Path(args.artifact_dir or spec.get("artifact_dir") or default_artifact_dir())
     pipe_dir = art_dir / "pipelines" / pid
@@ -3967,6 +4747,17 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
     if not isinstance(stages, list) or not stages:
         print(json.dumps({"ok": False, "error": "pipeline spec requires non-empty 'stages' list"}))
         return 1
+
+    wake_cfg = dict(spec.get("wake_hooks") or {})
+    if getattr(args, "no_wake", False):
+        wake_cfg["enabled"] = False
+    elif getattr(args, "wake", False):
+        wake_cfg["enabled"] = True
+    wake_enabled = _parse_bool(wake_cfg.get("enabled"), False) or os.environ.get("WM_GROK_WAKE", "") == "1"
+    wake_on_stage = wake_enabled and _parse_bool(wake_cfg.get("on_stage"), True)
+    wake_on_campaign = wake_enabled and _parse_bool(wake_cfg.get("on_campaign"), True)
+    default_tfm = getattr(args, "timeout_fallback_model", None) or spec.get("timeout_fallback_model") or "auto"
+    default_auto_slice = bool(getattr(args, "auto_slice", False)) or _parse_bool(spec.get("auto_slice"), False)
 
     if args.dry_run:
         plan = [
@@ -4140,6 +4931,11 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
                 max_tool_calls=st.get("max_tool_calls"),
                 max_usd=float(st.get("max_usd", max_usd_default) or 0.0),
                 retry_wall_timeouts=_parse_bool(st.get("retry_wall_timeouts"), False),
+                timeout_fallback_model=st.get("timeout_fallback_model", default_tfm),
+                auto_slice=_parse_bool(st.get("auto_slice"), default_auto_slice),
+                slice_max_kb=int(st.get("slice_max_kb", 14)),
+                no_smart_fast=_parse_bool(st.get("no_smart_fast"), False),
+                wake=False,
                 checkpoint_path=str(stage_ckpt),
                 checkpoint_jsonl=None,
                 retry_failed=bool(args.retry_failed),
@@ -4164,18 +4960,26 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
             next_jsonl.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in flat_items) + ("\n" if flat_items else ""), encoding="utf-8")
             prev_jsonl = next_jsonl
             prev_json = stage_out
-            stage_reports.append(
-                {
-                    "stage": sname,
-                    "type": stype,
-                    "campaign_id": scid,
-                    "ok": rc_s == 0,
-                    "items_emitted": len(flat_items),
-                    "out": str(stage_out),
-                    "items_jsonl": str(next_jsonl),
-                    "summary": s_data.get("summary"),
-                }
-            )
+            st_rep: dict[str, Any] = {
+                "stage": sname,
+                "type": stype,
+                "campaign_id": scid,
+                "ok": rc_s == 0,
+                "items_emitted": len(flat_items),
+                "out": str(stage_out),
+                "items_jsonl": str(next_jsonl),
+                "summary": s_data.get("summary"),
+            }
+            if wake_on_stage:
+                st_rep["wake"] = _emit_fleet_wake_hooks(
+                    event_kind="stage",
+                    campaign_id=pid,
+                    ok=(rc_s == 0),
+                    stage_name=sname,
+                    wake_cfg=wake_cfg,
+                    summary=s_data.get("summary"),
+                )
+            stage_reports.append(st_rep)
             if rc_s != 0 and not st.get("continue_on_error"):
                 overall_ok = False
                 break
@@ -4183,12 +4987,16 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
         elif stype == "race":
             stage_out = sdir / "race_out.json"
             stage_md = sdir / "race_report.md"
+            r_prompt = str(st.get("prompt") or "")
+            if _parse_bool(st.get("from_prev"), False) and prev_jsonl and prev_jsonl.is_file():
+                r_prompt = (r_prompt + "\n\n" if r_prompt else "") + prev_jsonl.read_text(encoding="utf-8")[:30000]
             race_ns = argparse.Namespace(
                 cmd="race",
                 campaign=scid,
                 cwd=scwd,
-                prompt=st.get("prompt"),
+                prompt=r_prompt,
                 prompt_file=st.get("prompt_file"),
+                files=st.get("files"),
                 model=st.get("model"),
                 models=",".join(st["models"]) if isinstance(st.get("models"), list) else st.get("models"),
                 strategies=st.get("strategies"),
@@ -4214,6 +5022,11 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
                 max_tool_calls=st.get("max_tool_calls"),
                 max_usd=float(st.get("max_usd", max_usd_default) or 0.0),
                 retry_wall_timeouts=False,
+                timeout_fallback_model=st.get("timeout_fallback_model", default_tfm),
+                auto_slice=_parse_bool(st.get("auto_slice"), default_auto_slice),
+                slice_max_kb=int(st.get("slice_max_kb", 14)),
+                no_smart_fast=_parse_bool(st.get("no_smart_fast"), False),
+                wake=False,
                 checkpoint_path=None,
                 checkpoint_jsonl=None,
                 retry_failed=bool(args.retry_failed),
@@ -4232,7 +5045,17 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
                 sys.stdout = old_stdout
             s_data = json.loads(stage_out.read_text(encoding="utf-8")) if stage_out.is_file() else {"ok": False}
             prev_json = stage_out
-            stage_reports.append({"stage": sname, "type": "race", "campaign_id": scid, "ok": rc_s == 0, "winner": s_data.get("winner"), "out": str(stage_out)})
+            st_rep = {"stage": sname, "type": "race", "campaign_id": scid, "ok": rc_s == 0, "winner": s_data.get("winner"), "out": str(stage_out), "summary": s_data.get("summary")}
+            if wake_on_stage:
+                st_rep["wake"] = _emit_fleet_wake_hooks(
+                    event_kind="stage",
+                    campaign_id=pid,
+                    ok=(rc_s == 0),
+                    stage_name=sname,
+                    wake_cfg=wake_cfg,
+                    summary=s_data.get("summary"),
+                )
+            stage_reports.append(st_rep)
             if rc_s != 0 and not st.get("continue_on_error"):
                 overall_ok = False
                 break
@@ -4273,6 +5096,11 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
                 max_tool_calls=st.get("max_tool_calls"),
                 max_usd=float(st.get("max_usd", max_usd_default) or 0.0),
                 retry_wall_timeouts=False,
+                timeout_fallback_model=st.get("timeout_fallback_model", default_tfm),
+                auto_slice=_parse_bool(st.get("auto_slice"), default_auto_slice),
+                slice_max_kb=int(st.get("slice_max_kb", 14)),
+                no_smart_fast=_parse_bool(st.get("no_smart_fast"), False),
+                wake=False,
                 checkpoint_path=None,
                 checkpoint_jsonl=None,
                 retry_failed=bool(args.retry_failed),
@@ -4291,7 +5119,17 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
                 sys.stdout = old_stdout
             s_data = json.loads(stage_out.read_text(encoding="utf-8")) if stage_out.is_file() else {"ok": False}
             prev_json = stage_out
-            stage_reports.append({"stage": sname, "type": "council", "campaign_id": scid, "ok": rc_s == 0, "out": str(stage_out), "summary": s_data.get("summary")})
+            st_rep = {"stage": sname, "type": "council", "campaign_id": scid, "ok": rc_s == 0, "out": str(stage_out), "summary": s_data.get("summary")}
+            if wake_on_stage:
+                st_rep["wake"] = _emit_fleet_wake_hooks(
+                    event_kind="stage",
+                    campaign_id=pid,
+                    ok=(rc_s == 0),
+                    stage_name=sname,
+                    wake_cfg=wake_cfg,
+                    summary=s_data.get("summary"),
+                )
+            stage_reports.append(st_rep)
             if rc_s != 0 and not st.get("continue_on_error"):
                 overall_ok = False
                 break
@@ -4304,7 +5142,7 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
         sum(float((sr.get("summary") or {}).get("est_actual_usd") or 0.0) for sr in stage_reports),
         6,
     )
-    pipe_summary = {
+    pipe_summary: dict[str, Any] = {
         "ok": overall_ok,
         "pipeline_id": pid,
         "spec": str(spec_path),
@@ -4314,6 +5152,14 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
         "final_items_jsonl": str(prev_jsonl) if prev_jsonl else None,
         "final_json": str(prev_json) if prev_json else None,
     }
+    if wake_on_campaign:
+        pipe_summary["wake"] = _emit_fleet_wake_hooks(
+            event_kind="campaign",
+            campaign_id=pid,
+            ok=overall_ok,
+            wake_cfg=wake_cfg,
+            summary={"total_est_usd": total_usd},
+        )
     summary_file = pipe_dir / "pipeline_summary.json"
     summary_file.write_text(json.dumps(pipe_summary, indent=2, ensure_ascii=False), encoding="utf-8")
     if args.out:
@@ -4343,21 +5189,25 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument(
         "--timeout-fallback-model",
-        default=None,
-        help="On wall timeout, retry on a faster model ('auto' steps down tier ladder, or explicit model/tier like 'low')",
+        default="auto",
+        help="On wall timeout, retry on a faster non-Claude model ('auto' default steps down grok-4.7-high->high-fast->medium-fast->low; 'none' disables)",
     )
+    p.add_argument("--auto-slice", action="store_true", help="Build <15KB surgical wm-codegraph/slice context packs instead of scanning whole repos")
+    p.add_argument("--slice-max-kb", type=int, default=14, help="Max KiB for --auto-slice prompt pack (default 14, capped <15KB)")
+    p.add_argument("--no-smart-fast", action="store_true", help="Disable automatic grok-4.7-high -> grok-4.7-high-fast promotion on >1000L files")
+    p.add_argument("--wake", action="store_true", help="Emit wm-ganying + wm-sangha-dispatch wake hooks on campaign completion")
     p.add_argument("--max-retries", type=int, default=2)
     p.add_argument("--min-free-ram-mb", type=float, default=1500.0)
     p.add_argument("--min-free-root-gb", type=float, default=8.0)
     p.add_argument("--empty-cwd", action="store_true", help="Run ask/plan jobs in isolated empty cwd + --workspace")
     p.add_argument("--no-tools-guard", action="store_true", help="Prepend single-turn NO_TOOLS banner on ask prompts")
     p.add_argument("--max-tool-calls", type=int, default=None, help="Kill worker immediately if tool_calls exceeds N (-1 disables)")
-    p.add_argument("--max-usd", type=float, default=0.0, help="Halt spawning remaining workers once est_standard_usd reaches cap")
+    p.add_argument("--max-usd", type=float, default=0.0, help="Halt spawning remaining workers once est_actual_usd reaches cap")
     p.add_argument("--retry-wall-timeouts", action="store_true", help="Retry jobs that hit wall timeout (disabled by default)")
     p.add_argument("--checkpoint-path", default=None, help="Atomic JSON export snapshot updated after each completed job")
     p.add_argument("--checkpoint-jsonl", default=None, help="Append-only fsynced JSONL log of completed jobs")
     p.add_argument("--retry-failed", action="store_true", help="Reset failed jobs back to pending before running")
-    p.add_argument("--allow-any-model", action="store_true", help="Allow any valid cursor-agent model ID (composer, codex, claude, etc.)")
+    p.add_argument("--allow-any-model", action="store_true", help="Allow approved non-Claude cursor-agent model IDs (composer-2.5, codex, etc.)")
     p.add_argument("--quiet", action="store_true", help="Suppress per-job stderr progress lines")
     p.add_argument("--cursor-bin", default=None)
     p.add_argument("--state-dir", default=None, help="Shorthand directory for fleet.db, artifacts/, and <campaign>_checkpoint.json")
@@ -4382,6 +5232,7 @@ def build_parser() -> argparse.ArgumentParser:
     ask_p = sub.add_parser("ask", help="Zero-manifest one-shot parallel fan-out for inline prompts")
     ask_p.add_argument("prompts", nargs="*", help="One or more inline prompt strings")
     ask_p.add_argument("--prompt-file", default=None)
+    ask_p.add_argument("--files", action="append", default=None, help="Optional files for --auto-slice / >1000L smart-fast check")
     ask_p.add_argument("--campaign", default=None)
     ask_p.add_argument("--action", choices=["ask", "plan", "worktree"], default=None)
     ask_p.add_argument("--model", default=None)
@@ -4432,6 +5283,7 @@ def build_parser() -> argparse.ArgumentParser:
     race_p = sub.add_parser("race", help="Best-of-N parallel isolated worktree tournament with deterministic ranking")
     race_p.add_argument("--prompt", default=None, help="Shared objective for all competing worktree candidates")
     race_p.add_argument("--prompt-file", default=None)
+    race_p.add_argument("--files", action="append", default=None, help="Optional files for --auto-slice / >1000L smart-fast check")
     race_p.add_argument("--cwd", default=None, help="Target git repo directory (default: cwd)")
     race_p.add_argument("--n", type=int, default=3, help="Number of competing worktrees (when --strategies/--models not set)")
     race_p.add_argument("--strategies", action="append", default=None, help="Strategy lens for a candidate (repeatable)")
@@ -4453,7 +5305,7 @@ def build_parser() -> argparse.ArgumentParser:
     cn_p.add_argument("--prompt-file", default=None)
     cn_p.add_argument("--files", action="append", default=None, help="Files to inline into the shared council brief")
     cn_p.add_argument("--max-file-kb", type=int, default=64)
-    cn_p.add_argument("--models", default="grok-4.7-medium,grok-4.7-high,grok-4.7-xhigh", help="Comma-separated panelist models")
+    cn_p.add_argument("--models", default="grok-4.7-medium,grok-4.7-high,grok-4.7-xhigh", help="Comma-separated non-Claude panelist models")
     cn_p.add_argument("--judge-model", default="high", help="Model for blind consensus judge (default: high)")
     cn_p.add_argument("--judge-instruction", default=None, help="Override default consensus/unique/contradictions judge rubric")
     cn_p.add_argument("--no-judge", action="store_true", help="Skip judge synthesis and return raw blind panelist outputs")
@@ -4468,10 +5320,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_run_flags(cn_p)
 
     pipe_p = sub.add_parser("pipeline", help="Run a declarative multi-stage funnel (map -> filter -> audit/patch/race/council)")
-    pipe_p.add_argument("spec", help="Path to JSON pipeline specification")
+    pipe_p.add_argument("spec", help="Path or template name (e.g. scout_to_patch.json) for JSON pipeline specification")
     pipe_p.add_argument("--campaign", default=None, help="Override pipeline ID")
     pipe_p.add_argument("--cwd", default=None, help="Override base workspace directory")
     pipe_p.add_argument("--max-usd", type=float, default=0.0, help="Override per-stage USD budget cap")
+    pipe_p.add_argument("--timeout-fallback-model", default=None, help="Override stage timeout fallback model (default: auto)")
+    pipe_p.add_argument("--auto-slice", action="store_true", help="Enable <15KB --auto-slice across stages")
+    pipe_p.add_argument("--wake", action="store_true", help="Force-enable wm-ganying + wm-sangha-dispatch wake hooks")
+    pipe_p.add_argument("--no-wake", action="store_true", help="Disable stage/campaign wake hooks")
     pipe_p.add_argument("--retry-failed", action="store_true")
     pipe_p.add_argument("--allow-any-model", action="store_true")
     pipe_p.add_argument("--quiet", action="store_true")

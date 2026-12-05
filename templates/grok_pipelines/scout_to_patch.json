@@ -1,0 +1,43 @@
+{
+  "id": "scout-to-patch",
+  "description": "Reusable Grok/Composer 2-stage pipeline: low-cost Grok scout (--auto-slice) -> high-fast isolated worktree patch",
+  "cwd": ".",
+  "state_dir": "${WM_GROK_STATE_DIR}",
+  "auto_slice": true,
+  "timeout_fallback_model": "auto",
+  "max_usd": 2.5,
+  "wake_hooks": {
+    "enabled": true,
+    "on_stage": true,
+    "on_campaign": true,
+    "wm_job_wake": true,
+    "fire_subscriptions": true
+  },
+  "stages": [
+    {
+      "name": "scout",
+      "type": "map",
+      "preset": "synthesis",
+      "model": "grok-4.7-medium-fast",
+      "auto_slice": true,
+      "batch_size": 4,
+      "max_tool_calls": 0,
+      "parse_json": true,
+      "files": ["**/*.py"],
+      "instruction": "Scout the sliced files for concrete defects, edge cases, or requested target changes. Return ONLY a JSON array: [{\"id\": \"<file>:<symbol>\", \"file\": \"...\", \"priority\": 1, \"summary\": \"...\", \"fix_plan\": \"...\"}]."
+    },
+    {
+      "name": "patch",
+      "type": "patch",
+      "preset": "patch",
+      "model": "grok-4.7-high-fast",
+      "from_prev": true,
+      "auto_slice": true,
+      "confined": true,
+      "batch_size": 1,
+      "max_tool_calls": 40,
+      "timeout_fallback_model": "auto",
+      "prompt_template": "Apply the minimal surgical patch for `{id}` in `{file}`: {summary}. Plan: {fix_plan}. Verify tests pass cleanly."
+    }
+  ]
+}

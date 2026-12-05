@@ -661,6 +661,7 @@ def test_wall_timeout_non_retryable_by_default(tmp_path):
         [
             sys.executable, "-B", str(FLEET_BIN), "run", "--campaign", "c_wall",
             "--wall-timeout", "1", "--stall-timeout", "10", "--max-retries", "2",
+            "--timeout-fallback-model", "none",
             "--db-path", str(db_path), "--artifact-dir", str(art_dir),
         ],
         env=env, capture_output=True, text=True,
@@ -1042,7 +1043,7 @@ def test_council_blind_multi_model_and_judge(tmp_path):
             "--campaign", "c_council_test",
             "--cwd", str(tmp_path),
             "--files", "auth.py",
-            "--models", "grok-4.7-high,composer-2.5,claude-sonnet-5-thinking-high",
+            "--models", "grok-4.7-high,composer-2.5,grok-4.7-high-fast",
             "--judge-model", "grok-4.7-high",
             "--prompt", "Review auth.py for timing attacks",
             "--parse-json",
@@ -1060,7 +1061,7 @@ def test_council_blind_multi_model_and_judge(tmp_path):
     assert {r["model"] for r in full["panelists"]} == {
         "grok-4.7-high",
         "composer-2.5",
-        "claude-sonnet-5-thinking-high",
+        "grok-4.7-high-fast",
     }
     assert full["judge"]["parsed"]["consensus"] is True
     assert full["judge"]["parsed"]["panelists_seen"] == 3
@@ -1238,6 +1239,7 @@ def test_retry_subcommand_and_run_model_override(tmp_path):
         [
             sys.executable, "-B", str(FLEET_BIN), "run", "--campaign", "c_ret",
             "--wall-timeout", "1", "--streaming-grace", "0", "--stall-timeout", "10",
+            "--timeout-fallback-model", "none",
             "--state-dir", str(state_dir),
         ],
         env=env, capture_output=True, text=True,
@@ -1388,3 +1390,198 @@ def test_swarm_openssl_ed25519_sign_verify_roundtrip():
     pub.verify(sig, b"payload")
     with pytest.raises(ValueError):
         pub.verify(sig, b"tampered")
+
+
+def test_strict_no_claude_policy_and_templates():
+    mod = _load_fleet_mod()
+    for bad in ("claude-opus", "claude-sonnet-5-thinking-high", "claude-3.7-sonnet"):
+        with pytest.raises(ValueError, match="Strict No-Claude"):
+            mod.resolve_fleet_model(bad, allow_any_model=True)
+        assert mod.step_down_timeout_model("grok-4.7-high", bad, allow_any_model=True) is None
+
+    # No preset or shipped pipeline template may reference any claude model
+    assert "claude" not in json.dumps(mod.FLEET_PRESETS).lower()
+    tmpl_dir = REPO_ROOT / "templates" / "grok_pipelines"
+    for name in ("scout_to_patch.json", "violet_recon_funnel.json", "estate_council.json"):
+        p = tmpl_dir / name
+        assert p.is_file(), f"missing shipped template {p}"
+        raw = p.read_text(encoding="utf-8")
+        assert "claude" not in raw.lower()
+        spec = json.loads(raw)
+        assert spec.get("wake_hooks", {}).get("enabled") is True
+        assert mod._resolve_pipeline_spec(name) == p.resolve()
+
+
+def test_auto_slice_under_15kb_and_smart_high_fast(tmp_path):
+    mod = _load_fleet_mod()
+    stub = _make_stub_cursor(tmp_path / "stub_cursor", tmp_path / "stub_state")
+    big_py = tmp_path / "big_module.py"
+    lines = [f"def helper_{i}(x):\n    return x + {i}\n" for i in range(600)]
+    lines.insert(400, "def target_verify_domain(val):\n    return val * 42\n")
+    big_py.write_text("\n".join(lines), encoding="utf-8")
+    assert mod._count_file_lines(big_py) > 1000
+
+    pack = mod.build_auto_slice_pack(
+        tmp_path,
+        [big_py],
+        query="Fix target_verify_domain edge case",
+    )
+    assert pack["bytes"] < 15 * 1024
+    assert "target_verify_domain" in pack["pack"]
+    assert pack["max_line_count"] > 1000
+
+    state_dir = tmp_path / "state"
+    env = os.environ.copy()
+    env["WM_CURSOR_AGENT_BIN"] = str(stub)
+    p = subprocess.run(
+        [
+            sys.executable, "-B", str(FLEET_BIN), "map",
+            "--campaign", "c_autoslice",
+            "--preset", "audit",
+            "--cwd", str(tmp_path),
+            "--files", "big_module.py",
+            "--auto-slice",
+            "--instruction", "Inspect target_verify_domain",
+            "--state-dir", str(state_dir),
+        ],
+        check=True, env=env, capture_output=True, text=True,
+    )
+    out = json.loads(p.stdout)
+    assert out["ok"] is True
+    assert out["results"][0]["model"] == "grok-4.7-high-fast"
+
+
+def test_default_timeout_fallback_auto_without_flag(tmp_path):
+    mod = _load_fleet_mod()
+    stub = _make_stub_cursor(tmp_path / "stub_cursor", tmp_path / "stub_state")
+    state_dir = tmp_path / "state"
+    manifest = tmp_path / "m.jsonl"
+    manifest.write_text(
+        json.dumps({"id": "fb_def", "name": "fb_def", "stage": "s", "action": "ask", "model": "high", "cwd": str(tmp_path), "prompt": "SLOW_HIGH_ONLY default auto"}) + "\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["WM_CURSOR_AGENT_BIN"] = str(stub)
+    subprocess.run(
+        [sys.executable, "-B", str(FLEET_BIN), "enqueue", "--campaign", "c_fb_def", "--manifest", str(manifest), "--state-dir", str(state_dir)],
+        check=True, env=env, capture_output=True, text=True,
+    )
+    p_run = subprocess.run(
+        [
+            sys.executable, "-B", str(FLEET_BIN), "run", "--campaign", "c_fb_def",
+            "--wall-timeout", "1", "--streaming-grace", "0", "--stall-timeout", "10",
+            "--max-retries", "2", "--state-dir", str(state_dir),
+        ],
+        check=True, env=env, capture_output=True, text=True,
+    )
+    res = json.loads(p_run.stdout)
+    assert res["ok"] is True
+    assert res["total_attempts"] == 2
+    j = mod.FleetStore(state_dir / "fleet.db").export_campaign("c_fb_def")["jobs"][0]
+    assert j["resolved_model"] == "grok-4.7-high-fast"
+
+
+def test_streamed_partial_and_retry_telemetry_accounting(tmp_path):
+    mod = _load_fleet_mod()
+    stub = tmp_path / "partial_stub"
+    stub.write_text(
+        '''#!/usr/bin/env python3
+import json, sys, time
+args = sys.argv[1:]
+if args == ["--version"]: print("stub"); sys.exit(0)
+if args == ["status"]: print("ok"); sys.exit(0)
+model = "grok-4.7-high"
+for i, a in enumerate(args):
+    if a == "--model" and i + 1 < len(args): model = args[i + 1]
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "s1", "model": model}), flush=True)
+print(json.dumps({"type": "thinking", "subtype": "delta", "text": "a" * 80}), flush=True)
+print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "partial " * 10}]}}), flush=True)
+if model == "grok-4.7-high":
+    time.sleep(3)
+    sys.exit(0)
+print(json.dumps({
+    "type": "result", "subtype": "success", "is_error": False, "result": "ok", "session_id": "s1",
+    "usage": {"inputTokens": 1000, "cacheReadTokens": 0, "cacheWriteTokens": 0, "outputTokens": 500, "reasoningTokens": 100},
+}), flush=True)
+''',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    state_dir = tmp_path / "state"
+    manifest = tmp_path / "m.jsonl"
+    manifest.write_text(
+        json.dumps({"id": "pt1", "name": "pt1", "stage": "s", "action": "ask", "model": "high", "cwd": str(tmp_path), "prompt": "P" * 400}) + "\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["WM_CURSOR_AGENT_BIN"] = str(stub)
+    subprocess.run(
+        [sys.executable, "-B", str(FLEET_BIN), "enqueue", "--campaign", "c_tel", "--manifest", str(manifest), "--state-dir", str(state_dir)],
+        check=True, env=env, capture_output=True, text=True,
+    )
+    p_run = subprocess.run(
+        [
+            sys.executable, "-B", str(FLEET_BIN), "run", "--campaign", "c_tel",
+            "--wall-timeout", "1", "--streaming-grace", "0", "--stall-timeout", "10",
+            "--max-retries", "2", "--state-dir", str(state_dir),
+        ],
+        check=True, env=env, capture_output=True, text=True,
+    )
+    summary = json.loads(p_run.stdout)
+    assert summary["ok"] is True
+    assert summary["total_attempts"] == 2
+    assert summary["telemetry_estimated_jobs"] == 1
+    # Attempt 1 partial estimated tokens + Attempt 2 (1000 in, 500 out)
+    assert summary["tokens"]["input"] > 1000
+    assert summary["tokens"]["output"] > 500
+    assert summary["tokens"]["reasoning"] > 100
+    assert summary["est_actual_usd"] > summary["est_standard_usd"]
+    assert summary["est_cursor_quota_pct"] == round(summary["est_actual_usd"] / mod.CURSOR_USD_PER_1PCT, 2)
+
+
+def test_shipped_pipeline_dry_run_and_wake_hooks(tmp_path):
+    stub = _make_stub_cursor(tmp_path / "stub_cursor", tmp_path / "stub_state")
+    hook_log = tmp_path / "hooks.log"
+    fake_gy = tmp_path / "wm-ganying"
+    fake_gy.write_text(
+        f"#!/usr/bin/env python3\nimport sys\nopen({str(hook_log)!r}, 'a').write('GY:' + ' '.join(sys.argv[1:]) + '\\n')\n",
+        encoding="utf-8",
+    )
+    fake_gy.chmod(0o755)
+    fake_disp = tmp_path / "wm-sangha-dispatch"
+    fake_disp.write_text(
+        f"#!/usr/bin/env python3\nimport sys\nopen({str(hook_log)!r}, 'a').write('DISP:' + ' '.join(sys.argv[1:]) + '\\n')\n",
+        encoding="utf-8",
+    )
+    fake_disp.chmod(0o755)
+
+    env = os.environ.copy()
+    env["WM_CURSOR_AGENT_BIN"] = str(stub)
+    env["WM_GANYING_BIN"] = str(fake_gy)
+    env["WM_SANGHA_DISPATCH_BIN"] = str(fake_disp)
+
+    for tmpl in ("scout_to_patch.json", "violet_recon_funnel.json", "estate_council.json"):
+        pd = subprocess.run(
+            [sys.executable, "-B", str(FLEET_BIN), "pipeline", tmpl, "--dry-run", "--cwd", str(tmp_path)],
+            check=True, env=env, capture_output=True, text=True,
+        )
+        assert json.loads(pd.stdout)["ok"] is True
+
+    (tmp_path / "note.md").write_text("# Estate Draft\nKey claim.\n", encoding="utf-8")
+    state_dir = tmp_path / "pipe_state"
+    pr = subprocess.run(
+        [
+            sys.executable, "-B", str(FLEET_BIN), "pipeline", "estate_council.json",
+            "--cwd", str(tmp_path), "--state-dir", str(state_dir), "--wake",
+        ],
+        check=True, env=env, capture_output=True, text=True,
+    )
+    res = json.loads(pr.stdout)
+    assert res["ok"] is True
+    assert res["wake"]["ganying_ok"] is True
+    assert res["wake"]["dispatch_ok"] is True
+    hooks_txt = hook_log.read_text(encoding="utf-8")
+    assert "GY:emit --topic grok_fleet.stage_done" in hooks_txt
+    assert "GY:emit --topic job.done" in hooks_txt
+    assert "DISP:fire-subscriptions --event job:done:" in hooks_txt
+

@@ -1,0 +1,52 @@
+{
+  "id": "violet-recon-funnel",
+  "description": "Reusable Grok/Composer read-only defensive security funnel: Grok low/med-fast map scouts -> deterministic filter -> Grok/Composer council",
+  "cwd": ".",
+  "state_dir": "${WM_GROK_STATE_DIR}",
+  "auto_slice": true,
+  "timeout_fallback_model": "auto",
+  "max_usd": 3.0,
+  "wake_hooks": {
+    "enabled": true,
+    "on_stage": true,
+    "on_campaign": true,
+    "wm_job_wake": true,
+    "fire_subscriptions": true
+  },
+  "stages": [
+    {
+      "name": "recon-scouts",
+      "type": "map",
+      "preset": "synthesis",
+      "model": "grok-4.7-low",
+      "auto_slice": true,
+      "batch_size": 4,
+      "max_tool_calls": 0,
+      "parse_json": true,
+      "files": ["**/*.py", "**/*.ts", "**/*.rs", "**/*.md"],
+      "instruction": "Read-only defensive static audit ONLY (NO exploit generation, NO external requests). Identify concrete defensive weaknesses and remediation notes. Return ONLY a JSON array: [{\"id\": \"<target>:<symbol>\", \"file\": \"...\", \"severity\": \"HIGH|MED|LOW\", \"score\": 0.0, \"summary\": \"...\", \"remediation\": \"...\"}]."
+    },
+    {
+      "name": "signal-gate",
+      "type": "filter",
+      "where": {
+        "all": [
+          {"field": "score", "gte": 0.6},
+          {"field": "severity", "in": ["HIGH", "MED"]}
+        ]
+      },
+      "limit": 16,
+      "continue_on_empty": true
+    },
+    {
+      "name": "defensive-council",
+      "type": "council",
+      "preset": "synthesis",
+      "from_prev": true,
+      "models": ["grok-4.7-high-fast", "composer-2.5", "grok-4.7-high"],
+      "judge_model": "grok-4.7-high",
+      "timeout_fallback_model": "auto",
+      "prompt": "Synthesize read-only static weakness dossiers and defensive remediation guidance from the filtered findings below. Strictly defensive only; zero weaponized exploit payloads."
+    }
+  ]
+}

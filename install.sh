@@ -83,6 +83,10 @@ if [ "$CURSOR_FLEET_ONLY" -eq 1 ]; then
         install_bin "${KIT_DIR}/bin/${tool}" "${LOCAL_BIN}/${tool}"
     done
     ln -sf "${LOCAL_BIN}/wm-grok-fleet" "${LOCAL_BIN}/cursor-fleet"
+    if [ -d "${KIT_DIR}/templates/grok_pipelines" ]; then
+        mkdir -p "${HOME}/.local/share/whitemagic/templates/grok_pipelines"
+        cp -f "${KIT_DIR}/templates/grok_pipelines/"*.json "${HOME}/.local/share/whitemagic/templates/grok_pipelines/"
+    fi
     echo "Installed: wm-grok-fleet (alias: cursor-fleet), wm-grok-swarm, wm-grok-mcp -> ${LOCAL_BIN}"
     if [ "$WIRE_CURSOR_MCP" -eq 1 ]; then
         python3 - <<'PY'
@@ -464,6 +468,10 @@ for tool in wm-sim agy-bench agy-mode agy-token-audit wm-local-digest wm-dream w
 done
 if [ -f "${LOCAL_BIN}/wm-grok-fleet" ]; then
     ln -sf "${LOCAL_BIN}/wm-grok-fleet" "${LOCAL_BIN}/cursor-fleet"
+fi
+if [ -d "${KIT_DIR}/templates/grok_pipelines" ]; then
+    mkdir -p "${HOME}/.local/share/whitemagic/templates/grok_pipelines"
+    cp -f "${KIT_DIR}/templates/grok_pipelines/"*.json "${HOME}/.local/share/whitemagic/templates/grok_pipelines/"
 fi
 cp "${KIT_DIR}/models/manifest.json" "${MODELS_DIR}/manifest.json"
 
