@@ -170,6 +170,7 @@ def _write_vitals(
     recommended_action: str,
     now: float,
     last_ts_epoch: float | None,
+    valve: dict | None = None,
 ) -> None:
     raw_conv = str(payload.get("conversationId") or "default")
     san = _CONV_ID_SANITIZE_RE.sub("", raw_conv)[:20] or "default"
@@ -211,6 +212,8 @@ def _write_vitals(
         "uncached_session": int(stats.get("session_uncached") or 0),
         "recommended_action": recommended_action,
         "crystal_path": str(crystal_path) if crystal_path.is_file() else "",
+        "valve_stage": str((valve or {}).get("stage") or ""),
+        "valve_reason": str((valve or {}).get("reason") or ""),
     }
     _write_json_atomic(cache_dir / f"vitals_{san}.json", vitals)
     _write_json_atomic(cache_dir / "vitals.json", vitals)
@@ -561,6 +564,569 @@ def _maybe_auto_crystal(payload: dict, stats: dict, now: float, host: str = "agy
     subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=1.5)
 
 
+# ── Lakshmi Quiescent Auto-Waterfall Valve (3-stage) ───────────────────────────────
+# Stage 1 AMBER  (>= 85k):  $0 local shadow crystal (detached, debounced)
+# Stage 2 ORANGE (>= 105k Hydrogen / >= 95k Neon): quiescent self-rollover via wm-sangha-dispatch
+# Stage 3 RED    (>= 165k): advisory cliff shield lives in pre_tool_guard.py / sangha_hook.py
+VALVE_AMBER_TOK = 85_000
+VALVE_ORANGE_TOK = 105_000
+VALVE_NEON_ORANGE_TOK = 95_000
+VALVE_RED_TOK = 165_000
+VALVE_SHADOW_DEBOUNCE_SECS = 300
+VALVE_SHADOW_DEBOUNCE_TOK = 10_000
+VALVE_LOCK_FRESH_SECS = 120
+VALVE_MISSION_MAX_CHARS = 1200
+VALVE_SUBAGENT_STALE_SECS = 60.0
+_PENDING_QUESTION_PHRASES_RE = re.compile(
+    r"(?:\bready to roll\b|\bshould i\b|\bwould you like\b|\bplease confirm\b)",
+    re.IGNORECASE,
+)
+
+
+def _valve_int_env(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, "").strip() or default))
+    except ValueError:
+        return default
+
+
+def _valve_state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "sangha"
+
+
+def _valve_waterfall_root() -> Path:
+    return Path(
+        os.environ.get("WM_WATERFALL_ROOT")
+        or os.environ.get("WM_WATERFALL_DIR")
+        or str(Path.home() / ".local" / "share" / "whitemagic" / "waterfall")
+    )
+
+
+def _valve_san(cid: str) -> str:
+    return _CONV_ID_SANITIZE_RE.sub("", cid or "")[:20]
+
+
+def _valve_log(line: str) -> None:
+    try:
+        d = _valve_state_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(d / "valve_rollover.log", "a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {line}\n")
+    except Exception:
+        pass
+
+
+def _spawn_detached(cmd: list, env: dict | None = None, log_path: Path | None = None) -> None:
+    """Fire-and-forget: new session, stdin=/dev/null, stdout/stderr appended to log (or DEVNULL)."""
+    out = subprocess.DEVNULL
+    fh = None
+    try:
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(log_path, "ab")
+            out = fh
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=out,
+            start_new_session=True,
+            env=env,
+            close_fds=True,
+        )
+    finally:
+        if fh is not None:
+            fh.close()
+
+
+def _valve_lifecycle(cid: str) -> dict:
+    """Return {'status','track'} from ide_chat.db session_lifecycle (read-only; {} if absent)."""
+    dbp = _valve_state_dir() / "ide_chat.db"
+    if not dbp.is_file():
+        return {}
+    try:
+        import sqlite3
+
+        con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.2)
+        try:
+            row = con.execute(
+                "SELECT status, track FROM session_lifecycle WHERE cid = ? OR cid8 = ? LIMIT 1",
+                (cid, cid[:8]),
+            ).fetchone()
+        finally:
+            con.close()
+        if row:
+            return {"status": str(row[0] or ""), "track": str(row[1] or "")}
+    except Exception:
+        pass
+    return {}
+
+
+def _valve_sanitize_track(track: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", (track or "").strip()) or "default"
+
+
+def _valve_binding_matches_cid(val: str, cid: str) -> bool:
+    if not val or not cid:
+        return False
+    if val == cid:
+        return True
+    if len(cid) >= 8:
+        cid8 = cid[:8]
+        if val == cid8 or (len(cid) == 8 and val.startswith(cid8)):
+            return True
+    return False
+
+
+def _valve_resolve_track(
+    cid: str,
+    lifecycle: dict,
+    stats: dict | None = None,
+    payload: dict | None = None,
+) -> str:
+    """Resolve the waterfall track for cid; auto-binds Hydrogen workers unless opted out."""
+    explicit = os.environ.get("WM_VALVE_TRACK", "").strip()
+    if explicit:
+        return _valve_sanitize_track(explicit)
+    if lifecycle.get("track"):
+        return _valve_sanitize_track(lifecycle["track"])
+    root = _valve_waterfall_root()
+    try:
+        if root.is_dir() and cid:
+            for d in sorted(root.iterdir()):
+                if not d.is_dir():
+                    continue
+                ab = d / "active_binding.json"
+                if ab.is_file():
+                    try:
+                        abd = json.loads(ab.read_text(encoding="utf-8", errors="ignore"))
+                        if isinstance(abd, dict):
+                            for k in ("active_conv", "conv_id"):
+                                val = str(abd.get(k) or "").strip()
+                                if _valve_binding_matches_cid(val, cid):
+                                    return _valve_sanitize_track(d.name)
+                    except Exception:
+                        pass
+            if len(cid) >= 32:
+                for d in sorted(root.iterdir()):
+                    if not d.is_dir():
+                        continue
+                    cp = d / "LATEST_TURN0_CRYSTAL.md"
+                    if cp.is_file() and cid in cp.read_text(encoding="utf-8", errors="ignore")[:65536]:
+                        return _valve_sanitize_track(d.name)
+    except Exception:
+        pass
+    if os.environ.get("WM_VALVE_REQUIRE_TRACK") == "1":
+        return ""
+    if os.environ.get("WM_VALVE_ALL_SESSIONS") == "1":
+        return _valve_sanitize_track(f"rollover_{cid[:8]}")
+    is_neon = "neon" in str((stats or {}).get("model") or "").lower()
+    hydrogen_auto = os.environ.get("WM_VALVE_HYDROGEN_AUTO", "1").strip() != "0"
+    if not is_neon and hydrogen_auto:
+        ws_list = (payload or {}).get("workspacePaths")
+        ws = str((ws_list[0] if isinstance(ws_list, list) and ws_list else "") or (payload or {}).get("cwd") or "").strip()
+        ws_name = Path(ws).name.strip() if ws else ""
+        ws_san = re.sub(r"[^a-zA-Z0-9._-]+", "_", ws_name).strip("_") if ws_name else ""
+        track = _valve_sanitize_track(f"auto_{ws_san}") if ws_san else _valve_sanitize_track(f"rollover_{cid[:8]}")
+        if os.environ.get("WM_VALVE_DRY_RUN", "").strip() != "1":
+            try:
+                _write_json_atomic(
+                    root / track / "active_binding.json",
+                    {
+                        "track": track,
+                        "conv_id": cid,
+                        "active_conv": cid,
+                        "updated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "source": "stop_telemetry:hydrogen_auto",
+                    },
+                )
+            except Exception:
+                pass
+        return track
+    return ""
+
+
+def _valve_read_tail_events(transcript_path: str, max_bytes: int = 131072) -> list[dict]:
+    p = Path(transcript_path) if transcript_path else None
+    if not p or not p.is_file():
+        return []
+    try:
+        sz = p.stat().st_size
+        with open(p, "rb") as fh:
+            if sz > max_bytes:
+                fh.seek(sz - max_bytes)
+            chunk = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    out: list[dict] = []
+    for line in chunk.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def _valve_subagent_is_idle(sub_tp: Path, now: float) -> bool:
+    """Return True if subagent transcript exists and is >60s stale or ended without tool_calls."""
+    if not sub_tp.is_file():
+        return False
+    try:
+        mtime = sub_tp.stat().st_mtime
+        if (now - mtime) > VALVE_SUBAGENT_STALE_SECS:
+            return True
+    except OSError:
+        return False
+    events = _valve_read_tail_events(str(sub_tp), max_bytes=65536)
+    for obj in reversed(events):
+        if obj.get("type") == "PLANNER_RESPONSE":
+            return not bool(obj.get("tool_calls"))
+    return False
+
+
+def _valve_has_pending_operator_question(transcript_path: str) -> bool:
+    """Detect whether the final PLANNER_RESPONSE asks the operator a question."""
+    events = _valve_read_tail_events(transcript_path)
+    for obj in reversed(events):
+        if obj.get("type") != "PLANNER_RESPONSE":
+            continue
+        for tc in obj.get("tool_calls") or ():
+            if isinstance(tc, dict) and str(tc.get("name") or "").strip() == "ask_question":
+                return True
+        content = str(obj.get("content") or "").strip()
+        if content:
+            if content.rstrip().endswith("?") or _PENDING_QUESTION_PHRASES_RE.search(content):
+                return True
+        return False
+    return False
+
+
+def _valve_active_tasks(payload: dict, cid: str, now: float | None = None) -> int:
+    """Count active background tasks / subagents / swarm workers for cid (0 == quiescent)."""
+    n = 0
+    for k in ("activeTasks", "active_tasks", "backgroundTasks", "runningTasks", "activeSubagents"):
+        v = payload.get(k)
+        if isinstance(v, bool):
+            n += int(v)
+        elif isinstance(v, (int, float)):
+            n += int(v)
+        elif isinstance(v, (list, dict)):
+            n += len(v)
+    cur_now = float(time.time() if now is None else now)
+    try:
+        brain = _resolve_brain_root(str(payload.get("transcriptPath") or ""))
+        if brain and cid:
+            sysgen = brain / cid / ".system_generated"
+            sub = sysgen / "subagents"
+            if sub.is_dir():
+                for f in sub.glob("*.json"):
+                    try:
+                        raw_sub = f.read_text(encoding="utf-8", errors="ignore")[:16384]
+                        if "SUBAGENT_STATE_ALIVE" not in raw_sub:
+                            continue
+                        sub_cid = f.stem
+                        try:
+                            sdata = json.loads(raw_sub)
+                            if isinstance(sdata, dict):
+                                sub_cid = str(
+                                    sdata.get("conversationId") or sdata.get("conversation_id") or f.stem
+                                ).strip() or f.stem
+                        except Exception:
+                            pass
+                        sub_tp = brain / sub_cid / ".system_generated" / "logs" / "transcript.jsonl"
+                        if not _valve_subagent_is_idle(sub_tp, cur_now):
+                            n += 1
+                    except OSError:
+                        continue
+            mp = sysgen / "swarm" / "members.json"
+            if mp.is_file():
+                members = (json.loads(mp.read_text(encoding="utf-8")) or {}).get("members") or {}
+                coord = any(
+                    isinstance(m, dict) and m.get("role") == "coordinator" and m.get("conversation_id") == cid
+                    for m in members.values()
+                )
+                if coord:
+                    for m in members.values():
+                        if (
+                            isinstance(m, dict)
+                            and m.get("role") == "worker"
+                            and not m.get("killed")
+                            and str(m.get("phase") or "").upper()
+                            not in ("KILLED", "STOPPED", "DONE", "WAITING", "IDLE", "")
+                        ):
+                            n += 1
+    except Exception:
+        pass
+    return n
+
+
+def _valve_git_index_locked(workspace: str) -> bool:
+    try:
+        p = Path(workspace).resolve()
+        for d in (p, *p.parents):
+            g = d / ".git"
+            if g.is_dir():
+                return (g / "index.lock").exists()
+            if g.is_file():
+                return False
+    except Exception:
+        pass
+    return False
+
+
+def _valve_ls_endpoint(cid: str) -> dict | None:
+    """Return {'address','csrf_token'} from env or a live (<24h) ls_endpoints.json entry."""
+    addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    if addr:
+        return {"address": addr, "csrf_token": os.environ.get("ANTIGRAVITY_CSRF_TOKEN", ""), "from_env": True}
+    try:
+        data = json.loads((_valve_state_dir() / "ls_endpoints.json").read_text(encoding="utf-8"))
+        now = time.time()
+        for e in ((data.get("by_cid") or {}).get(cid), data.get("latest")):
+            if isinstance(e, dict) and e.get("address") and (now - float(e.get("updated_epoch") or 0)) < 86_400:
+                return {"address": str(e["address"]), "csrf_token": str(e.get("csrf_token") or ""), "from_env": False}
+    except Exception:
+        pass
+    return None
+
+
+def _valve_resolve_bin(env_name: str, name: str) -> str | None:
+    env_bin = os.environ.get(env_name, "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    found = shutil.which(name)
+    if found:
+        return found
+    cand = Path.home() / ".local" / "bin" / name
+    return str(cand) if cand.is_file() else None
+
+
+def _valve_try_lock(lock: Path) -> bool:
+    """Atomic O_EXCL lock; steals locks older than VALVE_LOCK_FRESH_SECS. False if in flight."""
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(2):
+        try:
+            fd = os.open(str(lock), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(f"{os.getpid()} {int(time.time())}\n")
+            return True
+        except FileExistsError:
+            try:
+                if (time.time() - lock.stat().st_mtime) < VALVE_LOCK_FRESH_SECS:
+                    return False
+                lock.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+    return False
+
+
+def _valve_cap_mission(text: str, limit: int = VALVE_MISSION_MAX_CHARS) -> str:
+    clean = str(text or "").strip()
+    if not clean:
+        return ""
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _valve_extract_mission(track: str, transcript_path: str) -> str:
+    """Resolve NEXT_ACTION (--mission) from track artifacts or transcript tail (<=1200 chars)."""
+    try:
+        tdir = _valve_waterfall_root() / track if track else None
+        if tdir and tdir.is_dir():
+            for fname in ("ACTIVE_MISSION.md", "NEXT_ACTION"):
+                fp = tdir / fname
+                if fp.is_file():
+                    txt = _valve_cap_mission(fp.read_text(encoding="utf-8", errors="ignore"))
+                    if txt:
+                        return txt
+            cp = tdir / "LATEST_TURN0_CRYSTAL.md"
+            if cp.is_file():
+                lines = cp.read_text(encoding="utf-8", errors="ignore").splitlines()
+                in_sec = False
+                sec_lines: list[str] = []
+                for ln in lines:
+                    st = ln.strip()
+                    if st.startswith("### Immediate Next Action"):
+                        in_sec = True
+                        continue
+                    if in_sec:
+                        if st == "---" or st.startswith("#"):
+                            break
+                        sec_lines.append(ln)
+                txt = _valve_cap_mission("\n".join(sec_lines))
+                if txt:
+                    return txt
+    except Exception:
+        pass
+    events = _valve_read_tail_events(transcript_path)
+    for obj in reversed(events):
+        if obj.get("type") in ("PLANNER_RESPONSE", "USER_INPUT"):
+            c = _valve_cap_mission(str(obj.get("content") or ""))
+            if c:
+                return c
+    return ""
+
+
+def _valve_shadow_pour(payload: dict, cid: str, track: str, ctx_tok: int, now: float) -> bool:
+    """Stage 1: $0 local shadow crystal via wm-waterfall shadow-draft (wm-handoff fallback).
+
+    Writes DRAFT_SHADOW_CRYSTAL.md + DRAFT_SHADOW_META.json (or SHADOW_CRYSTAL.md fallback)
+    detached; debounced to >=300s OR +10k tokens.
+    """
+    tp = str(payload.get("transcriptPath") or "")
+    if not tp or not Path(tp).is_file():
+        return False
+    san = _valve_san(cid) or "default"
+    sdir = _valve_state_dir()
+    stamp = sdir / f"valve_shadow_{san}.json"
+    try:
+        prev = json.loads(stamp.read_text(encoding="utf-8"))
+        if (
+            (now - float(prev.get("ts") or 0)) < VALVE_SHADOW_DEBOUNCE_SECS
+            and (ctx_tok - int(prev.get("ctx") or 0)) < VALVE_SHADOW_DEBOUNCE_TOK
+        ):
+            return False
+    except Exception:
+        pass
+    wf_bin = _valve_resolve_bin("WM_WATERFALL_BIN", "wm-waterfall")
+    if wf_bin:
+        track_dir = _valve_waterfall_root() / track
+        track_dir.mkdir(parents=True, exist_ok=True)
+        conv_arg = cid[:8] if len(cid) >= 8 else cid
+        cmd = [wf_bin, "shadow-draft", "--track", track, "--conv", conv_arg]
+        env = os.environ.copy()
+        wf_root_env = os.environ.get("WM_WATERFALL_ROOT", "").strip()
+        if wf_root_env:
+            env["WM_WATERFALL_ROOT"] = wf_root_env
+            env.setdefault("WM_WATERFALL_DIR", wf_root_env)
+        _write_json_atomic(stamp, {"ts": now, "ctx": ctx_tok, "track": track})
+        _spawn_detached(cmd, env=env)
+        return True
+    hb = _resolve_handoff_bin()
+    if not hb:
+        return False
+    out = _valve_waterfall_root() / track / "SHADOW_CRYSTAL.md"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [sys.executable, "-S", hb, "--transcript", tp, "--out", str(out), "--no-waterfall"]
+    cwd = str(payload.get("cwd") or "")
+    if cwd and Path(cwd).is_dir():
+        cmd.extend(["--cwd", cwd])
+    _write_json_atomic(stamp, {"ts": now, "ctx": ctx_tok, "track": track})
+    _spawn_detached(cmd)
+    return True
+
+
+def evaluate_lakshmi_valve(payload: dict, stats: dict, now: float) -> dict:
+    """Run the AMBER/ORANGE valve stages for this Stop. Never raises, never blocks.
+
+    Returns {"stage": ""|"amber_shadow"|"orange_rollover"|"orange_blocked", "reason": str,
+             "track": str, "dry_run": bool}. WM_AUTO_WATERFALL=0 disables the whole valve.
+    """
+    res = {"stage": "", "reason": "", "track": "", "dry_run": False}
+    try:
+        if os.environ.get("WM_AUTO_WATERFALL", "").strip() == "0":
+            res["reason"] = "disabled"
+            return res
+        ctx = int(stats.get("last_ctx") or 0)
+        is_neon = "neon" in str(stats.get("model") or "").lower()
+        amber = _valve_int_env("WM_VALVE_AMBER_THRESHOLD", VALVE_AMBER_TOK)
+        orange = (
+            _valve_int_env("WM_VALVE_NEON_ORANGE_THRESHOLD", VALVE_NEON_ORANGE_TOK)
+            if is_neon
+            else _valve_int_env("WM_VALVE_ORANGE_THRESHOLD", VALVE_ORANGE_TOK)
+        )
+        if ctx < amber and ctx < orange:
+            return res
+        cid = str(payload.get("conversationId") or "").strip()
+        if not cid:
+            res["reason"] = "no_cid"
+            return res
+        lifecycle = _valve_lifecycle(cid)
+        track = _valve_resolve_track(cid, lifecycle, stats=stats, payload=payload)
+        res["track"] = track
+        dry = os.environ.get("WM_VALVE_DRY_RUN", "").strip() == "1"
+        res["dry_run"] = dry
+
+        block = ""
+        if ctx >= orange:
+            workspace = str((payload.get("workspacePaths") or [payload.get("cwd") or ""])[0] or "")
+            reason_t = str(payload.get("terminationReason") or "")
+            lock = _valve_state_dir() / f"rollover_inflight_{cid[:8]}.lock"
+            ep = _valve_ls_endpoint(cid)
+            if payload.get("fullyIdle") is False or reason_t not in ("NO_TOOL_CALL", ""):
+                block = "not_idle"
+            elif _valve_active_tasks(payload, cid, now=now) > 0:
+                block = "active_tasks"
+            elif workspace and _valve_git_index_locked(workspace):
+                block = "git_index_lock"
+            elif not track:
+                block = "untracked_session"
+            elif is_neon and _valve_has_pending_operator_question(str(payload.get("transcriptPath") or "")):
+                block = "pending_operator_question"
+            elif lifecycle.get("status") == "archived":
+                block = "already_archived"
+            elif lock.exists() and (now - lock.stat().st_mtime) < VALVE_LOCK_FRESH_SECS:
+                block = "rollover_inflight"
+            elif not ep:
+                block = "no_ls_endpoint"
+            if not block:
+                disp = _valve_resolve_bin("WM_SANGHA_DISPATCH_BIN", "wm-sangha-dispatch")
+                cmd = [disp or "wm-sangha-dispatch", "self-rollover", "--source", cid, "--track", track]
+                cwd = str(payload.get("cwd") or workspace or "")
+                if cwd:
+                    cmd.extend(["--workspace", cwd])
+                mission = _valve_extract_mission(track, str(payload.get("transcriptPath") or ""))
+                if mission:
+                    cmd.extend(["--mission", mission])
+                logp = _valve_state_dir() / "valve_rollover.log"
+                if dry:
+                    _valve_log(f"DRY-RUN ctx={ctx} cid8={cid[:8]} cmd: {' '.join(cmd)}")
+                    res["stage"] = "orange_rollover"
+                    return res
+                if not disp:
+                    block = "no_dispatch_bin"
+                elif not _valve_try_lock(lock):
+                    block = "rollover_inflight"
+                else:
+                    env = os.environ.copy()
+                    wf_root_env = os.environ.get("WM_WATERFALL_ROOT", "").strip()
+                    if wf_root_env:
+                        env["WM_WATERFALL_ROOT"] = wf_root_env
+                        env.setdefault("WM_WATERFALL_DIR", wf_root_env)
+                    if ep and not ep.get("from_env"):
+                        env["ANTIGRAVITY_LS_ADDRESS"] = ep["address"]
+                        if ep.get("csrf_token"):
+                            env["ANTIGRAVITY_CSRF_TOKEN"] = ep["csrf_token"]
+                    _valve_log(f"SPAWN ctx={ctx} cid8={cid[:8]} cmd: {' '.join(cmd)}")
+                    _spawn_detached(cmd, env=env, log_path=logp)
+                    res["stage"] = "orange_rollover"
+                    return res
+            res["reason"] = block
+            _valve_log(f"BLOCKED ctx={ctx} cid8={cid[:8]} reason={block}")
+        # AMBER shadow (also runs when ORANGE is blocked so a fresh shadow crystal exists)
+        if track and _valve_shadow_pour(payload, cid, track, ctx, now):
+            res["stage"] = "orange_blocked" if block else "amber_shadow"
+        elif block:
+            res["stage"] = "orange_blocked"
+        elif track:
+            res["stage"] = "amber_shadow"  # zone state; shadow pour was debounced/unavailable
+            res["reason"] = res["reason"] or "shadow_debounced"
+        else:
+            res["reason"] = res["reason"] or "untracked_session"
+    except Exception as exc:  # pragma: no cover - fail-safe
+        res["reason"] = f"error:{type(exc).__name__}"
+    return res
+
+
 def main():
     host = "agy"
     args = sys.argv[1:]
@@ -639,8 +1205,13 @@ def main():
                 _maybe_auto_crystal(payload, stats, now)
             except Exception:
                 pass
+            valve = None
             try:
-                _write_vitals(payload, stats, surface, regime, recommended_action, now, last_ts_epoch)
+                valve = evaluate_lakshmi_valve(payload, stats, now)
+            except Exception:
+                valve = None
+            try:
+                _write_vitals(payload, stats, surface, regime, recommended_action, now, last_ts_epoch, valve)
             except Exception:
                 pass
             try:

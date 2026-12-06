@@ -155,7 +155,7 @@ FLEET_PRESETS: dict[str, dict[str, Any]] = {
         "model": "high",
         "empty_cwd": False,
         "no_tools_guard": False,
-        "max_tool_calls": 80,
+        "max_tool_calls": 140,
         "write_concurrency": 3,
         "confined": False,
         "stall_timeout": 90,
@@ -1652,6 +1652,13 @@ def _prune_single_worktree(repo_root: Path, wt_path: Path | None) -> None:
     )
 
 
+def _tool_budget_warn_at(max_tool_calls: int) -> int | None:
+    """Return soft wrap-up warning threshold (110 at default 140, proportional for >=120)."""
+    if max_tool_calls >= 120:
+        return int(max_tool_calls * 110 / 140)
+    return None
+
+
 def exec_stream_worker(
     job: dict[str, Any],
     attempt: int,
@@ -1706,10 +1713,16 @@ def exec_stream_worker(
         ws_override = cwd
     if no_tools_guard and action == "ask" and not prompt.startswith("PURE SYNTHESIS MODE:"):
         prompt = NO_TOOLS_BANNER + prompt
+    warn_at = _tool_budget_warn_at(max_tool_calls)
     if max_tool_calls > 0 and "[TOOL BUDGET:" not in prompt:
         edit_by = max(1, int(max_tool_calls * 0.6))
+        wrap_hint = (
+            f" Soft wrap-up warning at call {warn_at}; wrap up edits and verify cleanly."
+            if warn_at is not None
+            else ""
+        )
         prompt = (
-            f"[TOOL BUDGET: <= {max_tool_calls} tool calls. Begin edits by call {edit_by} and run final verify before budget limit.]\n\n"
+            f"[TOOL BUDGET: <= {max_tool_calls} tool calls. Begin edits by call {edit_by} and run final verify before budget limit.{wrap_hint}]\n\n"
             + prompt
         )
 
@@ -1749,6 +1762,7 @@ def exec_stream_worker(
     is_error = False
     stream_events = 0
     tool_calls = 0
+    tool_warned = False
     tool_exceeded = False
     timeout_reason: str | None = None
 
@@ -1806,7 +1820,7 @@ def exec_stream_worker(
 
     def _process_line(raw_line: str, log_fp: Any) -> None:
         nonlocal session_id, actual_model, api_ms, usage, result_text, is_error
-        nonlocal stream_events, tool_calls, tool_exceeded, last_event_ts
+        nonlocal stream_events, tool_calls, tool_warned, tool_exceeded, last_event_ts
         nonlocal thinking_done_ts, last_output_ts
         line = raw_line.strip()
         if not line:
@@ -1839,6 +1853,28 @@ def exec_stream_worker(
         elif etype == "tool_call":
             if subtype != "completed":
                 tool_calls += 1
+                if warn_at is not None and not tool_warned and tool_calls == warn_at:
+                    tool_warned = True
+                    warn_evt = {
+                        "type": "fleet_warning",
+                        "subtype": "tool_budget_soft_wrap",
+                        "job_id": jid,
+                        "tool_calls": tool_calls,
+                        "warn_at": warn_at,
+                        "max_tool_calls": max_tool_calls,
+                        "message": (
+                            f"soft tool budget wrap-up threshold reached ({tool_calls}/{max_tool_calls}); "
+                            "finish current edit, run verify, and wrap up"
+                        ),
+                    }
+                    log_fp.write(json.dumps(warn_evt) + "\n")
+                    log_fp.flush()
+                    print(
+                        f"[tool-budget-warn] job={jid} tool_calls={tool_calls}/{max_tool_calls} "
+                        f"(warn_at={warn_at}); wrap up edits and run final verify",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 if max_tool_calls >= 0 and tool_calls > max_tool_calls:
                     tool_exceeded = True
         elif etype == "assistant":
@@ -1926,7 +1962,7 @@ def exec_stream_worker(
                         break
 
             pending_buf += dec.decode(b"", final=True)
-            if pending_buf.strip():
+            if pending_buf.strip() and not tool_exceeded:
                 for tail_line in pending_buf.splitlines():
                     _process_line(tail_line, log_fp)
     finally:
@@ -2069,6 +2105,8 @@ def exec_stream_worker(
         "telemetry_estimated": telemetry_estimated,
         "stream_events": stream_events,
         "tool_calls": tool_calls,
+        "tool_warn_at": warn_at,
+        "tool_budget_warned": tool_warned,
         "output_path": str(output_path),
         "stream_log_path": str(stream_log_path),
         "patch_path": patch_path_str,
