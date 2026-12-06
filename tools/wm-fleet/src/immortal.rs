@@ -127,8 +127,9 @@ fn print_immortal_help() {
            --out-patch <FILE>     Write winning git diff patch to FILE\n\
            --signal-file <FILE>   Control JSON watched between attempts for PIVOT/PAUSE preemption\n\
            --stash-dir <DIR>      Directory to save partial patch + CPR stash on preemption\n\
-           --mission-id <ID>      Optional Sangha/Army Edict ID for stash/beacon tagging\n\
-           --resume-patch <FILE>  Pre-apply a stashed partial patch into worktree before Attempt 1\n\
+            --mission-id <ID>      Optional Sangha/Army Edict ID for stash/beacon tagging\n\
+            --edict-id <ID>        Braid edict id (else WM_EDICT_ID, mission id, or run id)\n\
+            --resume-patch <FILE>  Pre-apply a stashed partial patch into worktree before Attempt 1\n\
            --dry-run              Emit dry-run escalation plan without running worker/verify\n\
            --json                 Emit JSON receipt to stdout\n\
            -h, --help             Show this help"
@@ -564,6 +565,7 @@ pub fn run_immortal(args: &[String]) -> i32 {
         .map(PathBuf::from);
     let mut stash_dir: Option<PathBuf> = None;
     let mut mission_id: Option<String> = None;
+    let mut edict_id_arg: Option<String> = None;
     let mut resume_patch: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut as_json = false;
@@ -656,6 +658,10 @@ pub fn run_immortal(args: &[String]) -> i32 {
             }
             "--mission-id" if i + 1 < args.len() => {
                 mission_id = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--edict-id" if i + 1 < args.len() => {
+                edict_id_arg = Some(args[i + 1].clone());
                 i += 1;
             }
             "--resume-patch" if i + 1 < args.len() => {
@@ -1206,6 +1212,20 @@ pub fn run_immortal(args: &[String]) -> i32 {
     sign_and_print_receipt(core, &cpr, as_json);
 
     if ok {
+        let tier_s = winning_tier.map(|t| t.as_str()).unwrap_or("tier1-local");
+        let braid_id = crate::resolve_braid_edict_id(
+            edict_id_arg.as_deref(),
+            mission_id.as_deref(),
+            &run_id,
+        );
+        crate::emit_braid_completion(
+            &braid_id,
+            "immortal",
+            tier_s,
+            0,
+            &winning_diff_sha256,
+            "immortal verify passed",
+        );
         0
     } else if preempted {
         EXIT_PREEMPTED

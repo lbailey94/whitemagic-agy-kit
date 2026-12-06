@@ -70,8 +70,9 @@ fn print_duel_help() {
            --confined             Run verify-cmd under bwrap --ro-bind + --unshare-net when available\n\
            --isolation <MODE>     Verification isolation: none | bwrap | kvm (Firecracker + Kekkai-Trinity)\n\
            --runner-cmd <CMD>     Custom worker command run via /bin/bash -c\n\
-           --out-patch <FILE>     Write Champion git diff patch to FILE\n\
-           --dry-run              Emit dry-run clone plan without spawning worktrees\n\
+            --out-patch <FILE>     Write Champion git diff patch to FILE\n\
+            --edict-id <ID>        Braid edict id (else WM_EDICT_ID, then run id)\n\
+            --dry-run              Emit dry-run clone plan without spawning worktrees\n\
            --json                 Emit JSON receipt to stdout\n\
            -h, --help             Show this help"
     );
@@ -493,6 +494,7 @@ pub fn run_duel(args: &[String]) -> i32 {
     let mut out_patch: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut as_json = false;
+    let mut edict_id_arg: Option<String> = None;
 
     let start_idx = if args.first().map(|s| s.as_str()) == Some("duel") {
         1
@@ -535,6 +537,10 @@ pub fn run_duel(args: &[String]) -> i32 {
             }
             "--dry-run" => dry_run = true,
             "--json" => as_json = true,
+            "--edict-id" if i + 1 < args.len() => {
+                edict_id_arg = Some(args[i + 1].clone());
+                i += 1;
+            }
             "--task" if i + 1 < args.len() => {
                 task = Some(args[i + 1].clone());
                 i += 1;
@@ -848,5 +854,23 @@ pub fn run_duel(args: &[String]) -> i32 {
     );
     sign_and_print_receipt(core, &cpr, as_json);
 
-    if ok { 0 } else { 1 }
+    if ok {
+        if let Some(pos) = winner_pos {
+            let winner = &outcomes[pos];
+            if winner.verify_exit == 0 && !winner.timed_out {
+                let braid_id = crate::resolve_braid_edict_id(edict_id_arg.as_deref(), None, &run_id);
+                crate::emit_braid_completion(
+                    &braid_id,
+                    "duel",
+                    winner.tier.as_str(),
+                    0,
+                    &winner.diff_sha256,
+                    "duel verify passed",
+                );
+            }
+        }
+        0
+    } else {
+        1
+    }
 }

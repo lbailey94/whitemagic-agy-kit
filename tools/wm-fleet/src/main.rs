@@ -53,6 +53,181 @@ pub(crate) fn home_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
+fn collapse_clip(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(max_chars).collect()
+}
+
+fn resolve_braid_db_path() -> PathBuf {
+    for key in ["SANGHA_IDE_DB", "WM_IDE_CHAT_DB"] {
+        if let Ok(raw) = env::var(key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    home_dir().join(".local/state/sangha/ide_chat.db")
+}
+
+pub(crate) fn resolve_braid_edict_id(flag: Option<&str>, mission_id: Option<&str>, run_id: &str) -> String {
+    let from_env = env::var("WM_EDICT_ID").unwrap_or_default();
+    for raw in [flag.unwrap_or(""), from_env.as_str(), mission_id.unwrap_or(""), run_id] {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    String::new()
+}
+
+fn braid_evidence(diff_sha: &str, evidence: &str) -> String {
+    let sha: String = diff_sha.trim().chars().take(64).collect();
+    let prefix = format!("verify_rc=0 diff_sha={sha}");
+    let extra = collapse_clip(evidence, 200);
+    let combined = if extra.is_empty() {
+        prefix.clone()
+    } else if extra.contains("verify_rc=0") && extra.contains("diff_sha=") {
+        extra
+    } else {
+        format!("{prefix} {extra}")
+    };
+    let clipped = collapse_clip(&combined, 200);
+    if clipped.contains("verify_rc=0") && clipped.contains("diff_sha=") {
+        clipped
+    } else {
+        collapse_clip(&prefix, 200)
+    }
+}
+
+const BRAID_COMPLETION_PY: &str = r#"
+import os, sqlite3, sys
+from datetime import datetime, timedelta, timezone
+
+def clip(text, limit):
+    return " ".join((text or "").split())[:limit]
+
+def main():
+    db = os.environ.get("WM_DB_PATH", "").strip()
+    eid = os.environ.get("WM_EDICT_ID", "").strip()
+    fact = clip(os.environ.get("WM_FACT", ""), 240)
+    evidence = clip(os.environ.get("WM_EVIDENCE", ""), 200)
+    verified_by = clip(os.environ.get("WM_VERIFIED_BY", ""), 64)
+    if not db or not eid or not fact or not evidence or not verified_by:
+        return
+    if "verify_rc=0" not in evidence or "diff_sha=" not in evidence:
+        return
+    if not os.path.isfile(db):
+        return
+    con = sqlite3.connect(db, timeout=5.0)
+    try:
+        con.execute("PRAGMA busy_timeout=4000")
+        names = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "subscription_events" not in names or "fleet_discoveries" not in names:
+            return
+        now_us = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        now_s = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        expires = (datetime.now(timezone.utc) + timedelta(hours=48)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        trigger = "edict:done:" + eid
+        key = clip("edict:" + eid, 100)
+        detail = evidence[:500]
+        con.execute(
+            "INSERT INTO subscription_events(trigger_expr, detail, created_at, consumed) VALUES (?, ?, ?, 0)",
+            (trigger, detail, now_us),
+        )
+        params = (key, fact, evidence, verified_by, now_s, now_s, expires)
+        try:
+            con.execute(
+                "INSERT INTO fleet_discoveries(key, fact, domain, evidence, verified_by, status, created_at, updated_at, expires_at) "
+                "VALUES (?, ?, 'fleet', ?, ?, 'verified', ?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET fact=excluded.fact, domain='fleet', evidence=excluded.evidence, "
+                "verified_by=excluded.verified_by, status='verified', updated_at=excluded.updated_at, expires_at=excluded.expires_at",
+                params,
+            )
+        except sqlite3.OperationalError:
+            found = con.execute("SELECT 1 FROM fleet_discoveries WHERE key = ?", (key,)).fetchone()
+            if found:
+                con.execute(
+                    "UPDATE fleet_discoveries SET fact=?, domain='fleet', evidence=?, verified_by=?, status='verified', updated_at=?, expires_at=? WHERE key=?",
+                    (fact, evidence, verified_by, now_s, expires, key),
+                )
+            else:
+                con.execute(
+                    "INSERT INTO fleet_discoveries(key, fact, domain, evidence, verified_by, status, created_at, updated_at, expires_at) "
+                    "VALUES (?, ?, 'fleet', ?, ?, 'verified', ?, ?, ?)",
+                    params,
+                )
+        con.commit()
+    finally:
+        con.close()
+
+try:
+    main()
+except Exception:
+    sys.exit(0)
+"#;
+
+fn run_braid_python(db: &Path, edict_id: &str, fact: &str, evidence: &str, verified_by: &str) {
+    let mut cmd = Command::new("python3");
+    cmd.arg("-c")
+        .arg(BRAID_COMPLETION_PY)
+        .env("WM_DB_PATH", db)
+        .env("WM_EDICT_ID", edict_id)
+        .env("WM_FACT", fact)
+        .env("WM_EVIDENCE", evidence)
+        .env("WM_VERIFIED_BY", verified_by)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(_) => return,
+    };
+    let start = Instant::now();
+    let limit = Duration::from_secs_f64(5.0);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Record a verified fleet completion on the Sangha IDE bus.
+/// Missing databases, missing tables, and nonzero verify codes are fail-quiet.
+pub fn emit_braid_completion(
+    edict_id: &str,
+    lane_kind: &str,
+    tier: &str,
+    verify_rc: i32,
+    diff_sha: &str,
+    evidence: &str,
+) {
+    if verify_rc != 0 || edict_id.trim().is_empty() {
+        return;
+    }
+    let db_path = resolve_braid_db_path();
+    if !db_path.is_file() {
+        return;
+    }
+    let eid = edict_id.trim();
+    let lane = lane_kind.trim();
+    let tier_s = tier.trim();
+    let fact = collapse_clip(&format!("{lane} completed edict {eid} on {tier_s}"), 240);
+    let ev = braid_evidence(diff_sha, evidence);
+    let verified_by = collapse_clip(&format!("wm-fleet:{lane}:{tier_s}"), 64);
+    if fact.is_empty() || ev.is_empty() || verified_by.is_empty() {
+        return;
+    }
+    run_braid_python(&db_path, eid, &fact, &ev, &verified_by);
+}
+
 pub(crate) fn handoff_cache_dir() -> PathBuf {
     env::var("WM_HANDOFF_CACHE_DIR")
         .ok()
@@ -2354,10 +2529,10 @@ fn print_help() {
     println!("  wm-fleet route    [--conv ID] [--task TEXT] [--archetype ARCH] [--preferred-tier TIER] [--edict FILE] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--json]");
     println!("  wm-fleet beacons  [--tail N] [--run-id ID] [--lane NAME] [--json]");
     println!("  wm-fleet plan     [--conv ID] [--edict FILE] [--manifest FILE] [--lane NAME:TIER:SPEC ...] [--max-usd N] [--max-uncached-tok N] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--json]");
-    println!("  wm-fleet run      [--conv ID] [--edict FILE] [--manifest FILE] [--lane NAME:TIER:SPEC ...] [--concurrency N] [--timeout N] [--retries N] [--max-usd N] [--max-uncached-tok N] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--confined] [--dry-run] [--json]");
+    println!("  wm-fleet run      [--conv ID] [--edict FILE] [--edict-id ID] [--manifest FILE] [--lane NAME:TIER:SPEC ...] [--concurrency N] [--timeout N] [--retries N] [--max-usd N] [--max-uncached-tok N] [--ctx-tok N] [--current-model MODEL] [--allow-tier3] [--allow-neon-above-80k] [--confined] [--dry-run] [--json]");
     println!("  wm-fleet scouts   [--repo DIR] [--focus PATTERN] [--out FILE] [--max-files N] [--json]");
-    println!("  wm-fleet immortal --task TEXT --verify-cmd CMD [--repo DIR] [--max-attempts N] [--escalate CSV] [--timeout SEC] [--confined] [--in-place] [--runner-cmd CMD] [--out-patch FILE] [--signal-file FILE] [--stash-dir DIR] [--resume-patch FILE] [--dry-run] [--json]");
-    println!("  wm-fleet duel     --task TEXT --verify-cmd CMD [--repo DIR] [--clones CSV] [--timeout SEC] [--confined] [--runner-cmd CMD] [--out-patch FILE] [--dry-run] [--json]");
+    println!("  wm-fleet immortal --task TEXT --verify-cmd CMD [--repo DIR] [--max-attempts N] [--escalate CSV] [--timeout SEC] [--confined] [--in-place] [--runner-cmd CMD] [--out-patch FILE] [--signal-file FILE] [--stash-dir DIR] [--mission-id ID] [--edict-id ID] [--resume-patch FILE] [--dry-run] [--json]");
+    println!("  wm-fleet duel     --task TEXT --verify-cmd CMD [--repo DIR] [--clones CSV] [--timeout SEC] [--confined] [--runner-cmd CMD] [--out-patch FILE] [--edict-id ID] [--dry-run] [--json]");
     println!("  wm-fleet army     <status|list|stashes|enqueue|pivot|pause|resume|escalate|tick|daemon> [OPTIONS]");
     println!();
     println!("Global flags: --conv <ID> (or WM_CONVERSATION_ID / AGY_CONVERSATION_ID for vitals_<conv>.json isolation)");
@@ -2530,6 +2705,7 @@ fn main() {
     let mut run_id_filter: Option<String> = None;
     let mut lane_filter: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
+    let mut edict_id_arg: Option<String> = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -2545,6 +2721,10 @@ fn main() {
             }
             "--edict" if i + 1 < args.len() => {
                 edict_path = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--edict-id" if sub == "run" && i + 1 < args.len() => {
+                edict_id_arg = Some(args[i + 1].clone());
                 i += 1;
             }
             "--lane" if i + 1 < args.len() => {
@@ -3015,6 +3195,7 @@ fn main() {
     let mut pre_violations: Vec<String> = Vec::new();
     let mut effective_max_ctx_tok = DEFAULT_MAX_CTX_TOK;
     let mut effective_allow_neon = allow_neon_above_80k;
+    let mut loaded_edict_id: Option<String> = None;
 
     if let Some(ref ep) = edict_path {
         let edict = match load_edict_file(ep) {
@@ -3024,6 +3205,7 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        loaded_edict_id = Some(edict.edict_id.clone());
         if let Err(conflicts) = validate_disjoint_scopes(&edict.lanes) {
             let err = json!({
                 "ok": false,
@@ -3518,8 +3700,80 @@ fn main() {
         }
     }
 
+    if !dry_run && failed_cnt == 0 {
+        let braid_id = resolve_braid_edict_id(
+            edict_id_arg.as_deref(),
+            loaded_edict_id.as_deref(),
+            &run_id,
+        );
+        let tier = lane_outcomes
+            .iter()
+            .find_map(|r| r.get("tier").and_then(|t| t.as_str()))
+            .unwrap_or("tier1-local");
+        let diff_sha = lane_outcomes
+            .iter()
+            .find_map(|r| {
+                r.get("diff_sha")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
+        let evidence = format!("run lanes_passed={passed_cnt}/{}", lanes.len());
+        emit_braid_completion(&braid_id, "run", tier, 0, diff_sha, &evidence);
+    }
+
     if failed_cnt > 0 {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+fn braid_test_set_env(key: &str, value: Option<&str>) {
+    unsafe {
+        match value {
+            Some(v) => env::set_var(key, v),
+            None => env::remove_var(key),
+        }
+    }
+}
+
+#[cfg(test)]
+fn braid_env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Serializes process-global braid env vars for in-process fleet tests.
+#[cfg(test)]
+pub(crate) struct BraidEnvGuard {
+    prev_sangha: Option<String>,
+    prev_ide: Option<String>,
+    prev_edict: Option<String>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl BraidEnvGuard {
+    pub(crate) fn isolate(sangha: Option<&Path>, ide: Option<&Path>, edict: Option<&str>) -> Self {
+        let guard = Self {
+            prev_sangha: env::var("SANGHA_IDE_DB").ok(),
+            prev_ide: env::var("WM_IDE_CHAT_DB").ok(),
+            prev_edict: env::var("WM_EDICT_ID").ok(),
+            _lock: braid_env_lock(),
+        };
+        braid_test_set_env("SANGHA_IDE_DB", sangha.map(|p| p.to_string_lossy()).as_deref());
+        braid_test_set_env("WM_IDE_CHAT_DB", ide.map(|p| p.to_string_lossy()).as_deref());
+        braid_test_set_env("WM_EDICT_ID", edict);
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for BraidEnvGuard {
+    fn drop(&mut self) {
+        braid_test_set_env("SANGHA_IDE_DB", self.prev_sangha.as_deref());
+        braid_test_set_env("WM_IDE_CHAT_DB", self.prev_ide.as_deref());
+        braid_test_set_env("WM_EDICT_ID", self.prev_edict.as_deref());
     }
 }
 
@@ -4143,6 +4397,145 @@ lanes:
         let (lines3, msg3) = apply_harvested_patch_to_worktree(&repo, &empty_p).unwrap();
         assert_eq!(lines3, 0);
         assert_eq!(msg3, "empty patch");
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_braid_db_and_edict_resolution() {
+        let td = temp_test_dir("braid_res");
+        let p_sangha = td.join("sangha.db");
+        let p_ide = td.join("ide.db");
+
+        {
+            let _g = BraidEnvGuard::isolate(Some(&p_sangha), Some(&p_ide), Some("env-ed"));
+            assert_eq!(resolve_braid_db_path(), p_sangha);
+            assert_eq!(resolve_braid_edict_id(Some("flag-ed"), Some("miss-ed"), "run-1"), "flag-ed");
+            assert_eq!(resolve_braid_edict_id(Some("  "), Some("miss-ed"), "run-1"), "env-ed");
+        }
+        {
+            let _g = BraidEnvGuard::isolate(None, Some(&p_ide), None);
+            assert_eq!(resolve_braid_db_path(), p_ide);
+            assert_eq!(resolve_braid_edict_id(None, Some("miss-ed"), "run-1"), "miss-ed");
+            assert_eq!(resolve_braid_edict_id(None, None, "run-1"), "run-1");
+        }
+        {
+            let _g = BraidEnvGuard::isolate(None, None, None);
+            assert_eq!(
+                resolve_braid_db_path(),
+                home_dir().join(".local/state/sangha/ide_chat.db")
+            );
+        }
+
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_emit_braid_completion_invariants() {
+        let td = temp_test_dir("braid_emit");
+        let missing_db = td.join("missing_ide_chat.db");
+
+        // 1. Missing DB is fail-quiet and does not create the file
+        {
+            let _g = BraidEnvGuard::isolate(Some(&missing_db), None, None);
+            emit_braid_completion("ed-missing", "run", "tier1-local", 0, "abc123", "ok");
+            assert!(!missing_db.exists());
+        }
+
+        // 2. DB missing required tables is fail-quiet
+        let no_tbl_db = td.join("no_tables.db");
+        let st = Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('CREATE TABLE other(x INT)'); c.commit(); c.close()",
+                &no_tbl_db.to_string_lossy(),
+            ])
+            .status()
+            .expect("python3");
+        assert!(st.success());
+        {
+            let _g = BraidEnvGuard::isolate(Some(&no_tbl_db), None, None);
+            emit_braid_completion("ed-notbl", "run", "tier1-local", 0, "abc123", "ok");
+        }
+
+        // 3. Valid DB with subscription_events & fleet_discoveries
+        let db = td.join("ide_chat.db");
+        let init_py = r#"
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("""CREATE TABLE subscription_events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trigger_expr TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0
+)""")
+c.execute("""CREATE TABLE fleet_discoveries(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL UNIQUE,
+    fact TEXT NOT NULL,
+    domain TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    verified_by TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'tentative',
+    ttl_h REAL DEFAULT 24.0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT DEFAULT ''
+)""")
+c.commit()
+c.close()
+"#;
+        let st2 = Command::new("python3")
+            .args(["-c", init_py, &db.to_string_lossy()])
+            .status()
+            .expect("python3 init");
+        assert!(st2.success());
+
+        {
+            let _g = BraidEnvGuard::isolate(Some(&db), None, None);
+            // Nonzero verify_rc writes nothing
+            emit_braid_completion("ed-fail", "immortal", "tier2-grok", 1, "badsha", "failed");
+            // Empty edict_id writes nothing
+            emit_braid_completion("   ", "immortal", "tier2-grok", 0, "badsha", "empty");
+            // Zero verify_rc writes subscription_events + fleet_discoveries
+            emit_braid_completion("ed-v3a-1", "immortal", "tier2-grok", 0, "deadbeef01", "immortal verify passed");
+            // Second completion for same edict_id updates fleet_discoveries in place
+            emit_braid_completion("ed-v3a-1", "duel", "tier2-hydrogen", 0, "cafebabe02", "duel verify passed");
+        }
+
+        let check_py = r#"
+import json, sqlite3, sys
+from datetime import datetime
+c = sqlite3.connect(sys.argv[1])
+ev = c.execute("SELECT trigger_expr, detail, created_at, consumed FROM subscription_events ORDER BY id").fetchall()
+fd = c.execute("SELECT key, fact, domain, evidence, verified_by, status, updated_at, expires_at FROM fleet_discoveries").fetchall()
+c.close()
+assert len(ev) == 2, f"expected 2 events, got {ev}"
+assert ev[0][0] == "edict:done:ed-v3a-1" and ev[0][3] == 0
+assert "verify_rc=0 diff_sha=deadbeef01" in ev[0][1]
+assert len(fd) == 1, f"expected 1 upserted discovery row, got {fd}"
+row = fd[0]
+assert row[0] == "edict:ed-v3a-1"
+assert row[2] == "fleet"
+assert "verify_rc=0 diff_sha=cafebabe02" in row[3]
+assert row[4] == "wm-fleet:duel:tier2-hydrogen"
+assert row[5] == "verified"
+upd = datetime.fromisoformat(row[6].replace("Z", "+00:00"))
+exp = datetime.fromisoformat(row[7].replace("Z", "+00:00"))
+delta_h = (exp - upd).total_seconds() / 3600.0
+assert 47.9 <= delta_h <= 48.1, f"unexpected TTL hours: {delta_h}"
+print(json.dumps({"events": len(ev), "discoveries": len(fd)}))
+"#;
+        let out = Command::new("python3")
+            .args(["-c", check_py, &db.to_string_lossy()])
+            .output()
+            .expect("python3 check");
+        assert!(
+            out.status.success(),
+            "braid DB check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
 
         let _ = fs::remove_dir_all(&td);
     }

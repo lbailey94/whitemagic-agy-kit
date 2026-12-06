@@ -7,6 +7,7 @@
 //!     `(git HEAD + git status --porcelain + dirty file mtimes + cwd + argv)` so repeated read-only
 //!     checks return in ~2ms instead of triggering 20-60s Gemini 4 prefix-cache evictions!
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fmt::Write as FmtWrite;
@@ -1629,11 +1630,24 @@ fn classify_regime(
         ("critical", "STOP_AND_RESET")
     } else if (is_neon && cur_ctx >= 120_000) || (!is_neon && cur_ctx >= 180_000) || flip_count >= 2 {
         ("stressed", "WRAP_AND_HANDOFF")
-    } else if (is_neon && cur_ctx >= 100_000) || (!is_neon && cur_ctx >= 120_000) || flip_count == 1 {
+    } else if (is_neon && cur_ctx >= 100_000) || (!is_neon && cur_ctx >= 105_000) || flip_count == 1 {
         ("conserving", "BATCH_AND_PIN")
     } else {
         ("nominal", "CONTINUE")
     }
+}
+
+fn longevity_warn_thresh(is_neon: bool) -> u64 {
+    if is_neon { 100_000 } else { 105_000 }
+}
+
+fn non_neon_context_watch(cur_ctx: u64, hit_pct: f64, crystal_short: &str) -> String {
+    format!(
+        "🟡 **Context Watch (~{:.0}k tok · {:.0}% cache hit):** Hydrogen 105k ceiling — hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.{}",
+        (cur_ctx as f64) / 1000.0,
+        hit_pct,
+        crystal_short
+    )
 }
 
 fn compute_ttl(t_last: Option<i64>, now_epoch: i64) -> (i64, &'static str) {
@@ -1909,7 +1923,7 @@ fn run_hud() {
     };
 
     let is_neon = cur_model.to_ascii_lowercase().contains("neon");
-    let warn_thresh: u64 = if is_neon { 100_000 } else { 120_000 };
+    let warn_thresh: u64 = longevity_warn_thresh(is_neon);
     let cliff_thresh: u64 = if is_neon { 120_000 } else { 200_000 };
     let reset_thresh: u64 = if is_neon { 80_000 } else { 90_000 };
 
@@ -2007,12 +2021,7 @@ fn run_hud() {
                     crystal_short
                 ));
             } else {
-                alerts.push(format!(
-                    "🟡 **Context Watch (~{:.0}k tok · {:.0}% cache hit):** Run `/compact` or `wm-handoff` before stepping away >5m.{}",
-                    (cur_ctx as f64) / 1000.0,
-                    hit_pct,
-                    crystal_short
-                ));
+                alerts.push(non_neon_context_watch(cur_ctx, hit_pct, crystal_short));
             }
             state.warned_120k = true;
         }
@@ -2368,10 +2377,13 @@ fn run_post_tool(host: HostKind) {
         return;
     }
 
-    // Ultra-fast clean path (<2ms total runtime): small payload with no error field cannot fail or spill
+    // Ultra-fast clean path (<2ms total runtime): small payload with no error field cannot fail or spill.
+    // run_command / *_run_checks still parse so a success can clear cmd_retries_<san>.json.
+    let tracks_retries = stdin_buf.contains("run_command") || stdin_buf.contains("_run_checks");
     if stdin_buf.len() <= 16_000
         && !stdin_buf.contains("\"error\"")
         && !stdin_buf.contains("\"error_message\"")
+        && !tracks_retries
     {
         let _ = host;
         println!("{{}}");
@@ -2410,7 +2422,7 @@ fn run_post_tool(host: HostKind) {
         let tool_name = payload.get("tool_name").map(|s| s.as_str()).unwrap_or("shell");
         let ti = payload.get("tool_input").map(|s| s.as_str()).unwrap_or("");
         let ti_f = if ti.trim_start().starts_with('{') {
-            extract_top_level_fields(ti, &["command", "cmd", "path", "file_path"])
+            extract_top_level_fields(ti, &["command", "cmd", "path", "file_path", "commands", "CommandLine"])
         } else {
             HashMap::new()
         };
@@ -2422,6 +2434,14 @@ fn run_post_tool(host: HostKind) {
             .cloned()
             .or_else(|| payload.get("command").cloned())
             .unwrap_or_default();
+        let commands_raw = ti_f.get("commands").map(|s| s.as_str()).unwrap_or("");
+        let tracked_cmd = if tool_name == "run_command" {
+            ti_f.get("CommandLine").cloned().filter(|s| !s.is_empty()).unwrap_or_else(|| cmd.clone())
+        } else {
+            cmd.clone()
+        };
+        let retry_cmds = post_tool_retry_commands(tool_name, &tracked_cmd, commands_raw);
+        update_cmd_retries(conv_id, &retry_cmds, err_raw.is_some());
         if let Some(err_str) = err_raw {
             let ledger_path = env::var("WM_SIM_LEDGER")
                 .ok()
@@ -2580,6 +2600,18 @@ fn run_post_tool(host: HostKind) {
             spill_bytes = edit_content.len();
             spill_kind = "large_edit_file";
         }
+    }
+
+    {
+        let conv_full = payload.get("conversationId").map(|s| s.as_str()).unwrap_or("");
+        let cmd_line = args_fields
+            .get("CommandLine")
+            .or_else(|| args_fields.get("command"))
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        let commands_raw = args_fields.get("commands").map(|s| s.as_str()).unwrap_or("");
+        let retry_cmds = post_tool_retry_commands(tool_name, cmd_line, commands_raw);
+        update_cmd_retries(conv_full, &retry_cmds, err_raw.is_some());
     }
 
     if let Some(err_str) = err_raw {
@@ -2766,6 +2798,224 @@ fn pretool_san_id(conv_id: &str) -> String {
         .collect()
 }
 
+const HYDROGEN_CEILING_TOK: u64 = 105_000;
+const HYDROGEN_CEILING_REASON: &str = "[Hydrogen 105k Ceiling] Non-Neon context is >=105k. Hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.";
+const RETRY_OFFLOAD_REASON: &str = "[Retry Offload Rail] Normalized command retry_count >= 2. Offload via `wm-fleet immortal` or `wm-grok-fleet --preset patch --confined`.";
+
+fn is_neon_model_name(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("neon")
+}
+
+fn is_v3c_action_tool(tool_name: &str) -> bool {
+    tool_name == "run_command"
+        || tool_name == "write_file"
+        || tool_name == "edit_file"
+        || tool_name == "read_file"
+        || tool_name.ends_with("_apply_edits")
+        || tool_name.ends_with("_run_checks")
+}
+
+fn normalize_retry_cmd(cmd: &str) -> String {
+    cmd.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn cmd_retries_path_in(dir: &Path, conv_id: &str) -> PathBuf {
+    dir.join(format!("cmd_retries_{}.json", pretool_san_id(conv_id)))
+}
+
+fn load_cmd_retries_in(dir: &Path, conv_id: &str) -> Vec<(String, u64)> {
+    let path = cmd_retries_path_in(dir, conv_id);
+    let Ok(txt) = fs::read_to_string(&path) else { return Vec::new(); };
+    let mut out = Vec::new();
+    for (k, v) in extract_json_object_entries(&txt) {
+        if k.is_empty() {
+            continue;
+        }
+        let count = if v.trim_start().starts_with('{') {
+            extract_top_level_fields(&v, &["retry_count"])
+                .get("retry_count")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        } else {
+            v.trim().parse::<u64>().unwrap_or(0)
+        };
+        out.push((k, count));
+    }
+    out
+}
+
+fn save_cmd_retries_in(dir: &Path, conv_id: &str, entries: &[(String, u64)]) {
+    if conv_id.is_empty() {
+        return;
+    }
+    let mut body = String::from("{");
+    for (i, (k, c)) in entries.iter().enumerate() {
+        if i > 0 {
+            body.push(',');
+        }
+        let _ = write!(body, "\"{}\":{{\"retry_count\":{}}}", json_escape(k), c);
+    }
+    body.push('}');
+    write_bytes_atomic(&cmd_retries_path_in(dir, conv_id), body.as_bytes());
+}
+
+fn cmd_retry_count_in(dir: &Path, conv_id: &str, cmd: &str) -> u64 {
+    let key = normalize_retry_cmd(cmd);
+    if key.is_empty() || conv_id.is_empty() {
+        return 0;
+    }
+    load_cmd_retries_in(dir, conv_id)
+        .into_iter()
+        .find(|(k, _)| k == &key)
+        .map(|(_, c)| c)
+        .unwrap_or(0)
+}
+
+fn record_cmd_retry_outcome_in(dir: &Path, conv_id: &str, cmd: &str, failed: bool) {
+    let key = normalize_retry_cmd(cmd);
+    if key.is_empty() || conv_id.is_empty() {
+        return;
+    }
+    let mut entries = load_cmd_retries_in(dir, conv_id);
+    if let Some(pos) = entries.iter().position(|(k, _)| k == &key) {
+        if failed {
+            entries[pos].1 = entries[pos].1.saturating_add(1);
+        } else {
+            entries.remove(pos);
+        }
+    } else if failed {
+        entries.push((key, 1));
+    } else {
+        return;
+    }
+    save_cmd_retries_in(dir, conv_id, &entries);
+}
+
+fn update_cmd_retries(conv_id: &str, cmds: &[String], failed: bool) {
+    if conv_id.is_empty() || cmds.is_empty() {
+        return;
+    }
+    let dir = pretool_state_dir();
+    for cmd in cmds {
+        record_cmd_retry_outcome_in(&dir, conv_id, cmd, failed);
+    }
+}
+
+fn post_tool_retry_commands(tool_name: &str, command_line: &str, commands_raw: &str) -> Vec<String> {
+    if tool_name == "run_command" {
+        if command_line.is_empty() {
+            return Vec::new();
+        }
+        return vec![command_line.to_string()];
+    }
+    if !tool_name.ends_with("_run_checks") {
+        return Vec::new();
+    }
+    let mut cmds = Vec::new();
+    if !commands_raw.is_empty() {
+        for el in extract_json_array_elements(commands_raw, 32) {
+            if el.trim_start().starts_with('{') {
+                if let Some(c) = extract_top_level_fields(&el, &["command"]).get("command") {
+                    if !c.is_empty() {
+                        cmds.push(c.clone());
+                    }
+                }
+            } else if !el.is_empty() {
+                cmds.push(el);
+            }
+        }
+    }
+    if cmds.is_empty() && !command_line.is_empty() {
+        cmds.push(command_line.to_string());
+    }
+    cmds
+}
+
+fn build_v3c_advisory_in(state_dir: &Path, tool_name: &str, model: &str, cur_ctx: u64, conv_id: &str, cmd: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if is_v3c_action_tool(tool_name) && !is_neon_model_name(model) && cur_ctx >= HYDROGEN_CEILING_TOK {
+        parts.push(HYDROGEN_CEILING_REASON);
+    }
+    if tool_name == "run_command" && cmd_retry_count_in(state_dir, conv_id, cmd) >= 2 {
+        parts.push(RETRY_OFFLOAD_REASON);
+    }
+    parts.join("\n")
+}
+
+fn build_v3c_advisory(tool_name: &str, model: &str, cur_ctx: u64, conv_id: &str, cmd: &str) -> String {
+    build_v3c_advisory_in(&pretool_state_dir(), tool_name, model, cur_ctx, conv_id, cmd)
+}
+
+fn read_lakshmi_vitals_model_ctx(conv_id: &str) -> (String, u64, bool) {
+    let cache = env::var("WM_HANDOFF_CACHE_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".to_string())).join(".cache/wm-handoff")
+        });
+    let san = pretool_san_id(conv_id);
+    let now = now_secs();
+    let mut paths: Vec<(PathBuf, bool)> = Vec::new();
+    if !san.is_empty() {
+        paths.push((cache.join(format!("vitals_{san}.json")), true));
+    }
+    paths.push((cache.join("vitals.json"), false));
+    for (path, specific) in paths {
+        let Ok(meta) = fs::metadata(&path) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if now.saturating_sub(mtime) >= 300 {
+            continue;
+        }
+        let Ok(txt) = fs::read_to_string(&path) else { continue };
+        let f = extract_top_level_fields(
+            &txt,
+            &[
+                "model",
+                "ctx_tok",
+                "ctx_tokens",
+                "ctx",
+                "context_tokens",
+                "ts_epoch",
+                "conv_id",
+                "conversation_id",
+            ],
+        );
+        if let Some(ts) = f.get("ts_epoch").and_then(|s| s.trim().parse::<u64>().ok()) {
+            if ts > 0 && now.saturating_sub(ts) >= 300 {
+                continue;
+            }
+        }
+        if !specific && !san.is_empty() {
+            let v_cid = f
+                .get("conversation_id")
+                .or_else(|| f.get("conv_id"))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            if !v_cid.is_empty() && pretool_san_id(v_cid) != san {
+                continue;
+            }
+        }
+        let model = f.get("model").cloned().unwrap_or_default();
+        let ctx = ["ctx_tok", "ctx_tokens", "ctx", "context_tokens"]
+            .iter()
+            .find_map(|k| f.get(*k).and_then(|s| s.trim().parse::<u64>().ok()).filter(|n| *n > 0))
+            .unwrap_or(0);
+        if !model.is_empty() || ctx > 0 {
+            return (model, ctx, specific);
+        }
+    }
+    (String::new(), 0, false)
+}
+
 fn write_bytes_atomic(path: &Path, body: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -2848,8 +3098,38 @@ impl HostKind {
     }
 }
 
+thread_local! {
+    static PRETOOL_ADVISORY: RefCell<String> = RefCell::new(String::new());
+}
+
+fn set_pretool_advisory(msg: &str) {
+    PRETOOL_ADVISORY.with(|c| *c.borrow_mut() = msg.to_string());
+}
+
+fn current_pretool_advisory() -> String {
+    PRETOOL_ADVISORY.with(|c| c.borrow().clone())
+}
+
 fn pretool_allow() {
-    println!("{{\"decision\":\"allow\"}}");
+    let adv = current_pretool_advisory();
+    if adv.is_empty() {
+        println!("{{\"decision\":\"allow\"}}");
+    } else {
+        println!("{{\"decision\":\"allow\",\"reason\":\"{}\"}}", json_escape(&adv));
+    }
+}
+
+fn emit_pretool_allow_overwrite_raw(overwrite_body: &str) {
+    let adv = current_pretool_advisory();
+    if adv.is_empty() {
+        println!("{{\"decision\":\"allow\",\"overwrite\":{}}}", overwrite_body);
+    } else {
+        println!(
+            "{{\"decision\":\"allow\",\"reason\":\"{}\",\"overwrite\":{}}}",
+            json_escape(&adv),
+            overwrite_body
+        );
+    }
 }
 
 fn pretool_decision(decision: &str, reason: &str) {
@@ -3860,9 +4140,9 @@ fn handle_read_file_rs(args: &HashMap<String, String>, transcript: &str, conv_id
     }
 
     match (ow_start, ow_end) {
-        (Some(s), Some(e)) => println!("{{\"decision\":\"allow\",\"overwrite\":{{\"StartLine\":{},\"EndLine\":{}}}}}", s, e),
-        (Some(s), None) => println!("{{\"decision\":\"allow\",\"overwrite\":{{\"StartLine\":{}}}}}", s),
-        (None, Some(e)) => println!("{{\"decision\":\"allow\",\"overwrite\":{{\"EndLine\":{}}}}}", e),
+        (Some(s), Some(e)) => emit_pretool_allow_overwrite_raw(&format!("{{\"StartLine\":{},\"EndLine\":{}}}", s, e)),
+        (Some(s), None) => emit_pretool_allow_overwrite_raw(&format!("{{\"StartLine\":{}}}", s)),
+        (None, Some(e)) => emit_pretool_allow_overwrite_raw(&format!("{{\"EndLine\":{}}}", e)),
         (None, None) => pretool_allow(),
     }
 }
@@ -5185,6 +5465,7 @@ fn should_delegate_write_to_py(content_len: usize, swarm_lease: &str) -> bool {
 }
 
 fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, guard_override: Option<&str>) {
+    set_pretool_advisory("");
     if env::var("WM_AGY_BENCH_VANILLA").ok().as_deref() == Some("1") {
         emit_pretool_allow(host);
         return;
@@ -5199,7 +5480,7 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
         return;
     }
 
-    let payload = extract_top_level_fields(&stdin_buf, &["toolCall", "conversationId", "stepIdx", "transcriptPath", "cwd"]);
+    let payload = extract_top_level_fields(&stdin_buf, &["toolCall", "conversationId", "stepIdx", "transcriptPath", "cwd", "modelName", "model"]);
     let tc_raw = payload.get("toolCall").map(|s| s.as_str()).unwrap_or("");
     let tc_fields = extract_top_level_fields(tc_raw, &["name", "args", "arguments"]);
     let tool_name = tc_fields.get("name").map(|s| s.as_str()).unwrap_or("");
@@ -5317,6 +5598,36 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
     let transcript = payload.get("transcriptPath").map(|s| s.as_str()).unwrap_or("");
     let cwd = payload.get("cwd").map(|s| s.as_str()).unwrap_or("");
 
+    let cmd_for_retry = if tool_name == "run_command" {
+        args.get("CommandLine").or_else(|| args.get("command")).map(|s| s.as_str()).unwrap_or("")
+    } else {
+        ""
+    };
+    let (t_model, t_ctx) = if transcript.is_empty() {
+        (String::new(), 0u64)
+    } else {
+        pretool_latest_model_and_ctx(transcript)
+    };
+    let (v_model, v_ctx, v_specific) = read_lakshmi_vitals_model_ctx(conv_id);
+    let p_model = payload
+        .get("modelName")
+        .or_else(|| payload.get("model"))
+        .cloned()
+        .unwrap_or_default();
+    let cur_model = if !t_model.is_empty() {
+        t_model
+    } else if !v_model.is_empty() {
+        v_model
+    } else {
+        p_model
+    };
+    let cur_ctx = if t_ctx > 0 {
+        if v_specific { t_ctx.max(v_ctx) } else { t_ctx }
+    } else {
+        v_ctx
+    };
+    set_pretool_advisory(&build_v3c_advisory(tool_name, &cur_model, cur_ctx, conv_id, cmd_for_retry));
+
     // 2. run_command compression or compound delegation
     if tool_name == "run_command" {
         if let Some(cmd_line) = args.get("CommandLine").filter(|s| !s.is_empty()) {
@@ -5340,7 +5651,7 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
             }
             match classify_run_command_rs(cmd_line) {
                 SimpleCmdOutcome::Rewrite(rewritten) => {
-                    println!("{{\"decision\":\"allow\",\"overwrite\":{{\"CommandLine\":\"{}\"}}}}", json_escape(&rewritten));
+                    emit_pretool_allow_overwrite_raw(&format!("{{\"CommandLine\":\"{}\"}}", json_escape(&rewritten)));
                     return;
                 }
                 SimpleCmdOutcome::DelegatePy => {
@@ -5351,7 +5662,7 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
                     let guard = resolve_mandala_guard_mode(guard_override);
                     if should_mandala_wrap_cmd(&guard, cmd_line) {
                         let wrapped = build_mandala_wrapper_cmd(cmd_line, cwd);
-                        println!("{{\"decision\":\"allow\",\"overwrite\":{{\"CommandLine\":\"{}\"}}}}", json_escape(&wrapped));
+                        emit_pretool_allow_overwrite_raw(&format!("{{\"CommandLine\":\"{}\"}}", json_escape(&wrapped)));
                         return;
                     }
                     pretool_allow();
@@ -5814,6 +6125,80 @@ mod tests {
         fs::write(dir.join("vitals_stale2.json"), format!(r#"{{"ts_epoch":{}}}"#, now - ttl - 10)).unwrap();
         assert_eq!(maybe_gc_stale_vitals_stamped(&dir, Some("my_conv"), now + 10, ttl), 0);
         assert!(dir.join("vitals_stale2.json").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v3c_hydrogen_ceiling_and_retry_offload_rail() {
+        assert_eq!(longevity_warn_thresh(true), 100_000);
+        assert_eq!(longevity_warn_thresh(false), 105_000);
+        assert_eq!(classify_regime(104_999, false, 0, 0, 0), ("nominal", "CONTINUE"));
+        assert_eq!(classify_regime(105_000, false, 0, 0, 0), ("conserving", "BATCH_AND_PIN"));
+        assert!(non_neon_context_watch(108_000, 91.0, "").contains("Hydrogen 105k ceiling"));
+
+        for action_tool in [
+            "run_command",
+            "write_file",
+            "edit_file",
+            "read_file",
+            "mcp_whitemagic-agy-kit_fast_apply_edits",
+            "mcp_whitemagic-agy-kit_fast_run_checks",
+        ] {
+            assert!(is_v3c_action_tool(action_tool), "expected action tool: {action_tool}");
+        }
+        assert!(!is_v3c_action_tool("some_tool"));
+        assert!(!is_v3c_action_tool("mcp_whitemagic_memory_recall"));
+
+        let dir = env::temp_dir().join(format!("wm_squeeze_v3c_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let conv = "v3c-conv-123456";
+        assert_eq!(cmd_retry_count_in(&dir, conv, "cargo test"), 0);
+        record_cmd_retry_outcome_in(&dir, conv, "cargo   test", true);
+        assert_eq!(cmd_retry_count_in(&dir, conv, "cargo test"), 1);
+        record_cmd_retry_outcome_in(&dir, conv, "  cargo\ttest ", true);
+        assert_eq!(cmd_retry_count_in(&dir, conv, "cargo test"), 2);
+        record_cmd_retry_outcome_in(&dir, conv, "pytest -q", true);
+        assert_eq!(cmd_retry_count_in(&dir, conv, "pytest -q"), 1);
+
+        // Action tool >=105k non-Neon -> [Hydrogen 105k Ceiling]
+        let adv_ceil = build_v3c_advisory_in(&dir, "edit_file", "gemini-4-hydrogen-high", 105_000, conv, "");
+        assert!(adv_ceil.contains("[Hydrogen 105k Ceiling]"));
+        assert!(!adv_ceil.contains("[Retry Offload Rail]"));
+
+        // Non-action tool at 124k stays silent
+        assert_eq!(build_v3c_advisory_in(&dir, "some_tool", "gemini-4-hydrogen-high", 124_000, conv, ""), "");
+        // Below 105k stays silent
+        assert_eq!(build_v3c_advisory_in(&dir, "edit_file", "gemini-4-hydrogen-high", 104_999, conv, ""), "");
+        // Neon does not emit Hydrogen 105k Ceiling (Neon has its own guard)
+        assert_eq!(build_v3c_advisory_in(&dir, "edit_file", "gemini-4-neon-high", 124_000, conv, ""), "");
+
+        // run_command with >=2 retries emits [Retry Offload Rail], even below 105k
+        let adv_retry = build_v3c_advisory_in(&dir, "run_command", "gemini-4-hydrogen-high", 40_000, conv, "cargo test");
+        assert!(adv_retry.contains("[Retry Offload Rail]"));
+        assert!(adv_retry.contains("wm-fleet immortal"));
+        assert!(adv_retry.contains("wm-grok-fleet --preset patch --confined"));
+        assert!(!adv_retry.contains("[Hydrogen 105k Ceiling]"));
+
+        // Combined ceiling + retry offload when both trigger
+        let adv_both = build_v3c_advisory_in(&dir, "run_command", "gemini-4-hydrogen-high", 110_000, conv, "cargo test");
+        assert!(adv_both.contains("[Hydrogen 105k Ceiling]"));
+        assert!(adv_both.contains("[Retry Offload Rail]"));
+
+        // Success clears only the succeeded command while keeping other failing commands
+        record_cmd_retry_outcome_in(&dir, conv, "cargo test", false);
+        assert_eq!(cmd_retry_count_in(&dir, conv, "cargo test"), 0);
+        assert_eq!(cmd_retry_count_in(&dir, conv, "pytest -q"), 1);
+        assert_eq!(build_v3c_advisory_in(&dir, "run_command", "gemini-4-hydrogen-high", 40_000, conv, "cargo test"), "");
+
+        let cmds = post_tool_retry_commands(
+            "mcp_whitemagic-agy-kit_fast_run_checks",
+            "",
+            r#"[{"name":"t1","command":"cargo check"},{"name":"t2","command":"pytest -q"}]"#,
+        );
+        assert_eq!(cmds, vec!["cargo check".to_string(), "pytest -q".to_string()]);
 
         let _ = fs::remove_dir_all(&dir);
     }

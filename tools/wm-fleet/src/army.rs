@@ -1377,6 +1377,8 @@ fn execute_one_tick(
                 timeout_sec.to_string(),
                 "--out-patch".into(),
                 out_patch.to_string_lossy().into_owned(),
+                "--edict-id".into(),
+                eid.clone(),
                 "--json".into(),
             ]);
             if isolation_str != "none" {
@@ -1417,6 +1419,8 @@ fn execute_one_tick(
                 paths.stashes_dir.to_string_lossy().into_owned(),
                 "--mission-id".into(),
                 eid.clone(),
+                "--edict-id".into(),
+                eid.clone(),
                 "--out-patch".into(),
                 out_patch.to_string_lossy().into_owned(),
                 "--json".into(),
@@ -1446,6 +1450,9 @@ fn execute_one_tick(
 
     let mut child_cmd = Command::new(&exe_bin);
     child_cmd.args(&args).stdin(Stdio::null());
+    if plan.strategy.as_str() != "scouts" {
+        child_cmd.env("WM_EDICT_ID", &eid);
+    }
     if isolation_str == "kvm" {
         if let Some(ref receipt) = kekkai_prescreen_receipt {
             child_cmd
@@ -2413,6 +2420,8 @@ mod tests {
 
         // Write initial RUN signal (seq=1)
         fs::write(&ctrl, r#"{"directive":"RUN","seq":1,"target_mission_id":"","reason":""}"#).unwrap();
+        // Keep the resumed success path off any live ide_chat.db.
+        let _braid_guard = crate::BraidEnvGuard::isolate(Some(&td.join("no_ide_chat.db")), None, None);
 
         // Runner writes partial progress on attempt 1, then simulates an operator issuing PIVOT (seq=2)
         // Verify fails on attempt 1 ("PARTIAL" != "FINAL"), so immortal checks preemption right after attempt 1!

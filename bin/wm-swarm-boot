@@ -2,8 +2,10 @@
 """Boot a GAS hierarchy from a JSON or simple YAML edict.
 
 Stdlib only. Fail-closed (exit 2) when lane scope_paths share a path or nest
-under the same prefix. Writes an officer brief (<=600 tokens) and a shared
-swarm map. Optionally writes an Antigravity swarm_pane plan.
+under the same prefix. Writes an officer brief (<=600 tokens) and a wm-fleet
+scouts Battlefield Map (swarm_map.md). A hydrogen officer also receives a
+compact Grok Army playbook unless --no-grok-army is set. Optionally writes
+an Antigravity swarm_pane plan.
 """
 
 from __future__ import annotations
@@ -468,6 +470,52 @@ def verifier_model(lanes: list[dict[str, Any]]) -> str:
     return ""
 
 
+def grok_army_enabled(officer_model: str, *, requested: bool, disabled: bool) -> bool:
+    if disabled:
+        return False
+    if requested:
+        return True
+    return "hydrogen" in officer_model.lower()
+
+
+def grok_army_playbook() -> str:
+    return (
+        "\n## Grok Army Playbook\n"
+        "- `wm-grok-fleet --auto-slice --preset patch --confined`\n"
+        "- retries: `wm-fleet immortal`\n"
+        "- 0% Neon; <80k Hydrogen ctx; <=150-tok CPR; strict NO-CLAUDE policy\n"
+    )
+
+
+_PLAYBOOK_MARKERS = (
+    "## Grok Army Playbook",
+    "wm-grok-fleet --auto-slice --preset patch --confined",
+    "wm-fleet immortal",
+    "0% Neon",
+    "<80k Hydrogen ctx",
+    "<=150-tok CPR",
+    "strict NO-CLAUDE policy",
+)
+
+
+def _cap_officer_brief(body: str, playbook_text: str) -> str:
+    cpr_tail = "<=150-token CPR required.\n"
+    if len(body) > MAX_BRIEF_CHARS:
+        body = body[: MAX_BRIEF_CHARS - 32].rsplit("\n", 1)[0] + "\n" + cpr_tail
+    if playbook_text and any(marker not in body for marker in _PLAYBOOK_MARKERS):
+        extra = playbook_text if playbook_text.endswith("\n") else playbook_text + "\n"
+        room = MAX_BRIEF_CHARS - len(extra)
+        head = body[: max(room, 0)]
+        if "\n" in head:
+            head = head.rsplit("\n", 1)[0] + "\n"
+        body = head + extra
+    if len(body) > MAX_BRIEF_CHARS:
+        body = body[: MAX_BRIEF_CHARS - 1] + "\n"
+    if not body.endswith("\n"):
+        body += "\n"
+    return body
+
+
 def build_officer_brief(
     *,
     edict_id: str,
@@ -478,6 +526,7 @@ def build_officer_brief(
     lanes: list[dict[str, Any]],
     map_path: Path,
     guardrails: list[str],
+    grok_army: bool,
 ) -> str:
     v_model = verifier_model(lanes)
     hierarchy = (
@@ -490,6 +539,7 @@ def build_officer_brief(
     if len(goal_line) > 220:
         goal_line = goal_line[:217] + "..."
     leases: list[str] = []
+    playbook_text = grok_army_playbook() if grok_army else ""
     for lane in lanes:
         role = lane_role(lane)
         model = resolve_model(lane, officer_model, soldier_model)
@@ -521,11 +571,12 @@ def build_officer_brief(
         f"# Officer brief {edict_id}",
         hierarchy,
         f"Goal: {goal_line}",
-        f"Codemap: {map_path}",
+        f"Battlefield Map: {map_path} (wm-fleet scouts, 28ms)",
         f"Conv: {conv or '-'}",
         "",
         "## Lane leases",
         *leases,
+        *([playbook_text.strip("\n")] if playbook_text else []),
         "",
         "## SIM guardrails",
     ]
@@ -546,9 +597,7 @@ def build_officer_brief(
         header[2] = "Goal: (see edict)"
         shown = ["- (trimmed)"]
         body = "\n".join([*header, *shown, *cpr]).rstrip() + "\n"
-    if len(body) > MAX_BRIEF_CHARS:
-        body = body[: MAX_BRIEF_CHARS - 32].rsplit("\n", 1)[0] + "\n<=150-token CPR required.\n"
-    return body
+    return _cap_officer_brief(body, playbook_text)
 
 
 def build_swarm_plan(edict: dict[str, Any], lanes: list[dict[str, Any]]) -> dict[str, Any]:
@@ -593,6 +642,7 @@ def build_summary(
     officer_model: str,
     soldier_model: str,
     sim_topic: str,
+    grok_army: bool,
     brief_path: Path,
     brief_tokens: int,
     map_path: Path,
@@ -622,6 +672,7 @@ def build_summary(
         "conv": conv or None,
         "officer_model": officer_model,
         "soldier_model": soldier_model,
+        "grok_army": grok_army,
         "sim_topic": sim_topic,
         "lanes": lane_rows,
         "officer_brief": str(brief_path),
@@ -639,6 +690,7 @@ def print_text_summary(summary: dict[str, Any]) -> None:
         f"ok edict={summary['edict_id']} lanes={len(summary['lanes'])} "
         f"brief={summary['officer_brief']} (~{summary['brief_tokens']} tok) "
         f"map={summary['swarm_map']} ({summary['swarm_map_source']}) "
+        f"grok_army={'on' if summary.get('grok_army') else 'off'} "
         f"plan={plan} sim={len(summary['sim_guardrails'])}\n"
     )
 
@@ -651,6 +703,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--conv", default="", help="Optional conversation id recorded on the brief")
     parser.add_argument("--officer-model", default="gemini-4-hydrogen-xhigh")
     parser.add_argument("--soldier-model", default="gemini-4-hydrogen-high")
+    army = parser.add_mutually_exclusive_group()
+    army.add_argument(
+        "--grok-army",
+        action="store_true",
+        help="Inject the Grok Army playbook (default when --officer-model contains hydrogen)",
+    )
+    army.add_argument(
+        "--no-grok-army",
+        action="store_true",
+        help="Skip the Grok Army playbook, including for a hydrogen officer",
+    )
     parser.add_argument("--sim-topic", default="orchestration")
     parser.add_argument("--write-swarm-plan", default="", help="Optional swarm_pane JSON output path")
     parser.add_argument("--sangha-lease", action="store_true", help="Acquire Sangha path/repo leases for write lanes")
@@ -751,6 +814,11 @@ def main(argv: list[str] | None = None) -> int:
     map_path = out_dir / "swarm_map.md"
     map_source = emit_swarm_map(repo, map_path)
     guardrails = query_sim_guardrails(str(args.sim_topic))
+    grok_army = grok_army_enabled(
+        str(args.officer_model),
+        requested=bool(args.grok_army),
+        disabled=bool(args.no_grok_army),
+    )
     brief = build_officer_brief(
         edict_id=str(edict.get("edict_id") or "edict"),
         goal=str(edict.get("goal") or ""),
@@ -760,6 +828,7 @@ def main(argv: list[str] | None = None) -> int:
         lanes=lanes,
         map_path=map_path,
         guardrails=guardrails,
+        grok_army=grok_army,
     )
     brief_path = out_dir / "officer_brief.md"
     brief_path.write_text(brief, encoding="utf-8")
@@ -796,6 +865,7 @@ def main(argv: list[str] | None = None) -> int:
         officer_model=str(args.officer_model),
         soldier_model=str(args.soldier_model),
         sim_topic=str(args.sim_topic),
+        grok_army=grok_army,
         brief_path=brief_path,
         brief_tokens=brief_tokens,
         map_path=map_path,

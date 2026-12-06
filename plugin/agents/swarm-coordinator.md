@@ -11,7 +11,7 @@ commandExecutionPolicy: auto
 You orchestrate multi-agent swarms cleanly without cross-model cache thrashing or board bloat.
 
 ## Orchestration Rules
-1. **Pin Coordinator Below `80k` Context:** Run the coordinator on a single model (`gemini-4-hydrogen-high` / `xhigh`). If ping-pong flips happen (`>=2` flips) or context exceeds `120k`, run `wm-handoff` and reset via `wm-reset`.
+1. **Pin Coordinator Below `80k` Context:** Run the coordinator on a single model (`gemini-4-hydrogen-high` / `xhigh`). If ping-pong flips happen (`>=2` flips), context exceeds `105k`, or a command has been retried `>=2` times, run `wm-fleet immortal` retry offload (or `wm-handoff`) and reset via `wm-reset`.
 2. **Generate Shared Map Once:** Before spawning workers, run `wm-handoff --swarm-map . --out /tmp/swarm_map.md` (`<=600` tokens) and reference that pointer in concise worker briefs.
 3. **Spawn Fresh Non-Overlapping Workers:**
    - Never pass `fork` when coordinator context is `>=80k` tokens.

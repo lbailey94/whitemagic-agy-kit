@@ -216,7 +216,17 @@ IGNORED_HINT_NAMES = {".git", "node_modules", "__pycache__", ".DS_Store"}
 NEON_WARN_TOK = 100_000
 NEON_ESCALATE_TOK = 120_000
 RED_CLIFF_TOK = 165_000
+HYDROGEN_CEILING_TOK = 105_000
+HYDROGEN_CEILING_REASON = (
+    "[Hydrogen 105k Ceiling] Non-Neon context is >=105k. Hand off via `wm-fleet immortal` "
+    "or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff."
+)
+RETRY_OFFLOAD_REASON = (
+    "[Retry Offload Rail] Normalized command retry_count >= 2. Offload via `wm-fleet immortal` "
+    "or `wm-grok-fleet --preset patch --confined`."
+)
 _CLIFF_SHIELD_MSG = ""
+_V3C_ADVISORY = ""
 
 
 def _is_neon_model(model: str) -> bool:
@@ -303,12 +313,85 @@ def _arm_cliff_shield(payload) -> None:
         _CLIFF_SHIELD_MSG = ""
 
 
+def _normalize_retry_cmd(cmd: str) -> str:
+    return " ".join(str(cmd or "").split())
+
+
+def _is_v3c_action_tool(tool_name: str) -> bool:
+    name = str(tool_name or "")
+    return name in {"run_command", "write_file", "edit_file", "read_file"} or name.endswith("_apply_edits") or name.endswith("_run_checks")
+
+
+def _cmd_retries_path(conv_id: str) -> str:
+    return os.path.join(_state_dir(), "cmd_retries_{}.json".format(_san_conv_id(conv_id)))
+
+
+def _cmd_retry_count(conv_id: str, cmd: str) -> int:
+    key = _normalize_retry_cmd(cmd)
+    if not key or not conv_id:
+        return 0
+    path = _cmd_retries_path(conv_id)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.loads(fh.read() or "{}")
+    except Exception:
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    entry = data.get(key)
+    if isinstance(entry, bool):
+        return 0
+    if isinstance(entry, (int, float)):
+        return int(entry)
+    if isinstance(entry, dict):
+        raw = entry.get("retry_count")
+        if isinstance(raw, bool):
+            return 0
+        if isinstance(raw, (int, float)):
+            return int(raw)
+        if isinstance(raw, str) and raw.strip().isdigit():
+            return int(raw.strip())
+    return 0
+
+
+def _build_v3c_advisory(tool_name: str, model: str, cur_ctx: int, conv_id: str, cmd: str) -> str:
+    parts = []
+    is_neon = "neon" in str(model or "").lower()
+    if _is_v3c_action_tool(tool_name) and not is_neon and int(cur_ctx or 0) >= HYDROGEN_CEILING_TOK:
+        parts.append(HYDROGEN_CEILING_REASON)
+    if tool_name == "run_command" and _cmd_retry_count(conv_id, cmd) >= 2:
+        parts.append(RETRY_OFFLOAD_REASON)
+    return "\n".join(parts)
+
+
+def _arm_v3c_advisory(tool_name: str, args, payload) -> None:
+    global _V3C_ADVISORY
+    _V3C_ADVISORY = ""
+    if not _is_v3c_action_tool(tool_name):
+        return
+    try:
+        cur_model, cur_ctx, _, _ = _resolve_lakshmi_context(payload)
+        cmd = ""
+        if tool_name == "run_command" and isinstance(args, dict):
+            cmd = str(args.get("CommandLine") or args.get("command") or "")
+        conv_id = str((payload or {}).get("conversationId") or (payload or {}).get("session_id") or "")
+        _V3C_ADVISORY = _build_v3c_advisory(tool_name, cur_model, cur_ctx, conv_id, cmd)
+    except Exception:
+        _V3C_ADVISORY = ""
+
+
+def _combined_soft_advisory() -> str:
+    parts = [p for p in (_CLIFF_SHIELD_MSG, _V3C_ADVISORY) if p]
+    return "\n".join(parts)
+
+
 def emit(obj):
-    if _CLIFF_SHIELD_MSG and isinstance(obj, dict):
+    advisory = _combined_soft_advisory()
+    if advisory and isinstance(obj, dict):
         if obj.get("decision") == "allow":
             obj = dict(obj)
             prev = str(obj.get("reason") or "")
-            obj["reason"] = (prev + "\n" if prev else "") + _CLIFF_SHIELD_MSG
+            obj["reason"] = (prev + "\n" if prev else "") + advisory
         elif (
             isinstance(obj.get("hookSpecificOutput"), dict)
             and obj["hookSpecificOutput"].get("permissionDecision") == "allow"
@@ -317,7 +400,7 @@ def emit(obj):
             hso = dict(obj["hookSpecificOutput"])
             hso.setdefault("hookEventName", "PreToolUse")
             prev_ctx = str(hso.get("additionalContext") or "")
-            hso["additionalContext"] = (prev_ctx + "\n" if prev_ctx else "") + _CLIFF_SHIELD_MSG
+            hso["additionalContext"] = (prev_ctx + "\n" if prev_ctx else "") + advisory
             obj["hookSpecificOutput"] = hso
     sys.stdout.write(json.dumps(obj, ensure_ascii=False))
     sys.stdout.flush()
@@ -2738,8 +2821,9 @@ def handle_call_mcp_tool(args, payload):
 
 
 def main():
-    global _CLIFF_SHIELD_MSG
+    global _CLIFF_SHIELD_MSG, _V3C_ADVISORY
     _CLIFF_SHIELD_MSG = ""
+    _V3C_ADVISORY = ""
     host = "agy"
     event = ""
     cli_args = sys.argv[1:]
@@ -2781,6 +2865,7 @@ def main():
         return
 
     _arm_cliff_shield(payload)
+    _arm_v3c_advisory(tool_name, args, payload)
 
     # 1. Data-loss guard + Huginn-1 Kekkai neural firewall (only compile patterns when shell cmds exist)
     env_guard = check_env_write_guard(tool_name, args)
