@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""
+wm-fleet-digest — Fast (<2s, <=3800B) 24h rollup across Waterfall chains,
+Grok Fleet DBs, wm-squeeze / AGY telemetry, Sangha board/chat, and GitHub notifications.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+HARD_MAX_BYTES = 3800
+LANE_TIMEOUT_S = 1.5
+
+
+def _parse_ts(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _collect_waterfall(cutoff: float) -> dict[str, Any]:
+    root = HOME / ".local" / "share" / "whitemagic" / "waterfall"
+    pours = 0
+    dup_pours = 0
+    dedup_reused = 0
+    tracks: set[str] = set()
+    t0_toks: list[int] = []
+    if not root.is_dir():
+        return {"pours": 0, "dup_pours": 0, "dedup_reused": 0, "tracks": 0, "turn0_avg": 0, "turn0_max": 0}
+    for chain_p in root.glob("*/chain.jsonl"):
+        track = chain_p.parent.name
+        last_by_conv: dict[str, float] = {}
+        try:
+            for line in chain_p.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ts = _parse_ts(rec.get("timestamp_utc") or rec.get("ts_utc") or rec.get("ts"))
+                if ts is None or ts < cutoff:
+                    continue
+                pours += 1
+                tracks.add(track)
+                if rec.get("dedup_reused"):
+                    dedup_reused += 1
+                tok = rec.get("turn0_tokens")
+                if isinstance(tok, (int, float)) and tok > 0:
+                    t0_toks.append(int(tok))
+                cid = str(rec.get("conv_id") or rec.get("source_conv") or "").strip()
+                if cid:
+                    prev_ts = last_by_conv.get(cid)
+                    if prev_ts is not None and abs(ts - prev_ts) <= 90.0:
+                        dup_pours += 1
+                    last_by_conv[cid] = ts
+        except OSError:
+            continue
+    return {
+        "pours": pours,
+        "dup_pours": dup_pours,
+        "dedup_reused": dedup_reused,
+        "tracks": len(tracks),
+        "turn0_avg": round(sum(t0_toks) / len(t0_toks)) if t0_toks else 0,
+        "turn0_max": max(t0_toks) if t0_toks else 0,
+    }
+
+
+def _collect_grok_fleet(cutoff: float) -> dict[str, Any]:
+    db_paths: list[Path] = []
+    for pat in (
+        str(HOME / ".local" / "share" / "whitemagic" / "grok_fleet" / "*.db"),
+        str(HOME / ".local" / "state" / "whitemagic" / "grok_fleet" / "**" / "*.db"),
+    ):
+        db_paths.extend(Path(p) for p in glob.glob(pat, recursive=True))
+    seen: set[Path] = set()
+    done = failed = other = 0
+    wall_s = 0.0
+    in_tok = out_tok = est_jobs = 0
+    err_counts: dict[str, int] = {}
+    t_deadline = time.monotonic() + LANE_TIMEOUT_S
+
+    for dbp in sorted(db_paths):
+        if time.monotonic() > t_deadline:
+            break
+        try:
+            rp = dbp.resolve()
+        except OSError:
+            continue
+        if rp in seen or not rp.is_file():
+            continue
+        seen.add(rp)
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{rp}?mode=ro", uri=True, timeout=0.4)
+            conn.row_factory = sqlite3.Row
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if not cols:
+                continue
+            has_te = "telemetry_estimated" in cols
+            sel = "status, wall_s, input_tokens, output_tokens, error, started_at, finished_at" + (
+                ", telemetry_estimated" if has_te else ""
+            )
+            for row in conn.execute(f"SELECT {sel} FROM jobs").fetchall():
+                ts = _parse_ts(row["finished_at"]) or _parse_ts(row["started_at"])
+                if ts is not None and ts < cutoff:
+                    continue
+                if ts is None and rp.stat().st_mtime < cutoff:
+                    continue
+                st = str(row["status"] or "")
+                if st == "done":
+                    done += 1
+                elif st == "failed":
+                    failed += 1
+                    err = str(row["error"] or "unknown").splitlines()[0][:60]
+                    key = err.split("(")[0].strip() or err
+                    err_counts[key] = err_counts.get(key, 0) + 1
+                else:
+                    other += 1
+                wall_s += float(row["wall_s"] or 0.0)
+                in_tok += int(row["input_tokens"] or 0)
+                out_tok += int(row["output_tokens"] or 0)
+                if has_te and row["telemetry_estimated"]:
+                    est_jobs += 1
+        except Exception:
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    top_errs = [
+        {"cause": k, "count": v}
+        for k, v in sorted(err_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]
+    ]
+    return {
+        "dbs": len(seen),
+        "done": done,
+        "failed": failed,
+        "other": other,
+        "wall_s": round(wall_s, 1),
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "estimated_jobs": est_jobs,
+        "top_errors": top_errs,
+    }
+
+
+def _collect_squeeze_and_agy(cutoff: float) -> dict[str, Any]:
+    sq_path = HOME / ".local" / "share" / "whitemagic" / "wm_squeeze_stats.jsonl"
+    sq_cmds = sq_raw = sq_out = sq_hits = sq_pipe = sq_pipe_raw = sq_pipe_out = 0
+    if sq_path.is_file():
+        try:
+            for line in sq_path.read_text(encoding="utf-8", errors="replace").splitlines()[-5000:]:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ts = _parse_ts(rec.get("ts"))
+                if ts is None or ts < cutoff:
+                    continue
+                r_b = int(rec.get("raw") or 0)
+                o_b = int(rec.get("out") or 0)
+                sq_cmds += 1
+                sq_raw += r_b
+                sq_out += o_b
+                if rec.get("cache_hit"):
+                    sq_hits += 1
+                if str(rec.get("cmd") or "") == "pipe":
+                    sq_pipe += 1
+                    sq_pipe_raw += r_b
+                    sq_pipe_out += o_b
+        except OSError:
+            pass
+
+    agy_path = HOME / ".local" / "share" / "whitemagic" / "agy_telemetry.jsonl"
+    agy_sessions = 0
+    agy_spills = 0
+    hits: list[float] = []
+    models: dict[str, int] = {}
+    if agy_path.is_file():
+        try:
+            for line in agy_path.read_text(encoding="utf-8", errors="replace").splitlines()[-3000:]:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ts = _parse_ts(rec.get("ts_epoch") or rec.get("ts"))
+                if ts is None or ts < cutoff:
+                    continue
+                agy_sessions += 1
+                agy_spills += int(rec.get("spills") or 0)
+                hp = rec.get("last_hit_pct")
+                if isinstance(hp, (int, float)):
+                    hits.append(float(hp))
+                mdl = str(rec.get("model") or "").strip()
+                if mdl:
+                    models[mdl] = models.get(mdl, 0) + 1
+        except OSError:
+            pass
+
+    sq_pct = round(100.0 * (1.0 - sq_out / sq_raw), 1) if sq_raw > 0 else 0.0
+    pipe_pct = round(100.0 * (1.0 - sq_pipe_out / sq_pipe_raw), 1) if sq_pipe_raw > 0 else 0.0
+    return {
+        "squeeze": {
+            "cmds": sq_cmds,
+            "raw_kb": round(sq_raw / 1024.0, 1),
+            "out_kb": round(sq_out / 1024.0, 1),
+            "saved_pct": sq_pct,
+            "cache_hits": sq_hits,
+            "pipe_cmds": sq_pipe,
+            "pipe_saved_pct": pipe_pct,
+        },
+        "agy": {
+            "entries": agy_sessions,
+            "avg_hit_pct": round(sum(hits) / len(hits), 1) if hits else 0.0,
+            "spills": agy_spills,
+            "top_models": dict(sorted(models.items(), key=lambda kv: -kv[1])[:3]),
+        },
+    }
+
+
+def _collect_sangha_board_gh(cutoff: float, *, dry_run: bool) -> dict[str, Any]:
+    board_dir = HOME / "SharedWorkspace" / "board"
+    board_recent = 0
+    if board_dir.is_dir():
+        try:
+            for entry in os.scandir(board_dir):
+                if entry.name.endswith(".md") and entry.stat().st_mtime >= cutoff:
+                    board_recent += 1
+        except OSError:
+            pass
+
+    ide_active = ide_archived = None
+    for cand in (
+        HOME / ".local" / "share" / "whitemagic" / "sangha_ide_chat.db",
+        HOME / ".local" / "share" / "whitemagic" / "ide_chat.db",
+        HOME / "SharedWorkspace" / "ide_chat.db",
+    ):
+        if cand.is_file():
+            try:
+                conn = sqlite3.connect(f"file:{cand}?mode=ro", uri=True, timeout=0.3)
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "sessions" in tables:
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+                    if "archived" in cols:
+                        ide_active = conn.execute("SELECT COUNT(*) FROM sessions WHERE coalesce(archived,0)=0").fetchone()[0]
+                        ide_archived = conn.execute("SELECT COUNT(*) FROM sessions WHERE coalesce(archived,0)!=0").fetchone()[0]
+                conn.close()
+                break
+            except Exception:
+                pass
+
+    if ide_active is None:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8787/api/chat/sessions", timeout=0.6) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                sess = data.get("sessions") or []
+                if isinstance(sess, list):
+                    ide_active = sum(1 for s in sess if not s.get("archived"))
+                    ide_archived = sum(1 for s in sess if s.get("archived"))
+        except Exception:
+            pass
+
+    gh_notifs: list[str] = []
+    gh_status = "skipped_dry_run" if dry_run else "ok"
+    if not dry_run:
+        try:
+            cp = subprocess.run(
+                ["gh", "api", "notifications?per_page=20"],
+                capture_output=True,
+                text=True,
+                timeout=LANE_TIMEOUT_S,
+            )
+            if cp.returncode == 0:
+                items = json.loads(cp.stdout or "[]")
+                seen_keys: set[str] = set()
+                for it in items if isinstance(items, list) else []:
+                    repo = ((it.get("repository") or {}).get("full_name") or "").strip()
+                    subj = ((it.get("subject") or {}).get("title") or "").strip()
+                    reason = str(it.get("reason") or "").strip()
+                    k = f"{repo}|{subj}"
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        gh_notifs.append(f"{reason}:{repo}:{subj[:50]}")
+            else:
+                gh_status = f"rc={cp.returncode}"
+        except Exception as exc:
+            gh_status = f"err:{type(exc).__name__}"
+
+    return {
+        "board_24h": board_recent,
+        "ide_active": ide_active,
+        "ide_archived": ide_archived,
+        "gh_status": gh_status,
+        "gh_notifs": gh_notifs[:6],
+    }
+
+
+def build_digest(hours: float = 24.0, *, dry_run: bool = False) -> dict[str, Any]:
+    t0 = time.monotonic()
+    cutoff = time.time() - max(0.1, float(hours)) * 3600.0
+    wf = _collect_waterfall(cutoff)
+    gf = _collect_grok_fleet(cutoff)
+    tel = _collect_squeeze_and_agy(cutoff)
+    sb = _collect_sangha_board_gh(cutoff, dry_run=dry_run)
+    return {
+        "schema": "wm-fleet-digest/1.0",
+        "hours": hours,
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        "waterfall": wf,
+        "grok_fleet": gf,
+        "squeeze": tel["squeeze"],
+        "agy": tel["agy"],
+        "sangha_board": sb,
+    }
+
+
+def _fit_json_bytes(payload: dict[str, Any], limit: int) -> str:
+    txt = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if len(txt.encode("utf-8")) <= limit:
+        return txt
+    trimmed = json.loads(txt)
+    for path in (
+        ("sangha_board", "gh_notifs"),
+        ("grok_fleet", "top_errors"),
+        ("agy", "top_models"),
+    ):
+        cur = trimmed
+        for k in path[:-1]:
+            cur = cur.get(k, {})
+        if isinstance(cur, dict) and path[-1] in cur:
+            cur[path[-1]] = [] if isinstance(cur[path[-1]], list) else {}
+        txt = json.dumps(trimmed, separators=(",", ":"), ensure_ascii=False)
+        if len(txt.encode("utf-8")) <= limit:
+            return txt
+    return txt[:limit]
+
+
+def _format_text(d: dict[str, Any], limit: int) -> str:
+    wf = d["waterfall"]
+    gf = d["grok_fleet"]
+    sq = d["squeeze"]
+    ag = d["agy"]
+    sb = d["sangha_board"]
+    lines = [
+        f"=== wm-fleet-digest ({d['hours']}h | {d['elapsed_ms']}ms) ===",
+        f"Waterfall: pours={wf['pours']} dup90s={wf['dup_pours']} dedup_reused={wf['dedup_reused']} tracks={wf['tracks']} turn0_avg={wf['turn0_avg']} max={wf['turn0_max']}",
+        f"GrokFleet: dbs={gf['dbs']} done={gf['done']} fail={gf['failed']} other={gf['other']} wall={gf['wall_s']}s tok={gf['input_tokens']}in/{gf['output_tokens']}out est={gf['estimated_jobs']}",
+    ]
+    if gf["top_errors"]:
+        lines.append("  top_err: " + "; ".join(f"{e['count']}x {e['cause']}" for e in gf["top_errors"]))
+    lines.extend([
+        f"Squeeze: cmds={sq['cmds']} {sq['raw_kb']}KB->{sq['out_kb']}KB (-{sq['saved_pct']}%) hits={sq['cache_hits']} pipe={sq['pipe_cmds']} (-{sq['pipe_saved_pct']}%)",
+        f"AGY: entries={ag['entries']} avg_hit={ag['avg_hit_pct']}% spills={ag['spills']} models={ag['top_models']}",
+        f"Sangha/Board: board_24h={sb['board_24h']} ide_active={sb['ide_active']} ide_arch={sb['ide_archived']} gh={sb['gh_status']} ({len(sb['gh_notifs'])})",
+    ])
+    for n in sb["gh_notifs"]:
+        lines.append(f"  gh: {n}")
+    out = "\n".join(lines)
+    raw_b = out.encode("utf-8")
+    if len(raw_b) > limit:
+        out = raw_b[: max(0, limit - 4)].decode("utf-8", errors="ignore") + "\n..."
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Fast (<2s, <4KB) 24h fleet & telemetry digest")
+    ap.add_argument("--hours", type=float, default=24.0)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="Skip live gh notifications call")
+    ap.add_argument("--max-bytes", type=int, default=HARD_MAX_BYTES)
+    args = ap.parse_args()
+
+    cap = max(256, min(HARD_MAX_BYTES, int(args.max_bytes)))
+    digest = build_digest(hours=args.hours, dry_run=args.dry_run)
+    if args.json:
+        print(_fit_json_bytes(digest, cap))
+    else:
+        print(_format_text(digest, cap))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

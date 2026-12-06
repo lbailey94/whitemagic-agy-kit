@@ -18,11 +18,13 @@ use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_MAX_BYTES: usize = 8_200;
+/// `--pipe` budget when `--max-bytes` is omitted. `--safe` stays on `DEFAULT_MAX_BYTES`.
+const PIPE_DEFAULT_MAX_BYTES: usize = 5_120;
 const MAX_LINE_CHARS: usize = 320;
 const SPILL_DIR: &str = "/tmp/wm-squeeze";
 const CACHE_TTL_SECS: u64 = 300;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Cargo,
     Pytest,
@@ -744,6 +746,152 @@ fn spill_raw(raw: &str) -> Option<String> {
     Some(path)
 }
 
+fn last_cr_segment(line: &str) -> &str {
+    if let Some(rest) = line.rsplit('\r').find(|s| !s.trim().is_empty()) {
+        rest.trim_end()
+    } else {
+        ""
+    }
+}
+
+fn is_braille_spinner(c: char) -> bool {
+    matches!(c, '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏' | '◐' | '◓' | '◑' | '◒')
+}
+
+fn leading_percent(t: &str) -> bool {
+    let b = t.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    i > 0 && i <= 3 && b.get(i) == Some(&b'%')
+}
+
+fn trailing_percent(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.last() != Some(&b'%') {
+        return false;
+    }
+    let mut digits = 0usize;
+    let mut i = b.len() - 1;
+    while i > 0 && b[i - 1].is_ascii_digit() {
+        digits += 1;
+        i -= 1;
+        if digits >= 3 {
+            break;
+        }
+    }
+    (1..=3).contains(&digits)
+}
+
+fn looks_like_progress_bar(t: &str) -> bool {
+    let has_bracket = t.contains('[') && t.contains(']');
+    let has_fill = t.contains('=') || t.contains('>') || t.contains('#') || t.contains('█') || t.contains('▓') || t.contains('░');
+    if has_bracket && has_fill {
+        return true;
+    }
+    let mut barish = 0usize;
+    let mut other = 0usize;
+    for c in t.chars() {
+        if "[]=>#█▓░▒─-_. ".contains(c) || c.is_ascii_digit() || c == '%' {
+            barish += 1;
+        } else if !c.is_whitespace() {
+            other += 1;
+        }
+    }
+    other == 0 && barish >= 4 && (t.contains('%') || t.contains('[') || t.contains('█') || t.contains('='))
+}
+
+/// Residual `\r` spinner / percent / bar frames that survive terminal normalization.
+fn is_progress_noise_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut saw_spin = false;
+    let mut saw_dash = false;
+    let mut spinner_only = true;
+    for c in t.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if is_braille_spinner(c) || matches!(c, '|' | '/' | '\\') {
+            saw_spin = true;
+            continue;
+        }
+        if c == '-' {
+            saw_dash = true;
+            continue;
+        }
+        spinner_only = false;
+        break;
+    }
+    if spinner_only && (saw_spin || (saw_dash && t.chars().filter(|c| !c.is_whitespace()).count() == 1)) {
+        return true;
+    }
+    if leading_percent(t) {
+        return true;
+    }
+    if t.chars().next().is_some_and(is_braille_spinner) {
+        return true;
+    }
+    if looks_like_progress_bar(t) && (trailing_percent(t) || !t.chars().any(|c| c.is_ascii_alphabetic())) {
+        return true;
+    }
+    if trailing_percent(t) {
+        let first = t.chars().next().unwrap();
+        let letters = t.chars().any(|c| c.is_ascii_alphabetic());
+        if is_braille_spinner(first) || matches!(first, '|' | '/' | '\\') || !letters {
+            return true;
+        }
+    }
+    false
+}
+
+fn compact_long_json_line(line: &str) -> String {
+    let payload = line.trim();
+    if payload.len() > 320 && (payload.starts_with('{') || payload.starts_with('[')) {
+        let head = slice_utf8_prefix(payload, 64);
+        let tail = slice_utf8_suffix(payload, 40);
+        format!("{head} ... [json compacted {} bytes] ... {tail}", payload.len())
+    } else {
+        line.trim_end().to_string()
+    }
+}
+
+/// Generic pipe compaction: blank-line collapse, progress-noise drop, long JSON preview,
+/// then the same consecutive-dedup + line clamp used by `Kind::Ls`.
+fn compress_generic(norm: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    for line in norm.lines() {
+        let logical = last_cr_segment(line);
+        if logical.trim().is_empty() {
+            kept.push(String::new());
+            continue;
+        }
+        if is_progress_noise_line(logical) {
+            continue;
+        }
+        kept.push(compact_long_json_line(logical));
+    }
+    let mut collapsed: Vec<String> = Vec::with_capacity(kept.len());
+    let mut prev_blank = false;
+    for line in kept {
+        let blank = line.trim().is_empty();
+        if blank {
+            if prev_blank {
+                continue;
+            }
+            prev_blank = true;
+            collapsed.push(String::new());
+        } else {
+            prev_blank = false;
+            collapsed.push(line);
+        }
+    }
+    dedup_consecutive(collapsed.into_iter().map(|l| clamp_line(&l, MAX_LINE_CHARS)).collect()).join("\n")
+}
+
 fn squeeze(raw: &str, kind: Kind, max_bytes: usize) -> (String, bool) {
     let norm = normalize_terminal(raw);
     let body = match kind {
@@ -753,7 +901,8 @@ fn squeeze(raw: &str, kind: Kind, max_bytes: usize) -> (String, bool) {
         Kind::Linter => compress_linter(&norm, max_bytes),
         Kind::Git => compress_git(&norm, max_bytes),
         Kind::Rg => compress_rg(&norm, max_bytes),
-        Kind::Ls | Kind::Generic => dedup_consecutive(norm.lines().map(|l| clamp_line(l, MAX_LINE_CHARS)).collect()).join("\n"),
+        Kind::Ls => dedup_consecutive(norm.lines().map(|l| clamp_line(l, MAX_LINE_CHARS)).collect()).join("\n"),
+        Kind::Generic => compress_generic(&norm),
     };
 
     if body.len() <= max_bytes {
@@ -917,6 +1066,115 @@ fn parse_kind(s: &str) -> Kind {
         "rg" | "grep" => Kind::Rg,
         "ls" | "find" => Kind::Ls,
         _ => Kind::Generic,
+    }
+}
+
+fn line_has_cargo_marker(t: &str) -> bool {
+    t.starts_with("Compiling ")
+        || t.starts_with("Finished ")
+        || t.contains("error[E")
+        || t.contains("test result:")
+}
+
+fn line_has_pytest_marker(t: &str) -> bool {
+    t.contains("=== test session starts ===") || t.contains("passed in ")
+}
+
+fn line_has_gotest_marker(t: &str) -> bool {
+    t.starts_with("=== RUN") || t.starts_with("--- PASS:") || t.starts_with("--- FAIL:")
+}
+
+fn line_has_git_marker(t: &str) -> bool {
+    t.starts_with("diff --git ") || t.starts_with("@@ -")
+}
+
+/// `file:line:col: error|warning`
+fn looks_like_linter_anchor(line: &str) -> bool {
+    let t = line.trim();
+    let mut parts = t.splitn(4, ':');
+    let file = parts.next().unwrap_or("");
+    let line_no = parts.next().unwrap_or("");
+    let col = parts.next().unwrap_or("");
+    let msg = parts.next().unwrap_or("").trim();
+    if file.is_empty() || file.contains(' ') {
+        return false;
+    }
+    if line_no.is_empty() || !line_no.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if col.is_empty() || !col.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.starts_with("error") || lower.starts_with("warning")
+}
+
+/// Pick a structured kind from unmistakable tool banners. Anything else stays generic.
+fn detect_pipe_kind(norm: &str) -> Kind {
+    for line in norm.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if line_has_cargo_marker(t) {
+            return Kind::Cargo;
+        }
+        if line_has_pytest_marker(t) {
+            return Kind::Pytest;
+        }
+        if line_has_gotest_marker(t) {
+            return Kind::GoTest;
+        }
+        if line_has_git_marker(t) {
+            return Kind::Git;
+        }
+        if looks_like_linter_anchor(t) {
+            return Kind::Linter;
+        }
+    }
+    Kind::Generic
+}
+
+struct PipeFlags {
+    kind: Kind,
+    kind_explicit: bool,
+    kind_auto: bool,
+    max_bytes: usize,
+    max_bytes_explicit: bool,
+}
+
+fn parse_pipe_flags(args: &[String]) -> PipeFlags {
+    let mut kind = Kind::Generic;
+    let mut kind_explicit = false;
+    let mut kind_auto = false;
+    let mut max_bytes = PIPE_DEFAULT_MAX_BYTES;
+    let mut max_bytes_explicit = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--kind" if i + 1 < args.len() => {
+                kind_explicit = true;
+                let token = args[i + 1].as_str();
+                kind_auto = token == "auto";
+                kind = parse_kind(token);
+                i += 2;
+            }
+            "--max-bytes" if i + 1 < args.len() => {
+                max_bytes_explicit = true;
+                max_bytes = args[i + 1].parse().unwrap_or(DEFAULT_MAX_BYTES).clamp(512, 9200);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    PipeFlags { kind, kind_explicit, kind_auto, max_bytes, max_bytes_explicit }
+}
+
+fn resolve_pipe_kind(flags: &PipeFlags, norm: &str) -> Kind {
+    if flags.kind == Kind::Generic && (!flags.kind_explicit || flags.kind_auto) {
+        detect_pipe_kind(norm)
+    } else {
+        flags.kind
     }
 }
 
@@ -5223,17 +5481,16 @@ fn main() {
 
     let mut max_bytes = DEFAULT_MAX_BYTES;
     if args[0] == "--pipe" {
-        let mut kind = Kind::Generic;
-        let mut i = 1;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--kind" if i + 1 < args.len() => { kind = parse_kind(&args[i + 1]); i += 2; }
-                "--max-bytes" if i + 1 < args.len() => { max_bytes = args[i + 1].parse().unwrap_or(DEFAULT_MAX_BYTES).clamp(512, 9200); i += 2; }
-                _ => i += 1,
-            }
-        }
+        let flags = parse_pipe_flags(&args);
         let mut raw = String::new();
         let _ = io::stdin().read_to_string(&mut raw);
+        let norm = normalize_terminal(&raw);
+        let kind = resolve_pipe_kind(&flags, &norm);
+        let max_bytes = if flags.max_bytes_explicit {
+            flags.max_bytes
+        } else {
+            PIPE_DEFAULT_MAX_BYTES
+        };
         let (out, spilled) = squeeze(&raw, kind, max_bytes);
         log_stats("pipe", raw.len(), out.len(), spilled, false);
         println!("{}", out);
@@ -5342,6 +5599,109 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pipe_args(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn test_pipe_default_max_bytes_5120_explicit_override() {
+        assert_eq!(DEFAULT_MAX_BYTES, 8_200);
+        assert_eq!(PIPE_DEFAULT_MAX_BYTES, 5_120);
+
+        let defaults = parse_pipe_flags(&pipe_args(&["--pipe"]));
+        assert!(!defaults.kind_explicit);
+        assert!(!defaults.max_bytes_explicit);
+        assert_eq!(defaults.kind, Kind::Generic);
+        assert_eq!(defaults.max_bytes, 5_120);
+
+        let over = parse_pipe_flags(&pipe_args(&["--pipe", "--max-bytes", "8000"]));
+        assert!(over.max_bytes_explicit);
+        assert_eq!(over.max_bytes, 8_000);
+
+        let text: String = (0..500)
+            .map(|i| format!("row-{i:04}-abcdefghijklmnopqrstuvwxyz"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (out_def, spilled_def) = squeeze(&text, Kind::Generic, defaults.max_bytes);
+        assert!(spilled_def);
+        assert!(out_def.len() <= 5_120, "default pipe cap len={}", out_def.len());
+        let (out_over, spilled_over) = squeeze(&text, Kind::Generic, over.max_bytes);
+        assert!(spilled_over);
+        assert!(out_over.len() > 5_120, "override len={}", out_over.len());
+        assert!(out_over.len() <= 8_000, "override len={}", out_over.len());
+    }
+
+    #[test]
+    fn test_detect_pipe_kind_cargo_pytest_git() {
+        assert_eq!(parse_kind("auto"), Kind::Generic);
+        assert_eq!(
+            detect_pipe_kind("Compiling wm-squeeze v0.1.0\nFinished dev [unoptimized] target(s) in 0.1s\n"),
+            Kind::Cargo
+        );
+        assert_eq!(detect_pipe_kind("error[E0308]: mismatched types\n"), Kind::Cargo);
+        assert_eq!(detect_pipe_kind("test result: ok. 3 passed; 0 failed\n"), Kind::Cargo);
+        assert_eq!(
+            detect_pipe_kind("=== test session starts ===\ncollected 2 items\n2 passed in 0.01s\n"),
+            Kind::Pytest
+        );
+        assert_eq!(
+            detect_pipe_kind("diff --git a/a.rs b/a.rs\n@@ -1,2 +1,3 @@\n context\n"),
+            Kind::Git
+        );
+        assert_eq!(detect_pipe_kind("=== RUN   TestAdd\n--- PASS: TestAdd (0.00s)\n"), Kind::GoTest);
+        assert_eq!(detect_pipe_kind("--- FAIL: TestAdd (0.01s)\n"), Kind::GoTest);
+        assert_eq!(detect_pipe_kind("src/main.rs:12:4: error: mismatched types\n"), Kind::Linter);
+        assert_eq!(detect_pipe_kind("src/main.rs:3:1: warning: unused import\n"), Kind::Linter);
+        assert_eq!(detect_pipe_kind("hello\nworld\n"), Kind::Generic);
+
+        let omitted = parse_pipe_flags(&pipe_args(&["--pipe"]));
+        assert!(!omitted.kind_explicit);
+        assert_eq!(
+            resolve_pipe_kind(&omitted, "=== test session starts ===\n1 passed in 0.02s\n"),
+            Kind::Pytest
+        );
+        let auto = parse_pipe_flags(&pipe_args(&["--pipe", "--kind", "auto"]));
+        assert!(auto.kind_explicit);
+        assert!(auto.kind_auto);
+        assert_eq!(auto.kind, Kind::Generic);
+        assert_eq!(resolve_pipe_kind(&auto, "Compiling crate v1.0.0\n"), Kind::Cargo);
+        let explicit = parse_pipe_flags(&pipe_args(&["--pipe", "--kind", "generic"]));
+        assert!(explicit.kind_explicit);
+        assert!(!explicit.kind_auto);
+        assert_eq!(resolve_pipe_kind(&explicit, "diff --git a/x b/x\n"), Kind::Generic);
+        let ls = parse_pipe_flags(&pipe_args(&["--pipe", "--kind", "ls"]));
+        assert_eq!(resolve_pipe_kind(&ls, "Compiling foo v0.1.0\n"), Kind::Ls);
+    }
+
+    #[test]
+    fn test_compress_generic_blanks_progress_and_json() {
+        let src = "alpha\n\n   \n\t\n\nbeta\n  45%\n|\n/\n- \n[====>     ] 70%\n⠋ wait 12%\nkeep";
+        assert_eq!(compress_generic(src), "alpha\n\nbeta\nkeep");
+        assert_eq!(compress_generic("start\r  10%\r  20%\r  30%\nkeep"), "keep");
+        assert_eq!(compress_generic("start\r  10%\rdone\nkeep"), "done\nkeep");
+
+        let payload = format!("{{\"k\":\"{}\"}}", "a".repeat(400));
+        assert!(payload.len() > 320);
+        let compacted = compress_generic(&payload);
+        assert!(compacted.contains(&format!("[json compacted {} bytes]", payload.len())));
+        assert!(compacted.len() < payload.len());
+        assert!(compacted.starts_with(&payload[..32]));
+        assert!(compacted.contains(&payload[payload.len() - 20..]));
+
+        let arr = format!("[{}]", "9,".repeat(200));
+        assert!(arr.len() > 320 && arr.starts_with('['));
+        let arr_out = compress_generic(&arr);
+        assert!(arr_out.contains(&format!("[json compacted {} bytes]", arr.len())));
+        assert!(arr_out.len() < arr.len());
+
+        assert_eq!(compress_generic(r#"{"ok":true}"#), r#"{"ok":true}"#);
+        let plain = "x".repeat(400);
+        let plain_out = compress_generic(&plain);
+        assert!(!plain_out.contains("json compacted"));
+        assert!(plain_out.contains("[+"));
+        assert!(plain_out.chars().count() <= MAX_LINE_CHARS);
+    }
 
     #[test]
     fn test_lakshmi_classify_regime() {

@@ -15,6 +15,14 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+_HERE_DIR = str(Path(__file__).resolve().parent)
+if _HERE_DIR not in sys.path:
+    sys.path.insert(0, _HERE_DIR)
+try:
+    import wm_distiller
+except Exception:
+    wm_distiller = None  # type: ignore[assignment]
+
 LLM_URL = os.environ.get("WM_LOCAL_LLM_URL", "http://127.0.0.1:18898/v1/chat/completions")
 LLM_MODEL = os.environ.get("WM_LOCAL_LLM_MODEL", "valkyrie")
 EMBED_URL = os.environ.get("WM_LOCAL_EMBED_URL", "http://127.0.0.1:18899/v1/embeddings")
@@ -99,7 +107,12 @@ def main():
     ap.add_argument("--timeout", type=int, default=30, help="HTTP timeout seconds for --llm (default: 30)")
     ap.add_argument("--llm", action="store_true", help="Synthesize selected chunks via local llama-server (:18898); default is <1.5s hybrid bge-small+BM25 extract to keep Gemini 4 prefix cache warm")
     ap.add_argument("--tricameral", action="store_true", help="Rank & compress via local Safe-Rust wm-huginn (0.00 CU)")
+    ap.add_argument("--distill", action="store_true", help="Opt-in $0 local CPU distillation via wm_distiller (thermal/timeout/JSON gated)")
+    ap.add_argument("--force-distill", action="store_true", help="Bypass thermal guard for wm_distiller")
     args = ap.parse_args()
+
+    distill_enabled = bool(args.distill) or os.environ.get("WM_DISTILLER_ENABLE", "").strip().lower() in ("1", "true", "yes")
+    distiller_status = "disabled"
 
     if args.file:
         p = Path(args.file).expanduser()
@@ -119,7 +132,7 @@ def main():
     # Fast lossless diagnostic line-extractor for noisy logs when querying errors/failures
     is_log = (args.file or "").lower().endswith((".log", ".out", ".err")) or "\x1b[" in text[:4096]
     wants_diag = bool(re.search(r"\b(fail|error|exception|traceback|panic|bug|warn|assert|broken)\b", args.query, re.I))
-    if not args.llm and is_log and wants_diag:
+    if not args.llm and not distill_enabled and is_log and wants_diag:
         clean_text = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", text)
         lines = clean_text.splitlines()
         diag_re = re.compile(r"\b(FAIL|FAILED|ERROR|Exception|Traceback|AssertionError|panicked|CRITICAL|error\[E)\b")
@@ -136,7 +149,7 @@ def main():
         if hits:
             out = "\n---\n".join(hits)[:2400]
             red = 100.0 * (1.0 - len(out) / max(len(text), 1))
-            print(f"[wm-local-digest | $0 diag-extract | {src_label} -> {len(out)/1024:.1f} KB (-{red:.0f}%) | {len(hits)} failure blocks]")
+            print(f"[wm-local-digest | $0 diag-extract | distiller_status={distiller_status} | {src_label} -> {len(out)/1024:.1f} KB (-{red:.0f}%) | {len(hits)} failure blocks]")
             print(out)
             return
 
@@ -155,16 +168,38 @@ def main():
                 pick_idx = max(0, min(len(selected) - 1, int(r_out.get("selected_index", 1)) - 1))
                 win_idx, win_txt = selected[pick_idx]
                 red = 100.0 * (1.0 - len(win_txt) / max(len(text), 1))
-                print(f"[wm-local-digest | $0 wm-huginn recall-rank (margin={r_out.get('conformal_pick_margin')}) | {src_label} -> Chunk {win_idx+1}/{len(chunks)} (-{red:.0f}%)]")
+                print(f"[wm-local-digest | $0 wm-huginn recall-rank (margin={r_out.get('conformal_pick_margin')}) | distiller_status={distiller_status} | {src_label} -> Chunk {win_idx+1}/{len(chunks)} (-{red:.0f}%)]")
                 print(win_txt[:2400])
                 return
             except Exception:
                 pass
 
+    if distill_enabled:
+        if wm_distiller is None:
+            distiller_status = "unavailable"
+        else:
+            dres = wm_distiller.distill_context(
+                context[:3600],
+                query=args.query,
+                source=src_label,
+                enable=True,
+                force_distill=bool(args.force_distill),
+            )
+            distiller_status = str(dres.get("distiller_status") or ("used" if dres.get("ok") else "error"))
+            if dres.get("ok") and isinstance(dres.get("data"), dict):
+                ddata = dres["data"]
+                red = 100.0 * (1.0 - len(dres.get("json_text", "")) / max(len(text), 1))
+                print(
+                    f"[wm-local-digest | $0 wm_distiller | distiller_status={distiller_status} | "
+                    f"{src_label} -> {dres.get('utf8_bytes', 0)} B (-{red:.0f}%) | {len(selected)}/{len(chunks)} chunks]"
+                )
+                print(json.dumps(ddata, indent=2, ensure_ascii=False))
+                return
+
     if not args.llm:
         out = context[:3600]
         red = 100.0 * (1.0 - len(out) / max(len(text), 1))
-        print(f"[wm-local-digest | $0 hybrid-extract | {src_label} -> {len(out)/1024:.1f} KB (-{red:.0f}%) | {len(selected)}/{len(chunks)} chunks]")
+        print(f"[wm-local-digest | $0 hybrid-extract | distiller_status={distiller_status} | {src_label} -> {len(out)/1024:.1f} KB (-{red:.0f}%) | {len(selected)}/{len(chunks)} chunks]")
         print(out)
         return
 
@@ -223,7 +258,7 @@ def main():
 
     # Strip <think>...</think> wrapper if emitted
     msg = re.sub(r"<think>.*?</think>\s*", "", msg, flags=re.S).strip()
-    print(f"[wm-local-digest | $0 local {used_model} | {src_label} | {len(selected)}/{len(chunks)} chunks]")
+    print(f"[wm-local-digest | $0 local {used_model} | distiller_status={distiller_status} | {src_label} | {len(selected)}/{len(chunks)} chunks]")
     print(msg[:4000])
 
 

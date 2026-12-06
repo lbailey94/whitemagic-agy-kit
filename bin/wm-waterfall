@@ -74,6 +74,14 @@ WM_HANDOFF = _resolve_tool("WM_HANDOFF_BIN", "wm-handoff")
 WM_SIM = _resolve_tool("WM_SIM_BIN", "wm-sim")
 WM3 = _resolve_tool("WM3_BIN", "wm3", "wm-gen3")
 
+_HERE_DIR = str(Path(__file__).resolve().parent)
+if _HERE_DIR not in sys.path:
+    sys.path.insert(0, _HERE_DIR)
+try:
+    import wm_distiller
+except Exception:
+    wm_distiller = None  # type: ignore[assignment]
+
 SOFT_ROLLOVER_TOK = 85_000
 HARD_ROLLOVER_TOK = 105_000
 TURN0_MAX_TOKENS = 2_200
@@ -2400,19 +2408,8 @@ def cmd_pulse(args: argparse.Namespace) -> int:
     return 0
 
 
-def _extract_local_shadow_crystal(
-    track: str,
-    cid: str | None,
-    tpath: Path | None,
-    tinfo: dict[str, Any],
-) -> str:
-    """Zero-token, stdlib-only local transcript extractor for DRAFT_SHADOW_CRYSTAL.md."""
-    lines: list[str] = [
-        f"# Verbatim Handoff Crystal (ShadowDraft | track={track} | conv={cid or 'unknown'})",
-        f"- **Generated (UTC):** `{_now_iso()}` · **Est Source Tokens:** `{int(tinfo.get('est_tokens', 0)):,}`",
-        "",
-        "## Recent Session Steps (Verbatim Tail)",
-    ]
+def _extract_transcript_tail_steps(tpath: Path | None, max_steps: int = 12) -> list[str]:
+    """Read bounded tail (<=64KB) of transcript JSONL and extract concise step lines."""
     extracted: list[str] = []
     if tpath and tpath.is_file():
         try:
@@ -2437,17 +2434,85 @@ def _extract_local_shadow_crystal(
                     extracted.append(f"- [{rtype}] {snippet}")
         except OSError:
             pass
+    return extracted[-max_steps:] if extracted else []
+
+
+def _extract_local_shadow_crystal(
+    track: str,
+    cid: str | None,
+    tpath: Path | None,
+    tinfo: dict[str, Any],
+) -> str:
+    """Zero-token, stdlib-only local transcript extractor for DRAFT_SHADOW_CRYSTAL.md."""
+    lines: list[str] = [
+        f"# Verbatim Handoff Crystal (ShadowDraft | track={track} | conv={cid or 'unknown'})",
+        f"- **Generated (UTC):** `{_now_iso()}` · **Est Source Tokens:** `{int(tinfo.get('est_tokens', 0)):,}`",
+        "",
+        "## Recent Session Steps (Verbatim Tail)",
+    ]
+    extracted = _extract_transcript_tail_steps(tpath, max_steps=12)
     if extracted:
-        lines.extend(extracted[-12:])
+        lines.extend(extracted)
     else:
         lines.append("- (No structured transcript steps found; resume from LATEST_TURN0_CRYSTAL.md.)")
     lines.append("")
     return "\n".join(lines)
 
 
+def _try_distill_shadow_crystal(
+    track: str,
+    cid: str | None,
+    tpath: Path | None,
+    tinfo: dict[str, Any],
+    chain: list[dict[str, Any]],
+    *,
+    distill: bool = False,
+    force_distill: bool = False,
+) -> tuple[str, str]:
+    """Opt-in local CPU distillation for shadow/pour crystals. Returns (crystal_md, distiller_status)."""
+    distill_enabled = bool(distill) or os.environ.get("WM_DISTILLER_ENABLE", "").strip().lower() in ("1", "true", "yes")
+    if not distill_enabled:
+        return "", "disabled"
+    if wm_distiller is None:
+        return "", "unavailable"
+
+    tail_steps = _extract_transcript_tail_steps(tpath, max_steps=16)
+    tail_text = "\n".join(tail_steps)
+    prev_inv: dict[str, Any] = {}
+    if chain:
+        prev_inv = _normalize_invariants(chain[-1].get("invariants"), default_pool=len(chain))
+    if not tail_text.strip() and prev_inv:
+        tail_text = "\n".join(f"{k}={m.get('value', '')}" for k, m in list(prev_inv.items())[:10])
+
+    thermal_info = read_thermal_governor()
+    sibling_names = [s.get("track", "") for s in _collect_sibling_tracks(track) if s.get("track")]
+    dres = wm_distiller.distill_shadow_delta(
+        tail_text,
+        track=track,
+        conv_id=cid or "",
+        invariants=prev_inv,
+        sibling_tracks=sibling_names,
+        enable=True,
+        force_distill=force_distill,
+        thermal_info=thermal_info,
+    )
+    status = str(dres.get("distiller_status") or ("used" if dres.get("ok") else "error"))
+    if dres.get("ok") and isinstance(dres.get("data"), dict):
+        crystal_md = wm_distiller.format_crystal_markdown(
+            dres["data"],
+            track=track,
+            conv_id=cid,
+            est_tokens=int(tinfo.get("est_tokens", 0)),
+        )
+        return crystal_md, status
+    return "", status
+
+
 def do_shadow_draft(
     track: str,
     conv_prefix: str | None = None,
+    distill: bool = False,
+    force_distill: bool = False,
 ) -> dict[str, Any]:
     """Upgrade B: Atomically write DRAFT_SHADOW_CRYSTAL.md + DRAFT_SHADOW_META.json at $0."""
     t0 = time.perf_counter()
@@ -2466,14 +2531,22 @@ def do_shadow_draft(
     draft_crystal_path = tdir / "DRAFT_SHADOW_CRYSTAL.md"
     draft_meta_path = tdir / "DRAFT_SHADOW_META.json"
 
-    crystal_md = ""
-    generator = "local_shadow_extractor"
+    crystal_md, distiller_status = _try_distill_shadow_crystal(
+        track,
+        cid,
+        tpath,
+        tinfo,
+        chain,
+        distill=distill,
+        force_distill=force_distill,
+    )
+    generator = "wm_distiller" if crystal_md else "local_shadow_extractor"
     try:
         in_live_gemini = str(tpath.resolve()).startswith(str((HOME / ".gemini").resolve()))
     except OSError:
         in_live_gemini = False
 
-    if in_live_gemini and WM_HANDOFF.is_file():
+    if not crystal_md and in_live_gemini and WM_HANDOFF.is_file():
         fd, tmp_out = tempfile.mkstemp(dir=str(tdir), prefix=".shadow_handoff_", suffix=".md")
         os.close(fd)
         try:
@@ -2512,6 +2585,7 @@ def do_shadow_draft(
         "est_tokens": int(tinfo["est_tokens"]),
         "crystal_sha256": _sha256_text(crystal_md),
         "generator": generator,
+        "distiller_status": distiller_status,
         "gate_hygiene": gate_hygiene,
     }
     _atomic_write_text(draft_crystal_path, crystal_md)
@@ -2528,6 +2602,7 @@ def do_shadow_draft(
         "crystal_path": str(draft_crystal_path),
         "meta_path": str(draft_meta_path),
         "generator": generator,
+        "distiller_status": distiller_status,
         "gate_hygiene": gate_hygiene,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
@@ -2589,6 +2664,18 @@ def _try_reuse_shadow_draft(
     return True, crystal_md, meta
 
 
+def _invariants_equivalent(a: dict[str, dict[str, Any]], b: dict[str, dict[str, Any]]) -> bool:
+    """Compare normalized L1 invariants ignoring pool sequence metadata."""
+    if set(a.keys()) != set(b.keys()):
+        return False
+    for k in a:
+        ma, mb = a[k], b[k]
+        for field in ("value", "lifecycle", "expires_after_pool", "probe"):
+            if ma.get(field) != mb.get(field):
+                return False
+    return True
+
+
 def do_pour(
     track: str,
     conv_prefix: str | None,
@@ -2609,6 +2696,9 @@ def do_pour(
     stale_pin_check: bool = True,
     matrix_path: str | None = None,
     auto_supersede_gates: bool = True,
+    force: bool = False,
+    distill: bool = False,
+    force_distill: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     tdir = _track_dir(track)
@@ -2617,6 +2707,9 @@ def do_pour(
     prev_ent = chain[-1] if chain else {}
     prev_sha = str(prev_ent.get("crystal_sha256") or "GENESIS")
     prev_spine_sha = str(prev_ent.get("epoch_spine_sha256") or "")
+
+    cid, tpath, _ = _resolve_track_conv(track, conv_prefix, tdir, chain)
+    cid_str = cid or (conv_prefix or f"pool_{pool_seq}")
 
     prev_l2_pins = _load_archived_pins(tdir)
     prev_all_invariants = {
@@ -2633,17 +2726,21 @@ def do_pour(
     )
 
     now_epoch = time.time()
+    pending_gate_upserts: list[tuple[str, str, str]] = []
     newly_registered_gates: list[dict[str, Any]] = []
     for spec in pins:
         _lc, pk, pval, _ttl = _parse_typed_pin(spec)
         if pk and _is_completion_pin(pk, pval):
+            ev = _gate_evidence_of(pval)
+            pending_gate_upserts.append((pk, pval, ev))
             newly_registered_gates.append(
                 _upsert_completed_gate(
                     pk,
                     pval,
-                    evidence=_gate_evidence_of(pval),
+                    evidence=ev,
                     source_track=track,
                     now_epoch=now_epoch,
+                    write=False,
                 )
             )
 
@@ -2671,6 +2768,52 @@ def do_pour(
         extra_gate_warnings.extend(_gate_pending_warnings(gate_plan))
 
     invariants, l2_invariants = _tier_pins(all_invariants, max_l1=L1_PIN_LIMIT)
+
+    full_next = (next_action or "").strip()
+    capped_next = _smart_cap(full_next, 1600)
+
+    if not force and chain:
+        try:
+            dedup_sec = float(os.environ.get("WM_WATERFALL_DEDUP_SEC", "90.0"))
+        except ValueError:
+            dedup_sec = 90.0
+        prev_ts = _iso_epoch(prev_ent.get("timestamp_utc"))
+        same_conv = (
+            prev_ent.get("conv_id") == cid_str
+            or (bool(cid) and prev_ent.get("source_conv") == cid)
+        )
+        prev_norm_inv = _normalize_invariants(prev_ent.get("invariants"), default_pool=max(1, pool_seq - 1))
+        prev_next_norm = str(prev_ent.get("next_action") or "").strip()
+        if (
+            prev_ts is not None
+            and dedup_sec > 0.0
+            and 0.0 <= (now_epoch - prev_ts) <= dedup_sec
+            and same_conv
+            and _invariants_equivalent(prev_norm_inv, invariants)
+            and prev_next_norm == capped_next
+            and bool(prev_ent.get("prune_unused", False)) == bool(prune_unused)
+            and not (not stale_pin_check and prev_ent.get("stale_pin_warnings"))
+            and not (anti_patterns or [])
+            and not (live_logs or [])
+        ):
+            age_s = now_epoch - prev_ts
+            return {
+                **prev_ent,
+                "ok": True,
+                "dedup_reused": True,
+                "dedup_age_s": round(age_s, 2),
+            }
+
+    for pk, pval, ev in pending_gate_upserts:
+        _upsert_completed_gate(
+            pk,
+            pval,
+            evidence=ev,
+            source_track=track,
+            now_epoch=now_epoch,
+            write=True,
+        )
+
     archived_pins_path = tdir / "archived_pins.json"
     if l2_invariants:
         for k_l2, m_l2 in l2_invariants.items():
@@ -2698,13 +2841,9 @@ def do_pour(
         auto_sim_query=(track if auto_sim_failures else None),
     )
 
-    cid, tpath, _ = _resolve_track_conv(track, conv_prefix, tdir, chain)
-    cid_str = cid or (conv_prefix or f"pool_{pool_seq}")
     tinfo = _measure_transcript(tpath)
     src_tokens = synthetic_src_tokens if synthetic_src_tokens is not None else int(tinfo["est_tokens"])
 
-    full_next = (next_action or "").strip()
-    capped_next = _smart_cap(full_next, 1600)
     envelope_truncated = len(full_next) > len(capped_next)
     envelope_path = tdir / "LATEST_ACTION_ENVELOPE.json"
     next_for_crystal = (
@@ -2717,6 +2856,7 @@ def do_pour(
     rec_path = tdir / f"pool_{pool_seq:03d}_handoff_receipt.json"
     raw_handoff_md = ""
     reused_shadow_draft = False
+    distiller_status = "disabled"
 
     if synthetic_raw_md is not None:
         raw_handoff_md = synthetic_raw_md
@@ -2725,31 +2865,46 @@ def do_pour(
         raw_handoff_md = Path(raw_file).read_text(encoding="utf-8", errors="replace")
         raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
     else:
-        ok_shadow, shadow_md, _ = _try_reuse_shadow_draft(tdir, cid, tinfo)
+        ok_shadow, shadow_md, shadow_meta = _try_reuse_shadow_draft(tdir, cid, tinfo)
         if ok_shadow and shadow_md is not None:
             raw_handoff_md = shadow_md
             raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
             reused_shadow_draft = True
-        elif WM_HANDOFF.is_file():
-            inner_env = {**os.environ, "WM_WATERFALL_INNER": "1"}
-            if save_gen3:
-                _run_cmd([sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--flush-wm3"], timeout_s=15, env=inner_env)
-            cmd = [sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--out", str(raw_md_path), "--emit-receipt", str(rec_path)]
-            if conv_prefix:
-                cmd.extend(["--conv", conv_prefix])
-            if cwd:
-                cmd.extend(["--cwd", cwd])
-            if save_gen3:
-                cmd.append("--save-wm3")
-            rc, out, err = _run_cmd(cmd, timeout_s=45, env=inner_env)
-            if rc == 0 and raw_md_path.is_file():
-                raw_handoff_md = raw_md_path.read_text(encoding="utf-8", errors="replace")
-            elif rc == 0 and out.strip():
-                raw_handoff_md = out.strip()
+            if isinstance(shadow_meta, dict) and shadow_meta.get("distiller_status"):
+                distiller_status = str(shadow_meta["distiller_status"])
+        else:
+            distilled_md, distiller_status = _try_distill_shadow_crystal(
+                track,
+                cid,
+                tpath,
+                tinfo,
+                chain,
+                distill=distill,
+                force_distill=force_distill,
+            )
+            if distilled_md:
+                raw_handoff_md = distilled_md
                 raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
-            else:
-                raw_handoff_md = f"(wm-handoff fallback: rc={rc}, err={err[:200]})"
-                raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
+            elif WM_HANDOFF.is_file():
+                inner_env = {**os.environ, "WM_WATERFALL_INNER": "1"}
+                if save_gen3:
+                    _run_cmd([sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--flush-wm3"], timeout_s=15, env=inner_env)
+                cmd = [sys.executable, "-S", str(WM_HANDOFF), "--no-waterfall", "--out", str(raw_md_path), "--emit-receipt", str(rec_path)]
+                if conv_prefix:
+                    cmd.extend(["--conv", conv_prefix])
+                if cwd:
+                    cmd.extend(["--cwd", cwd])
+                if save_gen3:
+                    cmd.append("--save-wm3")
+                rc, out, err = _run_cmd(cmd, timeout_s=45, env=inner_env)
+                if rc == 0 and raw_md_path.is_file():
+                    raw_handoff_md = raw_md_path.read_text(encoding="utf-8", errors="replace")
+                elif rc == 0 and out.strip():
+                    raw_handoff_md = out.strip()
+                    raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
+                else:
+                    raw_handoff_md = f"(wm-handoff fallback: rc={rc}, err={err[:200]})"
+                    raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
 
     siblings = _collect_sibling_tracks(track) if include_siblings else []
     folded_spans = _load_folded_spans(tdir)
@@ -2906,6 +3061,7 @@ def do_pour(
         "l2_pin_count": len(l2_invariants),
         "archived_pins_path": str(archived_pins_path) if l2_invariants else None,
         "reused_shadow_draft": reused_shadow_draft,
+        "distiller_status": distiller_status,
         "pruned_ephemerals": pruned_keys,
         "prune_unused": prune_unused,
         "stale_pin_warnings": stale_pin_warnings,
@@ -3000,6 +3156,9 @@ def cmd_pour(args: argparse.Namespace) -> int:
         stale_pin_check=not args.no_stale_pin_check,
         matrix_path=args.matrix_path,
         auto_supersede_gates=not args.no_auto_supersede_gates,
+        force=bool(args.force),
+        distill=bool(args.distill),
+        force_distill=bool(args.force_distill),
     )
     print(json.dumps(entry, indent=2))
     return 0
@@ -3727,7 +3886,12 @@ def cmd_policy(args: argparse.Namespace) -> int:
 
 
 def cmd_shadow_draft(args: argparse.Namespace) -> int:
-    res = do_shadow_draft(args.track, conv_prefix=args.conv)
+    res = do_shadow_draft(
+        args.track,
+        conv_prefix=args.conv,
+        distill=bool(args.distill),
+        force_distill=bool(args.force_distill),
+    )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1
 
@@ -3921,6 +4085,9 @@ def main() -> int:
     p_pr.add_argument("--no-stale-pin-check", action="store_true", help="Skip the AMBITION_MATRIX.md SKIPPED_OPERATOR vs GO-pin cross-check")
     p_pr.add_argument("--no-auto-supersede-gates", action="store_true", help="Opt out of automatic completed-gate pending-pin supersession")
     p_pr.add_argument("--matrix-path", default=None, help="AMBITION_MATRIX.md path for stale-pin cross-check (default $WM_AMBITION_MATRIX or SharedWorkspace)")
+    p_pr.add_argument("--force", action="store_true", help="Bypass 90s pour deduplication guard")
+    p_pr.add_argument("--distill", action="store_true", help="Opt-in $0 local CPU distillation via wm_distiller")
+    p_pr.add_argument("--force-distill", action="store_true", help="Bypass thermal guard for local CPU distillation")
 
     p_fs = sub.add_parser("fold-span", help="Apply NOOA model-curated span folding over [start, end] pools (Waterfall v3)")
     p_fs.add_argument("--track", default="nextgen_models_valkyrie_m4")
@@ -3969,6 +4136,8 @@ def main() -> int:
     p_sd = sub.add_parser("shadow-draft", help="Write $0 atomic DRAFT_SHADOW_CRYSTAL.md + DRAFT_SHADOW_META.json")
     p_sd.add_argument("--track", required=True)
     p_sd.add_argument("--conv", default=None)
+    p_sd.add_argument("--distill", action="store_true", help="Opt-in $0 local CPU distillation via wm_distiller")
+    p_sd.add_argument("--force-distill", action="store_true", help="Bypass thermal guard for local CPU distillation")
 
     p_sw = sub.add_parser("sweep-idle", help="Seal idle track-bound sessions into resurrect-ready crystals (SEAL-ONLY default)")
     p_sw.add_argument("--dry-run", action="store_true", help="Report eligible tracks without mutating any state")

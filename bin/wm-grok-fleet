@@ -1100,7 +1100,8 @@ class FleetStore:
                         verify_exit_code INTEGER,
                         error TEXT,
                         started_at TEXT,
-                        finished_at TEXT
+                        finished_at TEXT,
+                        telemetry_estimated INTEGER DEFAULT 0
                     );
                     CREATE INDEX IF NOT EXISTS idx_jobs_campaign_status
                         ON jobs(campaign_id, status, priority, id);
@@ -1131,6 +1132,9 @@ class FleetStore:
                         ON job_attempts(campaign_id, job_id, attempt);
                     """
                 )
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+                if "telemetry_estimated" not in cols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN telemetry_estimated INTEGER DEFAULT 0")
             finally:
                 conn.close()
 
@@ -1702,6 +1706,12 @@ def exec_stream_worker(
         ws_override = cwd
     if no_tools_guard and action == "ask" and not prompt.startswith("PURE SYNTHESIS MODE:"):
         prompt = NO_TOOLS_BANNER + prompt
+    if max_tool_calls > 0 and "[TOOL BUDGET:" not in prompt:
+        edit_by = max(1, int(max_tool_calls * 0.6))
+        prompt = (
+            f"[TOOL BUDGET: <= {max_tool_calls} tool calls. Begin edits by call {edit_by} and run final verify before budget limit.]\n\n"
+            + prompt
+        )
 
     cmd = [cursor_bin, "-p", "--output-format", "stream-json", "--model", resolved_req_model]
     if action == "ask":
@@ -2194,6 +2204,28 @@ def cmd_enqueue(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_auto_archive_workers() -> dict[str, Any]:
+    """Fail-open call to wm-sangha-dispatch archive-swarm-workers --json."""
+    bin_path = shutil.which("wm-sangha-dispatch") or str(Path.home() / ".local" / "bin" / "wm-sangha-dispatch")
+    if not Path(bin_path).exists():
+        return {"ok": False, "skipped": True, "reason": "wm-sangha-dispatch not found"}
+    try:
+        cp = subprocess.run(
+            [bin_path, "archive-swarm-workers", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            try:
+                return json.loads(cp.stdout)
+            except json.JSONDecodeError:
+                return {"ok": True, "raw": cp.stdout.strip()[:400]}
+        return {"ok": False, "rc": cp.returncode, "err": (cp.stderr or cp.stdout)[:300]}
+    except Exception as exc:
+        return {"ok": False, "err": f"{type(exc).__name__}: {exc}"}
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     cursor_bin = find_cursor_agent(args.cursor_bin)
     if not cursor_bin:
@@ -2470,6 +2502,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         "patch_path": res.get("patch_path"),
                         "receipt_path": res.get("receipt_path"),
                         "verify_exit_code": res.get("verify_exit_code"),
+                        "telemetry_estimated": 1 if (cum_tel.get("telemetry_estimated_attempts", 0) or res.get("telemetry_estimated")) else 0,
                         "error": None,
                         "finished_at": fin_iso,
                     },
@@ -2564,6 +2597,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     "patch_path": res.get("patch_path"),
                     "receipt_path": res.get("receipt_path"),
                     "verify_exit_code": res.get("verify_exit_code"),
+                    "telemetry_estimated": 1 if (cum_tel.get("telemetry_estimated_attempts", 0) or res.get("telemetry_estimated")) else 0,
                     "error": res.get("error"),
                     "finished_at": utc_now_iso(),
                 },
@@ -2647,6 +2681,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(f"[fleet][hint] {h}", file=sys.stderr, flush=True)
 
     summary["ok"] = failed_cnt == 0
+    if getattr(args, "auto_archive_workers", False) and not suppress_stdout:
+        summary["auto_archive_workers"] = _run_auto_archive_workers()
     if wake_enabled and not suppress_stdout:
         summary["wake"] = _emit_fleet_wake_hooks(
             event_kind="campaign",
@@ -3547,6 +3583,8 @@ def _enqueue_and_run_inline(
         "summary": export_data["summary"],
         "results": results,
     }
+    if getattr(args, "auto_archive_workers", False):
+        payload["auto_archive_workers"] = _run_auto_archive_workers()
     if getattr(args, "out", None):
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -3578,6 +3616,8 @@ def _enqueue_and_run_inline(
             "report_md": str(args.report_md) if getattr(args, "report_md", None) else None,
             "summary": export_data["summary"],
         }
+        if "auto_archive_workers" in payload:
+            stdout_obj["auto_archive_workers"] = payload["auto_archive_workers"]
     else:
         stdout_obj = payload
     print(json.dumps(stdout_obj, indent=2, ensure_ascii=False))
@@ -3893,6 +3933,8 @@ def cmd_map(args: argparse.Namespace) -> int:
         "reduced": reduced_info,
         "results": results,
     }
+    if getattr(args, "auto_archive_workers", False):
+        payload["auto_archive_workers"] = _run_auto_archive_workers()
     if getattr(args, "reduce_out", None) and reduced_info.get("output") is not None:
         ro = Path(args.reduce_out)
         ro.parent.mkdir(parents=True, exist_ok=True)
@@ -3915,6 +3957,7 @@ def cmd_map(args: argparse.Namespace) -> int:
             "reduce_out": str(args.reduce_out) if getattr(args, "reduce_out", None) else None,
             "reduced": {k: v for k, v in reduced_info.items() if k != "output"},
             "summary": export_final["summary"],
+            **({"auto_archive_workers": payload["auto_archive_workers"]} if "auto_archive_workers" in payload else {}),
         }
         if getattr(args, "out", None)
         else payload
@@ -4364,6 +4407,8 @@ def cmd_race(args: argparse.Namespace) -> int:
         "ranking": ranking,
         "summary": export_data["summary"],
     }
+    if getattr(args, "auto_archive_workers", False):
+        payload["auto_archive_workers"] = _run_auto_archive_workers()
     if args.out:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -5160,6 +5205,8 @@ def cmd_pipeline(args: argparse.Namespace) -> int:
             wake_cfg=wake_cfg,
             summary={"total_est_usd": total_usd},
         )
+    if getattr(args, "auto_archive_workers", False):
+        pipe_summary["auto_archive_workers"] = _run_auto_archive_workers()
     summary_file = pipe_dir / "pipeline_summary.json"
     summary_file.write_text(json.dumps(pipe_summary, indent=2, ensure_ascii=False), encoding="utf-8")
     if args.out:
@@ -5196,6 +5243,7 @@ def _add_common_run_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--slice-max-kb", type=int, default=14, help="Max KiB for --auto-slice prompt pack (default 14, capped <15KB)")
     p.add_argument("--no-smart-fast", action="store_true", help="Disable automatic grok-4.7-high -> grok-4.7-high-fast promotion on >1000L files")
     p.add_argument("--wake", action="store_true", help="Emit wm-ganying + wm-sangha-dispatch wake hooks on campaign completion")
+    p.add_argument("--auto-archive-workers", action="store_true", help="Fail-open call to wm-sangha-dispatch archive-swarm-workers --json on completion")
     p.add_argument("--max-retries", type=int, default=2)
     p.add_argument("--min-free-ram-mb", type=float, default=1500.0)
     p.add_argument("--min-free-root-gb", type=float, default=8.0)
@@ -5328,6 +5376,7 @@ def build_parser() -> argparse.ArgumentParser:
     pipe_p.add_argument("--auto-slice", action="store_true", help="Enable <15KB --auto-slice across stages")
     pipe_p.add_argument("--wake", action="store_true", help="Force-enable wm-ganying + wm-sangha-dispatch wake hooks")
     pipe_p.add_argument("--no-wake", action="store_true", help="Disable stage/campaign wake hooks")
+    pipe_p.add_argument("--auto-archive-workers", action="store_true", help="Fail-open call to wm-sangha-dispatch archive-swarm-workers --json on completion")
     pipe_p.add_argument("--retry-failed", action="store_true")
     pipe_p.add_argument("--allow-any-model", action="store_true")
     pipe_p.add_argument("--quiet", action="store_true")
