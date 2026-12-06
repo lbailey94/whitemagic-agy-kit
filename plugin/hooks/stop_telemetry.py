@@ -577,15 +577,17 @@ VALVE_SHADOW_DEBOUNCE_TOK = 10_000
 VALVE_LOCK_FRESH_SECS = 120
 VALVE_MISSION_MAX_CHARS = 1200
 VALVE_SUBAGENT_STALE_SECS = 60.0
+VALVE_DEFAULT_MAX_EMPTY_ROLLOVERS = 1
 _PENDING_QUESTION_PHRASES_RE = re.compile(
     r"(?:\bready to roll\b|\bshould i\b|\bwould you like\b|\bplease confirm\b)",
     re.IGNORECASE,
 )
 
 
-def _valve_int_env(name: str, default: int) -> int:
+def _valve_int_env(name: str, default: int, *, minimum: int = 1) -> int:
     try:
-        return max(1, int(os.environ.get(name, "").strip() or default))
+        raw = os.environ.get(name, "").strip()
+        return max(minimum, int(raw if raw != "" else default))
     except ValueError:
         return default
 
@@ -805,6 +807,170 @@ def _valve_has_pending_operator_question(transcript_path: str) -> bool:
                 return True
         return False
     return False
+
+
+def _valve_has_post_cpr_complete(cid: str, transcript_path: str) -> bool:
+    """Return True if session posted a handoff/[CPR to @coordination or emitted [CPR in last turn."""
+    dbp = _valve_state_dir() / "ide_chat.db"
+    if cid and dbp.is_file():
+        try:
+            import sqlite3
+
+            con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.2)
+            try:
+                if len(cid) >= 8:
+                    rows = con.execute(
+                        "SELECT target, kind, body FROM messages "
+                        "WHERE (sender_cid = ? OR sender_cid = ?) "
+                        "ORDER BY id DESC LIMIT 20",
+                        (cid, cid[:8]),
+                    ).fetchall()
+                else:
+                    rows = con.execute(
+                        "SELECT target, kind, body FROM messages "
+                        "WHERE sender_cid = ? ORDER BY id DESC LIMIT 20",
+                        (cid,),
+                    ).fetchall()
+            finally:
+                con.close()
+            for target, kind, body in rows:
+                tgt_low = str(target or "").lower()
+                kind_low = str(kind or "").strip().lower()
+                body_low = str(body or "").lower()
+                if "coordination" in tgt_low and (kind_low == "handoff" or "[cpr" in body_low):
+                    return True
+        except Exception:
+            pass
+    events = _valve_read_tail_events(transcript_path)
+    for obj in reversed(events):
+        if obj.get("type") != "PLANNER_RESPONSE":
+            continue
+        content = str(obj.get("content") or "")
+        if "[cpr" in content.lower():
+            return True
+        return False
+    return False
+
+
+def _valve_streak_path(track: str) -> Path:
+    return _valve_state_dir() / f"valve_rollover_streak_{_valve_sanitize_track(track)}.json"
+
+
+def _valve_read_rollover_streak(track: str) -> dict:
+    p = _valve_streak_path(track)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _valve_workspace_git_snapshot(workspace: str) -> tuple[bool, str, bool]:
+    """Return (is_git_repo, head_sha, has_dirty_diff)."""
+    if not workspace or not Path(workspace).is_dir():
+        return (False, "", False)
+    try:
+        r_top = subprocess.run(
+            ["git", "-C", workspace, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=1.5, check=False,
+        )
+        if r_top.returncode != 0 or r_top.stdout.strip().lower() != "true":
+            return (False, "", False)
+        r_head = subprocess.run(
+            ["git", "-C", workspace, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=1.5, check=False,
+        )
+        head_sha = r_head.stdout.strip() if r_head.returncode == 0 else ""
+        r_st = subprocess.run(
+            ["git", "-C", workspace, "status", "--porcelain"],
+            capture_output=True, text=True, timeout=1.5, check=False,
+        )
+        dirty = bool(r_st.returncode == 0 and r_st.stdout.strip())
+        return (True, head_sha, dirty)
+    except Exception:
+        return (False, "", False)
+
+
+def _valve_has_file_mtime_activity(workspace: str, since_ts: float) -> bool:
+    """Bounded check for any file modified after since_ts in non-git workspaces."""
+    if not workspace or since_ts <= 0:
+        return False
+    root = Path(workspace)
+    if not root.is_dir():
+        return False
+    skip_dirs = {".git", "node_modules", "target", "__pycache__", ".venv"}
+    checked = 0
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack and checked < 400:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    checked += 1
+                    if checked > 400:
+                        break
+                    if entry.name in skip_dirs:
+                        continue
+                    try:
+                        st_res = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth < 3:
+                            stack.append((Path(entry.path), depth + 1))
+                    elif st_res.st_mtime > since_ts:
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def _valve_check_zero_diff_breaker(
+    track: str,
+    workspace: str,
+    *,
+    is_neon: bool,
+    now: float,
+) -> tuple[bool, dict]:
+    """Check consecutive zero-diff Hydrogen rollovers. Returns (blocked, snapshot)."""
+    is_git, head_sha, dirty = _valve_workspace_git_snapshot(workspace)
+    prev = _valve_read_rollover_streak(track)
+    prev_empty = int(prev.get("consecutive_empty") or 0)
+    prev_head = str(prev.get("last_head") or "")
+    prev_ts = float(prev.get("last_ts") or 0.0)
+
+    if is_git:
+        has_activity = dirty or (bool(prev_head) and bool(head_sha) and head_sha != prev_head)
+    else:
+        has_activity = _valve_has_file_mtime_activity(workspace, prev_ts)
+
+    next_empty = 0 if has_activity else (prev_empty + 1)
+    snap = {
+        "track": track,
+        "consecutive_empty": next_empty,
+        "has_activity": has_activity,
+        "is_git": is_git,
+        "last_head": head_sha,
+        "last_ts": now,
+    }
+    if is_neon:
+        return (False, snap)
+    cap = _valve_int_env("WM_VALVE_MAX_EMPTY_ROLLOVERS", VALVE_DEFAULT_MAX_EMPTY_ROLLOVERS, minimum=0)
+    if not has_activity and prev_empty >= cap:
+        return (True, snap)
+    return (False, snap)
+
+
+def _valve_resolve_rollover_model(track: str, stats: dict | None) -> str:
+    """Preserve source model tier on self-rollover; pin coordination_dec1 to gemini-4-neon-high."""
+    if _valve_sanitize_track(track).lower() == "coordination_dec1":
+        return "gemini-4-neon-high"
+    m = str((stats or {}).get("model") or "").strip()
+    if m and "claude" not in m.lower():
+        return m
+    return ""
 
 
 def _valve_active_tasks(payload: dict, cid: str, now: float | None = None) -> int:
@@ -1070,6 +1236,8 @@ def evaluate_lakshmi_valve(payload: dict, stats: dict, now: float) -> dict:
                 block = "git_index_lock"
             elif not track:
                 block = "untracked_session"
+            elif _valve_has_post_cpr_complete(cid, str(payload.get("transcriptPath") or "")):
+                block = "post_cpr_complete"
             elif is_neon and _valve_has_pending_operator_question(str(payload.get("transcriptPath") or "")):
                 block = "pending_operator_question"
             elif lifecycle.get("status") == "archived":
@@ -1078,9 +1246,17 @@ def evaluate_lakshmi_valve(payload: dict, stats: dict, now: float) -> dict:
                 block = "rollover_inflight"
             elif not ep:
                 block = "no_ls_endpoint"
+            zd_snap: dict = {}
+            if not block:
+                zd_blocked, zd_snap = _valve_check_zero_diff_breaker(track, workspace, is_neon=is_neon, now=now)
+                if zd_blocked:
+                    block = "zero_diff_rollover_cap"
             if not block:
                 disp = _valve_resolve_bin("WM_SANGHA_DISPATCH_BIN", "wm-sangha-dispatch")
                 cmd = [disp or "wm-sangha-dispatch", "self-rollover", "--source", cid, "--track", track]
+                rollover_model = _valve_resolve_rollover_model(track, stats)
+                if rollover_model:
+                    cmd.extend(["--model", rollover_model])
                 cwd = str(payload.get("cwd") or workspace or "")
                 if cwd:
                     cmd.extend(["--workspace", cwd])
@@ -1106,6 +1282,8 @@ def evaluate_lakshmi_valve(payload: dict, stats: dict, now: float) -> dict:
                         env["ANTIGRAVITY_LS_ADDRESS"] = ep["address"]
                         if ep.get("csrf_token"):
                             env["ANTIGRAVITY_CSRF_TOKEN"] = ep["csrf_token"]
+                    if zd_snap:
+                        _write_json_atomic(_valve_streak_path(track), {**zd_snap, "last_cid": cid})
                     _valve_log(f"SPAWN ctx={ctx} cid8={cid[:8]} cmd: {' '.join(cmd)}")
                     _spawn_detached(cmd, env=env, log_path=logp)
                     res["stage"] = "orange_rollover"
