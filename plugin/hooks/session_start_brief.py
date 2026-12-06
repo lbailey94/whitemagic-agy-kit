@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 HOME = Path.home()
@@ -297,6 +298,148 @@ def _read_active_waterfall_and_ganying(conv_id: str = ""):
     return out
 
 
+def _sangha_db_path():
+    for env_key in ("WM_SANGHA_DB", "WM_SANGHA_IDE_DB", "SANGHA_IDE_DB"):
+        explicit = (os.environ.get(env_key) or "").strip()
+        if explicit:
+            return Path(explicit)
+    xdg_state = (os.environ.get("XDG_STATE_HOME") or "").strip()
+    base = Path(xdg_state) if xdg_state else (HOME / ".local" / "state")
+    return base / "sangha" / "ide_chat.db"
+
+
+def _parse_ts_epoch(val):
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _read_fleet_discoveries(max_items: int = 6, max_bytes: int = 600, max_lines: int = 4):
+    """Pure read-only query against ide_chat.db fleet_discoveries -> <=4-line, <=600B block."""
+    if os.environ.get("WM_SESSION_START_SKIP_DISCOVERIES") == "1":
+        return []
+    if (
+        "WM_PREFLIGHT_PATH" in os.environ
+        and "WM_SANGHA_DB" not in os.environ
+        and "WM_SANGHA_IDE_DB" not in os.environ
+        and "SANGHA_IDE_DB" not in os.environ
+        and "XDG_STATE_HOME" not in os.environ
+    ):
+        return []
+
+    db_path = _sangha_db_path()
+    if not db_path.is_file():
+        return []
+
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.05)
+        con.row_factory = sqlite3.Row
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(fleet_discoveries)").fetchall()}
+        if not cols or "status" not in cols:
+            return []
+        order_col = next((c for c in ("updated_at", "created_at", "id") if c in cols), "rowid")
+        rows = con.execute(
+            f"SELECT rowid AS _rowid, * FROM fleet_discoveries "
+            f"WHERE lower(COALESCE(status, '')) = 'verified' "
+            f"ORDER BY {order_col} DESC, rowid DESC LIMIT 48"
+        ).fetchall()
+    except Exception:
+        return []
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    now_epoch = time.time()
+    items = []
+    seen_keys = set()
+    for row in rows:
+        rd = dict(row)
+        if str(rd.get("status") or "").strip().lower() != "verified":
+            continue
+        exp_ep = _parse_ts_epoch(rd.get("expires_at"))
+        if exp_ep is not None and exp_ep <= now_epoch:
+            continue
+        if exp_ep is None and rd.get("ttl_h") not in (None, ""):
+            try:
+                ttl_h = float(rd["ttl_h"])
+                if ttl_h > 0:
+                    base_ep = _parse_ts_epoch(rd.get("updated_at")) or _parse_ts_epoch(rd.get("created_at"))
+                    if base_ep is not None and (base_ep + ttl_h * 3600.0) <= now_epoch:
+                        continue
+            except (TypeError, ValueError):
+                pass
+        key = _trunc_word(" ".join(str(rd.get("key") or rd.get("_rowid") or "").split()), 32)
+        fact = _trunc_word(" ".join(str(rd.get("fact") or "").split()), 64)
+        domain = _trunc_word(" ".join(str(rd.get("domain") or "").split()), 20)
+        if not key or not fact or key in seen_keys:
+            continue
+        seen_keys.add(key)
+        label = f"{key}({domain})" if domain else key
+        items.append(f"{label}: {fact}")
+        if len(items) >= max(1, max_items):
+            break
+
+    if not items:
+        return []
+
+    header = f"[Fleet Discoveries] ({len(items)} verified)"
+    max_body_lines = max(1, max_lines - 1)
+    body_lines = []
+    if len(items) <= max_body_lines:
+        for it in items:
+            body_lines.append(f"  - {_trunc_word(it, 140)}")
+    else:
+        for i in range(0, len(items), 2):
+            pair = items[i : i + 2]
+            if len(pair) == 2:
+                line = f"  - {_trunc_word(pair[0], 78)} | {_trunc_word(pair[1], 78)}"
+            else:
+                line = f"  - {_trunc_word(pair[0], 140)}"
+            body_lines.append(line)
+            if len(body_lines) >= max_body_lines:
+                break
+
+    block = [header]
+    for bl in body_lines:
+        cand_block = "\n".join(block + [bl])
+        if len(cand_block.encode("utf-8")) <= max_bytes:
+            block.append(bl)
+        elif len(block) == 1:
+            # Ensure at least 1 compact discovery line fits within max_bytes
+            hdr_bytes = len(header.encode("utf-8")) + 1
+            rem_b = max(24, max_bytes - hdr_bytes - 4)
+            trimmed = _trunc_word(bl, rem_b)
+            while len((header + "\n" + trimmed).encode("utf-8")) > max_bytes and len(trimmed) > 10:
+                trimmed = _trunc_word(trimmed, len(trimmed) - 8)
+            if len((header + "\n" + trimmed).encode("utf-8")) <= max_bytes:
+                block.append(trimmed)
+            break
+        else:
+            break
+    return block if len(block) > 1 else []
+
+
 def build_brief(conv_id: str = ""):
     preflight_lines = []
     local_line, local_free_gb, local_gen3_cnt = _local_host_telemetry()
@@ -326,6 +469,7 @@ def build_brief(conv_id: str = ""):
                 preflight_lines.extend(f"  {_trunc_word(c, 115)}" for c in claims)
 
     wf_gy_lines = _read_active_waterfall_and_ganying(conv_id=conv_id)
+    discovery_lines = _read_fleet_discoveries()
 
     sim_header = ""
     sim_lines = []
@@ -363,7 +507,7 @@ def build_brief(conv_id: str = ""):
         except Exception:
             pass
 
-    if not preflight_lines and not wf_gy_lines and not sim_header and not dream_lines:
+    if not preflight_lines and not wf_gy_lines and not discovery_lines and not sim_header and not dream_lines:
         return ""
 
     # Assemble within 1450-byte budget cleanly on whole-line boundaries (Dream Digest preserved intact)
@@ -374,6 +518,16 @@ def build_brief(conv_id: str = ""):
         cand_w = "\n".join(out_lines + [wl])
         if len(cand_w.encode("utf-8")) + reserve_dream <= 1450:
             out_lines.append(wl)
+    if len(discovery_lines) >= 2:
+        disc_hdr = discovery_lines[0]
+        disc_added = []
+        for dl_item in discovery_lines[1:]:
+            probe_lines = out_lines + [disc_hdr] + disc_added + [dl_item]
+            if len("\n".join(probe_lines).encode("utf-8")) + reserve_dream <= 1450:
+                disc_added.append(dl_item)
+        if disc_added:
+            out_lines.append(disc_hdr)
+            out_lines.extend(disc_added)
     if sim_header:
         cand_h = "\n".join(out_lines + [sim_header])
         if len(cand_h.encode("utf-8")) + reserve_dream <= 1450:

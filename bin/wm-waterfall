@@ -237,12 +237,237 @@ def _smart_cap(text: str, max_chars: int = 1600) -> str:
 
 
 def _sangha_db_path() -> Path:
-    explicit = (os.environ.get("WM_SANGHA_DB") or "").strip()
-    if explicit:
-        return Path(explicit)
+    for env_key in ("WM_SANGHA_DB", "WM_SANGHA_IDE_DB", "SANGHA_IDE_DB"):
+        explicit = (os.environ.get(env_key) or "").strip()
+        if explicit:
+            return Path(explicit)
     xdg_state = (os.environ.get("XDG_STATE_HOME") or "").strip()
     base = Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state")
     return base / "sangha" / "ide_chat.db"
+
+
+def _cap_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Cap UTF-8 string cleanly to <= max_bytes without splitting multi-byte chars."""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    if max_bytes <= 3:
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+    cut = raw[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip(" ,;:-")
+    return f"{cut}..."
+
+
+def _parse_ts_epoch(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _check_unlanded_work(cwd: str | None = None, budget_ms: float = 45.0) -> str | None:
+    """Fast (<50ms) fail-quiet guard for dirty/untracked git state and volatile /tmp/*-wt worktrees."""
+    deadline = time.perf_counter() + max(0.01, budget_ms / 1000.0)
+    target: Path | None = None
+    try:
+        cand = (Path(cwd).expanduser() if (cwd and str(cwd).strip()) else Path.cwd()).resolve()
+        if cand.is_dir():
+            target = cand
+    except Exception:
+        target = None
+
+    in_git_repo = False
+    if target is not None:
+        try:
+            for parent in (target, *target.parents):
+                if (parent / ".git").exists():
+                    in_git_repo = True
+                    break
+        except OSError:
+            in_git_repo = False
+
+    dirty_files: list[str] = []
+    untracked_files: list[str] = []
+    tmp_worktrees: list[str] = []
+    seen_wt: set[str] = set()
+
+    if in_git_repo and target is not None:
+        git_base = ["git", "-C", str(target), "--no-optional-locks", "-c", "core.fsmonitor=false"]
+        rem = deadline - time.perf_counter()
+        if rem > 0.005:
+            try:
+                res = subprocess.run(
+                    [*git_base, "status", "--porcelain=v1"],
+                    capture_output=True,
+                    text=True,
+                    timeout=rem,
+                )
+                if res.returncode == 0:
+                    for raw_ln in res.stdout.splitlines():
+                        if not raw_ln or raw_ln.startswith("!! "):
+                            continue
+                        if raw_ln.startswith("?? "):
+                            p = raw_ln[3:].strip()
+                            if p:
+                                untracked_files.append(p)
+                        elif len(raw_ln) >= 3:
+                            p = raw_ln[3:].strip() or raw_ln[2:].strip()
+                            if p:
+                                dirty_files.append(p)
+            except Exception:
+                pass
+
+        rem = deadline - time.perf_counter()
+        if rem > 0.005:
+            try:
+                res_wt = subprocess.run(
+                    [*git_base, "worktree", "list", "--porcelain"],
+                    capture_output=True,
+                    text=True,
+                    timeout=rem,
+                )
+                if res_wt.returncode == 0:
+                    wt_idx = 0
+                    for raw_ln in res_wt.stdout.splitlines():
+                        if raw_ln.startswith("worktree "):
+                            wt_path = raw_ln[9:].strip()
+                            is_linked_or_named_wt = (wt_idx > 0) or wt_path.endswith("-wt") or (Path(wt_path) / ".git").is_file()
+                            if (
+                                is_linked_or_named_wt
+                                and (wt_path.startswith("/tmp/") or wt_path.startswith("/private/tmp/"))
+                                and wt_path not in seen_wt
+                            ):
+                                seen_wt.add(wt_path)
+                                tmp_worktrees.append(wt_path)
+                            wt_idx += 1
+            except Exception:
+                pass
+
+    tmp_wt_root_raw = (os.environ.get("WM_TMP_WORKTREE_ROOT") or "/tmp").strip()
+    if tmp_wt_root_raw:
+        try:
+            tmp_wt_root = Path(tmp_wt_root_raw)
+            if tmp_wt_root.is_dir():
+                with os.scandir(tmp_wt_root) as it:
+                    for dent in it:
+                        if dent.name.endswith("-wt") and dent.is_dir(follow_symlinks=False):
+                            if dent.path not in seen_wt:
+                                seen_wt.add(dent.path)
+                                tmp_worktrees.append(dent.path)
+        except OSError:
+            pass
+
+    if not dirty_files and not untracked_files and not tmp_worktrees:
+        return None
+
+    parts: list[str] = []
+    if in_git_repo and target is not None and (dirty_files or untracked_files):
+        parts.append(f"repo={target.name}")
+    if dirty_files:
+        sample = ",".join(Path(f).name for f in dirty_files[:2])
+        parts.append(f"dirty={len(dirty_files)}({sample})")
+    if untracked_files:
+        sample = ",".join(Path(f).name for f in untracked_files[:2])
+        parts.append(f"untracked={len(untracked_files)}({sample})")
+    if tmp_worktrees:
+        tmp_worktrees.sort()
+        sample = ",".join(wt for wt in tmp_worktrees[:2])
+        parts.append(f"tmp_wt={len(tmp_worktrees)}({sample})")
+
+    return _cap_utf8_bytes(" ".join(parts), 220)
+
+
+def _query_fleet_discoveries(limit: int = 6, max_bytes: int = 600) -> list[dict[str, Any]]:
+    """Read-only SQLite query for top active verified fleet_discoveries (<=600B)."""
+    db_path = _sangha_db_path()
+    if not db_path.is_file():
+        return []
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.05)
+        con.row_factory = sqlite3.Row
+        cols = {str(r[1]) for r in con.execute("PRAGMA table_info(fleet_discoveries)").fetchall()}
+        if not cols or "status" not in cols:
+            return []
+        order_col = next((c for c in ("updated_at", "created_at", "id") if c in cols), "rowid")
+        rows = con.execute(
+            f"SELECT rowid AS _rowid, * FROM fleet_discoveries "
+            f"WHERE lower(COALESCE(status, '')) = 'verified' "
+            f"ORDER BY {order_col} DESC, rowid DESC LIMIT 48"
+        ).fetchall()
+    except Exception:
+        return []
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    now_epoch = time.time()
+    items: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for row in rows:
+        rd = dict(row)
+        if str(rd.get("status") or "").strip().lower() != "verified":
+            continue
+        exp_ep = _parse_ts_epoch(rd.get("expires_at"))
+        if exp_ep is not None and exp_ep <= now_epoch:
+            continue
+        if exp_ep is None and rd.get("ttl_h") not in (None, ""):
+            try:
+                ttl_h = float(rd["ttl_h"])
+                if ttl_h > 0:
+                    base_ep = _parse_ts_epoch(rd.get("updated_at")) or _parse_ts_epoch(rd.get("created_at"))
+                    if base_ep is not None and (base_ep + ttl_h * 3600.0) <= now_epoch:
+                        continue
+            except (TypeError, ValueError):
+                pass
+        key = _smart_cap(" ".join(str(rd.get("key") or rd.get("_rowid") or "").split()), 40)
+        fact = _smart_cap(" ".join(str(rd.get("fact") or "").split()), 84)
+        domain = _smart_cap(" ".join(str(rd.get("domain") or "").split()), 24)
+        if not key or not fact:
+            continue
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        entry: dict[str, Any] = {"key": key, "fact": fact}
+        if domain:
+            entry["domain"] = domain
+        items.append(entry)
+        if len(items) >= max(1, limit):
+            break
+
+    while items and len(json.dumps(items, ensure_ascii=False).encode("utf-8")) > max_bytes:
+        if len(items) > 1:
+            items.pop()
+        else:
+            over = len(json.dumps(items, ensure_ascii=False).encode("utf-8")) - max_bytes
+            cur_fact = str(items[0].get("fact") or "")
+            new_cap = max(8, len(cur_fact) - over - 4)
+            if new_cap >= len(cur_fact):
+                items.pop()
+                break
+            items[0]["fact"] = _cap_utf8_bytes(cur_fact, new_cap)
+            if len(json.dumps(items, ensure_ascii=False).encode("utf-8")) > max_bytes:
+                items.pop()
+                break
+    return items
 
 
 def _is_conv_archived(cid: str) -> bool:
@@ -2153,6 +2378,7 @@ def _build_turn0_crystal(
     folded_spans: list[dict[str, Any]] | None = None,
     stale_pin_warnings: list[dict[str, Any]] | None = None,
     auto_superseded_gates: list[dict[str, Any]] | None = None,
+    unlanded_work: str | None = None,
 ) -> str:
     """Layer A (Immutable Spine) + Layer B (Sliding Pool Delta). Zero volatile live-log tails in Turn-0!"""
     lines: list[str] = [
@@ -2163,8 +2389,10 @@ def _build_turn0_crystal(
         f"- **Timestamp (UTC):** `{_now_iso()}` · **Source Conv:** `{conv_id}`",
         f"- **Cache & Pulse Protocol:** Keep Turn 0 immutable; fetch live log tails & vitals via `wm-waterfall pulse --track {track}` (`<10 ms`); deep history via `wm-waterfall recall --track {track} \"<query>\"` (`<5 ms` FTS5).",
         f"- **Autonomous Rollover:** Run via native `run_command` (`ANTIGRAVITY_LS_ADDRESS` set): `wm-sangha-dispatch self-rollover --source {conv_id[:8] or '<cid8>'} --track {track}`.",
-        "",
     ]
+    if unlanded_work:
+        lines.append(_cap_utf8_bytes(f"- **UNLANDED_WORK:** {unlanded_work}", 250))
+    lines.append("")
 
     if auto_superseded_gates:
         lines.append("### Auto-Superseded Completed Gates (Cross-Track Gate Ledger)")
@@ -2403,6 +2631,7 @@ def cmd_pulse(args: argparse.Namespace) -> int:
         "lakshmi_telemetry": st["lakshmi_telemetry"],
         "live_log_tails": log_tails,
         "reality_probes": probe_rep,
+        "fleet_discoveries": _query_fleet_discoveries(limit=6, max_bytes=600),
     }
     print(json.dumps(out, indent=2))
     return 0
@@ -2771,6 +3000,7 @@ def do_pour(
 
     full_next = (next_action or "").strip()
     capped_next = _smart_cap(full_next, 1600)
+    unlanded_work = _check_unlanded_work(cwd)
 
     if not force and chain:
         try:
@@ -2795,6 +3025,7 @@ def do_pour(
             and not (not stale_pin_check and prev_ent.get("stale_pin_warnings"))
             and not (anti_patterns or [])
             and not (live_logs or [])
+            and (prev_ent.get("unlanded_work") or None) == (unlanded_work or None)
         ):
             age_s = now_epoch - prev_ts
             return {
@@ -2931,6 +3162,7 @@ def do_pour(
             folded_spans=folded_spans,
             stale_pin_warnings=stale_pin_warnings,
             auto_superseded_gates=auto_superseded_gates,
+            unlanded_work=unlanded_work,
         )
         raw_handoff_md, ap_dict, superseded_ledger, pruned_items, delta_tokens_saved = _prune_unused_lessons(
             raw_handoff_md=raw_handoff_md,
@@ -2968,6 +3200,7 @@ def do_pour(
         folded_spans=folded_spans,
         stale_pin_warnings=stale_pin_warnings,
         auto_superseded_gates=auto_superseded_gates,
+        unlanded_work=unlanded_work,
     )
     crystal_path = tdir / f"pool_{pool_seq:03d}_turn0_crystal.md"
     crystal_path.write_text(crystal_md, encoding="utf-8")
@@ -3078,6 +3311,7 @@ def do_pour(
         "next_action": capped_next,
         "action_envelope_path": str(envelope_path),
         "reality_probes": probe_report,
+        "unlanded_work": unlanded_work,
         "fts_index_ms": fts_index_ms,
         "gen3_checkpoint_ok": gen3_ok,
         "pour_ms": round((time.perf_counter() - t0) * 1000.0, 1),
