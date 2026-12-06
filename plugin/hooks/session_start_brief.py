@@ -426,7 +426,6 @@ def _read_fleet_discoveries(max_items: int = 6, max_bytes: int = 600, max_lines:
         if len(cand_block.encode("utf-8")) <= max_bytes:
             block.append(bl)
         elif len(block) == 1:
-            # Ensure at least 1 compact discovery line fits within max_bytes
             hdr_bytes = len(header.encode("utf-8")) + 1
             rem_b = max(24, max_bytes - hdr_bytes - 4)
             trimmed = _trunc_word(bl, rem_b)
@@ -656,6 +655,90 @@ def extract_workspace_dir(payload):
     return ""
 
 
+def _publish_ls_endpoint(cid: str) -> None:
+    """Best-effort publish of the runtime Language-Server endpoint (loopback only).
+
+    Writes ~/.local/state/sangha/ls_endpoints.json (chmod 600, atomic). The CSRF
+    token is stored in that 0600 file only and is NEVER printed or logged.
+    Zero heavy imports; fails silently.
+    """
+    try:
+        addr = (os.environ.get("ANTIGRAVITY_LS_ADDRESS") or "").strip()
+        if not addr:
+            return
+        hp = addr.split("://", 1)[-1].split("/", 1)[0]
+        if hp.startswith("["):
+            host = hp.split("]", 1)[0] + "]"
+        else:
+            host = hp.rsplit(":", 1)[0] if ":" in hp else hp
+        if host.lower() not in ("127.0.0.1", "localhost", "[::1]"):
+            return
+        import time
+
+        now = int(time.time())
+        g = os.environ.get
+        cid = str(cid or "").strip()
+        entry = {
+            "address": addr,
+            "csrf_token": g("ANTIGRAVITY_CSRF_TOKEN") or "",
+            "agentapi_exe": g("ANTIGRAVITY_AGENTAPI_EXE") or "",
+            "ls_version": g("ANTIGRAVITY_LS_VERSION") or "",
+            "app_data_dir": g("ANTIGRAVITY_APP_DATA_DIR") or "",
+            "project_id": g("ANTIGRAVITY_PROJECT_ID") or "",
+            "cid": cid,
+            "pid": os.getpid(),
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            "updated_epoch": now,
+        }
+        base = g("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+        sdir = os.path.join(base, "sangha")
+        os.makedirs(sdir, mode=0o700, exist_ok=True)
+        target = os.path.join(sdir, "ls_endpoints.json")
+        data = {}
+        try:
+            with open(target, "r", encoding="utf-8") as fh:
+                data = json.loads(fh.read())
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+
+        def _fresh(e) -> bool:
+            try:
+                return isinstance(e, dict) and (now - int(e.get("updated_epoch") or 0)) < 86400
+            except Exception:
+                return False
+
+        def _prune(m) -> dict:
+            return {k: v for k, v in m.items() if _fresh(v)} if isinstance(m, dict) else {}
+
+        by_cid = _prune(data.get("by_cid"))
+        by_addr = _prune(data.get("by_address"))
+        prev = by_cid.get(cid) if cid else by_addr.get(addr)
+        if isinstance(prev, dict) and (now - int(prev.get("updated_epoch") or 0)) < 30:
+            same = all(prev.get(k) == entry[k] for k in ("address", "csrf_token", "agentapi_exe", "ls_version", "app_data_dir", "project_id", "pid"))
+            if same and isinstance(data.get("latest"), dict) and data["latest"].get("cid") == cid:
+                return
+        if cid:
+            by_cid[cid] = entry
+        by_addr[addr] = entry
+        out = {"latest": entry, "by_cid": by_cid, "by_address": by_addr}
+        tmp = f"{target}.tmp.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(out, fh)
+            os.replace(tmp, target)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def main():
     host = "agy"
     args = sys.argv[1:]
@@ -678,6 +761,7 @@ def main():
         payload = {}
 
     conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "")
+    _publish_ls_endpoint(conv_id)
     brief = build_brief(conv_id=conv_id)
     snap = build_workspace_snapshot(extract_workspace_dir(payload))
     msg = "\n\n".join(p for p in (brief, snap) if p)

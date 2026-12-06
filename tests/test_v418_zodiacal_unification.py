@@ -172,7 +172,7 @@ def test_ashby_4chamber_homeostasis_and_constitutional_arbitration():
     assert crit["chambers"]["storage"]["regime"] == "nominal"  # loose kappa=0.05 prevents cascade
 
 
-def test_zodiacal_round_pipeline_e2e_and_cli():
+def test_zodiacal_round_pipeline_e2e_and_cli(tmp_path: Path):
     z = _load_zodiac()
     pipe = z.ZodiacalRoundPipeline()
     res = pipe.step(
@@ -188,14 +188,16 @@ def test_zodiacal_round_pipeline_e2e_and_cli():
     assert res["satkona_top"][0]["id"] == "a"
     assert res["curiosity"]["probe_emitted"] is not None
 
-    # CLI smoke test
-    proc = subprocess.run(
-        [sys.executable, str(ZODIAC_BIN), "--db", str(Path("/tmp/wm_zodiac_cli_smoke.db")), "step", "--intent", "kvm-exec"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert '"ok": true' in proc.stdout
+    # CLI smoke test (isolated tmp_path DB + repeated step reload regression)
+    smoke_db = tmp_path / "wm_zodiac_cli_smoke.db"
+    for _ in range(2):
+        proc = subprocess.run(
+            [sys.executable, str(ZODIAC_BIN), "--db", str(smoke_db), "step", "--intent", "kvm-exec"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert '"ok": true' in proc.stdout
 
 
 def test_stateful_sqlite_persistence_sim_sync_and_causal_ganying_watch(tmp_path: Path):

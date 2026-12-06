@@ -24,8 +24,7 @@ def pytest_configure(config: pytest.Config) -> None:
     wf_dir.mkdir(parents=True, exist_ok=True)
     for k in ("WM_WATERFALL_ROOT", "WM_WATERFALL_DIR"):
         _ORIG_ENV[k] = os.environ.get(k)
-        if not os.environ.get(k):
-            os.environ[k] = str(wf_dir)
+        os.environ[k] = str(wf_dir)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:

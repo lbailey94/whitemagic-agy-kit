@@ -1022,17 +1022,18 @@ class ZodiacStateStore:
 
             sec_rows = conn.execute("SELECT * FROM curiosity_sectors ORDER BY sector_id ASC").fetchall()
             if sec_rows:
-                pipe.curiosity.sectors = [
-                    NavamshaSector(
-                        sector_id=int(r["sector_id"]),
+                by_id = {s.sector_id: s for s in pipe.curiosity.sectors}
+                for r in sec_rows:
+                    sid = int(r["sector_id"])
+                    by_id[sid] = NavamshaSector(
+                        sector_id=sid,
                         address_9adic=json.loads(r["address_json"]),
                         poincare_radius=float(r["poincare_radius"]),
                         tension=float(r["tension"]),
                         subdivided=bool(r["subdivided"]),
                         awakened_0star=int(r["awakened_0star"]),
                     )
-                    for r in sec_rows
-                ]
+                pipe.curiosity.sectors = [by_id[k] for k in sorted(by_id)]
             p_rows = conn.execute("SELECT * FROM curiosity_probes ORDER BY probe_id ASC").fetchall()
             if p_rows:
                 pipe.curiosity.probes = [
