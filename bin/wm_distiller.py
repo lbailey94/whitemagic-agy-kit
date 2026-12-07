@@ -471,6 +471,40 @@ def distill_shadow_delta(
     sock_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Distill bounded transcript tail + invariants into validated shadow-crystal JSON."""
+    if os.environ.get("WM_BRAID_ORACLE_ENABLE", "").strip().lower() in ("1", "true", "yes"):
+        try:
+            import braid_oracle  # type: ignore[import-not-found]
+
+            oracle = braid_oracle.DefaultBraidOracle(enable=True)
+            ores = oracle.shadow_crystal_update(
+                braid_oracle.ShadowCrystalRequest(
+                    track=track or "default",
+                    conv_id=conv_id or "",
+                    transcript_tail=transcript_tail,
+                    invariants=invariants or {},
+                    sibling_tracks=[
+                        str(s.get("track") if isinstance(s, dict) else s)
+                        for s in (sibling_tracks or [])
+                    ],
+                )
+            )
+            if ores.ok:
+                ser = json.dumps(ores.payload, ensure_ascii=False)
+                return {
+                    "ok": True,
+                    "fallback": ores.fallback_used,
+                    "distiller_status": f"oracle_{ores.backend}",
+                    "data": ores.payload,
+                    "json_text": ser,
+                    "utf8_bytes": len(ser.encode("utf-8")),
+                    "weights": ores.model_id,
+                    "transport": ores.backend,
+                    "trace_id": ores.trace_id,
+                    "trace_path": ores.trace_path,
+                    "elapsed_ms": ores.latency_ms.get("total_ms", 0.0),
+                }
+        except Exception:
+            pass
     prompt, combined_input = _build_shadow_prompt(
         transcript_tail,
         track=track,

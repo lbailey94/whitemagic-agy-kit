@@ -81,6 +81,10 @@ try:
     import wm_distiller
 except Exception:
     wm_distiller = None  # type: ignore[assignment]
+try:
+    import braid_oracle
+except Exception:
+    braid_oracle = None  # type: ignore[assignment]
 
 SOFT_ROLLOVER_TOK = 85_000
 HARD_ROLLOVER_TOK = 105_000
@@ -2699,10 +2703,11 @@ def _try_distill_shadow_crystal(
     force_distill: bool = False,
 ) -> tuple[str, str]:
     """Opt-in local CPU distillation for shadow/pour crystals. Returns (crystal_md, distiller_status)."""
+    oracle_enabled = braid_oracle is not None and braid_oracle.is_oracle_enabled()
     distill_enabled = bool(distill) or os.environ.get("WM_DISTILLER_ENABLE", "").strip().lower() in ("1", "true", "yes")
-    if not distill_enabled:
+    if not distill_enabled and not oracle_enabled:
         return "", "disabled"
-    if wm_distiller is None:
+    if wm_distiller is None and not oracle_enabled:
         return "", "unavailable"
 
     tail_steps = _extract_transcript_tail_steps(tpath, max_steps=16)
@@ -2713,8 +2718,38 @@ def _try_distill_shadow_crystal(
     if not tail_text.strip() and prev_inv:
         tail_text = "\n".join(f"{k}={m.get('value', '')}" for k, m in list(prev_inv.items())[:10])
 
-    thermal_info = read_thermal_governor()
     sibling_names = [s.get("track", "") for s in _collect_sibling_tracks(track) if s.get("track")]
+
+    if oracle_enabled and braid_oracle is not None:
+        try:
+            oracle = braid_oracle.DefaultBraidOracle(enable=True)
+            ores = oracle.shadow_crystal_update(
+                braid_oracle.ShadowCrystalRequest(
+                    track=track,
+                    conv_id=cid or "",
+                    pool_seq=len(chain),
+                    transcript_steps=tail_steps,
+                    transcript_tail=tail_text,
+                    invariants=prev_inv,
+                    sibling_tracks=sibling_names,
+                )
+            )
+            if ores.ok and isinstance(ores.payload, dict) and wm_distiller is not None:
+                crystal_md = wm_distiller.format_crystal_markdown(
+                    ores.payload,
+                    track=track,
+                    conv_id=cid,
+                    est_tokens=int(tinfo.get("est_tokens", 0)),
+                )
+                return crystal_md, f"oracle_{ores.backend}"
+        except Exception:
+            if not distill_enabled:
+                return "", "oracle_error"
+
+    if not distill_enabled or wm_distiller is None:
+        return "", "disabled"
+
+    thermal_info = read_thermal_governor()
     dres = wm_distiller.distill_shadow_delta(
         tail_text,
         track=track,
