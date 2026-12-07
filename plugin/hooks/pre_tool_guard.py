@@ -2238,9 +2238,14 @@ def _emit_kill_beacon(payload, args, transcript_path: str):
 
 
 _SESSION_START_MARKER = "The following system message was injected by a SessionStart hook:"
+_WATERFALL_ROLLOVER_MARKER = "[Crystal Waterfall Self-Rollover"
+_WATERFALL_ROLLOVER_MARKERS = (
+    "[Crystal Waterfall Self-Rollover",
+    "[Crystal Waterfall Resurrection",
+)
 _SANGHA_SPAWN_MARKERS = (
     "[Autonomous Worker Completion Invariant]",
-    "[Crystal Waterfall Self-Rollover",
+    "[Headless Session — No Hub GUI Window]",
 )
 _SWARM_WORKER_MARKERS = (
     "[swarm]",
@@ -2314,17 +2319,32 @@ def _inspect_transcript_headless(
     except Exception:
         return False, ""
 
-    saw_user_input = False
+    saw_human_user_input = False
+    saw_headless_spawn_input = False
+    spawn_tag = ""
     saw_non_sessionstart_system = False
     sender_parent_id = str(parent_conv_id or "").strip()
 
-    for line in lines:
-        for mk in _SANGHA_SPAWN_MARKERS:
-            if mk in line:
-                return True, "wm-sangha-dispatch"
+    def _classify_text_markers(txt: str) -> str:
         for mk in _SWARM_WORKER_MARKERS:
-            if mk in line:
-                return True, "swarm-worker"
+            if mk in txt:
+                return "swarm-worker"
+        for mk in _WATERFALL_ROLLOVER_MARKERS:
+            if mk in txt:
+                return "waterfall-rollover"
+        for mk in _SANGHA_SPAWN_MARKERS:
+            if mk in txt:
+                return "wm-sangha-dispatch"
+        return ""
+
+    for line in lines:
+        mk_tag = _classify_text_markers(line)
+        if mk_tag == "swarm-worker":
+            return True, "swarm-worker"
+        if mk_tag:
+            saw_headless_spawn_input = True
+            if not spawn_tag:
+                spawn_tag = mk_tag
 
         obj = None
         if line.startswith("{"):
@@ -2337,14 +2357,20 @@ def _inspect_transcript_headless(
             src = str(obj.get("source") or "").upper()
             typ = str(obj.get("type") or "").upper()
             content = str(obj.get("content") or "")
-            for mk in _SANGHA_SPAWN_MARKERS:
-                if mk in content:
-                    return True, "wm-sangha-dispatch"
-            for mk in _SWARM_WORKER_MARKERS:
-                if mk in content:
-                    return True, "swarm-worker"
+            c_tag = _classify_text_markers(content)
+            if c_tag == "swarm-worker":
+                return True, "swarm-worker"
+            if c_tag:
+                saw_headless_spawn_input = True
+                if not spawn_tag:
+                    spawn_tag = c_tag
             if typ == "USER_INPUT" or src == "USER_EXPLICIT":
-                saw_user_input = True
+                if c_tag:
+                    saw_headless_spawn_input = True
+                    if not spawn_tag:
+                        spawn_tag = c_tag
+                else:
+                    saw_human_user_input = True
             elif src in ("SYSTEM", "SYSTEM_SDK") and typ == "SYSTEM_MESSAGE":
                 if _SESSION_START_MARKER in content:
                     continue
@@ -2358,7 +2384,12 @@ def _inspect_transcript_headless(
                 or '"source":"USER_EXPLICIT"' in line
                 or '"source": "USER_EXPLICIT"' in line
             ):
-                saw_user_input = True
+                if mk_tag:
+                    saw_headless_spawn_input = True
+                    if not spawn_tag:
+                        spawn_tag = mk_tag
+                else:
+                    saw_human_user_input = True
             elif (
                 '"type":"SYSTEM_MESSAGE"' in line
                 or '"type": "SYSTEM_MESSAGE"' in line
@@ -2373,7 +2404,42 @@ def _inspect_transcript_headless(
                         sender_parent_id = _extract_parent_sender_id(line)
                     saw_non_sessionstart_system = True
 
-    if saw_user_input:
+    # If initial prompt was an agentapi rollover/sangha spawn, check later lines for genuine human Hub GUI follow-up.
+    if saw_headless_spawn_input and not saw_human_user_input:
+        try:
+            with open(transcript_path, "rb") as fh:
+                for idx, raw in enumerate(fh):
+                    if idx < len(lines):
+                        continue
+                    if idx >= 2000:
+                        break
+                    if b"USER_INPUT" not in raw and b"USER_EXPLICIT" not in raw:
+                        continue
+                    s = raw.decode("utf-8", errors="replace").strip()
+                    if not s:
+                        continue
+                    content_txt = s
+                    if s.startswith("{"):
+                        try:
+                            o = json.loads(s)
+                            if isinstance(o, dict):
+                                t_u = str(o.get("type") or "").upper()
+                                s_u = str(o.get("source") or "").upper()
+                                if t_u != "USER_INPUT" and s_u != "USER_EXPLICIT":
+                                    continue
+                                content_txt = str(o.get("content") or "")
+                        except Exception:
+                            pass
+                    if not _classify_text_markers(content_txt):
+                        saw_human_user_input = True
+                        break
+        except Exception:
+            pass
+
+    if saw_headless_spawn_input and not saw_human_user_input:
+        return True, spawn_tag or "wm-sangha-dispatch"
+
+    if saw_human_user_input:
         return False, ""
 
     if allow_ide_subagent and sender_parent_id and depth < 3:
@@ -2396,7 +2462,9 @@ def _inspect_transcript_headless(
 
 def _detect_headless_or_spawned(payload, vitals=None, *, allow_ide_subagent: bool = False):
     """Return (True, reason_tag) when running in a headless, CLI, or spawned non-Hub session."""
-    if os.environ.get("WM_ALLOW_WEBVIEW_HEADLESS") == "1":
+    if os.environ.get("WM_ALLOW_WEBVIEW_HEADLESS") == "1" or os.environ.get("WM_HUB_WINDOW") == "1":
+        return False, ""
+    if isinstance(payload, dict) and str(payload.get("surface") or "").strip().lower() == "hub":
         return False, ""
     if os.environ.get("WM_SANGHA_SPAWNED", "").strip().lower() in ("1", "true", "yes"):
         return True, "WM_SANGHA_SPAWNED=1"

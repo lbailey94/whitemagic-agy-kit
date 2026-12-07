@@ -344,7 +344,7 @@ class CuaRoutingGuardTests(unittest.TestCase):
             )
             self.assertEqual(dec_ok.get("decision"), "allow", json.dumps(dec_ok))
 
-            # 2) wm-sangha-dispatch headless parent -> browser subagent MUST be denied
+            # 2) Non-rollover wm-sangha-dispatch headless parent -> browser subagent MUST be denied
             parent_bad = "99999999-8888-7777-6666-555555555555"
             _write_transcript(
                 brain / parent_bad / ".system_generated" / "logs" / "transcript.jsonl",
@@ -353,7 +353,7 @@ class CuaRoutingGuardTests(unittest.TestCase):
                         "step_index": 0,
                         "source": "USER_EXPLICIT",
                         "type": "USER_INPUT",
-                        "content": "<USER_REQUEST>\n[Crystal Waterfall Self-Rollover — Pool #10]\n</USER_REQUEST>",
+                        "content": "<USER_REQUEST>\nAudit mail\n[Autonomous Worker Completion Invariant]\n</USER_REQUEST>",
                     },
                 ],
             )
@@ -385,6 +385,142 @@ class CuaRoutingGuardTests(unittest.TestCase):
             )
             self.assertEqual(dec_bad.get("decision"), "deny", json.dumps(dec_bad))
             self.assertIn("parent:wm-sangha-dispatch", dec_bad.get("reason", ""))
+
+            # 3) Crystal Waterfall Self-Rollover & Resurrection (agentapi detached cascades):
+            #    HEADLESS by default even with DISPLAY set -> parent invoke_subagent(browser)
+            #    and child webview_browser denied (waterfall-rollover / parent:waterfall-rollover).
+            #    Allowed only after a genuine later human USER_INPUT, WM_HUB_WINDOW=1, or surface="hub".
+            parent_roll = "77777777-6666-5555-4444-333333333333"
+            tp_roll = _write_transcript(
+                brain / parent_roll / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "content": "<USER_REQUEST>\n[Crystal Waterfall Self-Rollover — Pool #8]\n[Autonomous Worker Completion Invariant]\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 1,
+                        "source": "SYSTEM_SDK",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": "The following system message was injected by a SessionStart hook:\n[Local Host]",
+                    },
+                ],
+            )
+            dec_roll_parent = self._run_guard(
+                {
+                    "conversationId": parent_roll,
+                    "transcriptPath": str(tp_roll),
+                    "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "browser", "Model": "flash", "Prompt": "Open X DM"}},
+                },
+                env,
+            )
+            self.assertEqual(dec_roll_parent.get("decision"), "deny", json.dumps(dec_roll_parent))
+            self.assertIn("HUB_WINDOW_REQUIRED", dec_roll_parent.get("reason", ""))
+            self.assertIn("waterfall-rollover", dec_roll_parent.get("reason", ""))
+
+            sub_roll = "dddddddd-cccc-bbbb-aaaa-999999999999"
+            tp_sub_roll = _write_transcript(
+                brain / sub_roll / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "source": "SYSTEM_SDK",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": "The following system message was injected by a SessionStart hook:\n[Local Host]",
+                    },
+                    {
+                        "step_index": 1,
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": f"[Message] timestamp=2026-12-07T09:47:00Z sender={parent_roll} priority=MESSAGE_PRIORITY_HIGH content=Open X DM",
+                    },
+                ],
+            )
+            dec_roll_sub = self._run_guard(
+                {
+                    "conversationId": sub_roll,
+                    "transcriptPath": str(tp_sub_roll),
+                    "toolCall": {"name": "webview_browser", "args": {"intention": "Inspect X DM"}},
+                },
+                env,
+            )
+            self.assertEqual(dec_roll_sub.get("decision"), "deny", json.dumps(dec_roll_sub))
+            self.assertIn("parent:waterfall-rollover", dec_roll_sub.get("reason", ""))
+
+            tp_resurrect = _write_transcript(
+                brain / "resurrect" / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "content": "[Crystal Waterfall Resurrection — Pool #3 from abcdef12]\n1. Read crystal.",
+                    },
+                ],
+            )
+            dec_resurrect = self._run_guard(
+                {
+                    "conversationId": "resurrect-parent",
+                    "transcriptPath": str(tp_resurrect),
+                    "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "browser", "Model": "flash", "Prompt": "Inspect"}},
+                },
+                env,
+            )
+            self.assertEqual(dec_resurrect.get("decision"), "deny", json.dumps(dec_resurrect))
+            self.assertIn("waterfall-rollover", dec_resurrect.get("reason", ""))
+
+            # Explicit Hub GUI overrides (WM_HUB_WINDOW=1 or surface="hub") allow rollover parent
+            dec_hub_env = self._run_guard(
+                {
+                    "conversationId": parent_roll,
+                    "transcriptPath": str(tp_roll),
+                    "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "browser", "Model": "flash", "Prompt": "Open X DM"}},
+                },
+                self._guard_env(brain.parent, {"WM_HUB_WINDOW": "1"}),
+            )
+            self.assertEqual(dec_hub_env.get("decision"), "allow", json.dumps(dec_hub_env))
+
+            dec_hub_surf = self._run_guard(
+                {
+                    "conversationId": parent_roll,
+                    "surface": "hub",
+                    "transcriptPath": str(tp_roll),
+                    "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "browser", "Model": "flash", "Prompt": "Open X DM"}},
+                },
+                env,
+            )
+            self.assertEqual(dec_hub_surf.get("decision"), "allow", json.dumps(dec_hub_surf))
+
+            # Genuine later human USER_INPUT follow-up converts rollover into interactive Hub session
+            tp_takeover = _write_transcript(
+                brain / "takeover" / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "content": "[Crystal Waterfall Self-Rollover — Pool #2 from 11112222]\n1. Read crystal.",
+                    },
+                    {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "done"},
+                    {
+                        "step_index": 2,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "content": "Human opened this in the Hub GUI and asked a follow-up.",
+                    },
+                ],
+            )
+            dec_takeover = self._run_guard(
+                {
+                    "conversationId": "rollover-takeover",
+                    "transcriptPath": str(tp_takeover),
+                    "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "browser", "Model": "flash", "Prompt": "Open X DM"}},
+                },
+                env,
+            )
+            self.assertEqual(dec_takeover.get("decision"), "allow", json.dumps(dec_takeover))
 
 
 if __name__ == "__main__":
