@@ -284,6 +284,108 @@ class CuaRoutingGuardTests(unittest.TestCase):
             self.assertEqual(dec_hi.get("decision"), "deny", json.dumps(dec_hi))
             self.assertIn("Lakshmi Browser Guard", dec_hi.get("reason", ""))
 
+    def test_ide_browser_subagent_with_interactive_parent_allowed_and_headless_parent_denied(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="cua-guard-sub-") as tmp:
+            brain = Path(tmp) / "brain"
+            env = self._guard_env(Path(tmp))
+
+            # 1) Interactive IDE parent -> browser subagent MUST be allowed
+            parent_ok = "11111111-2222-3333-4444-555555555555"
+            _write_transcript(
+                brain / parent_ok / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "content": "<USER_REQUEST>\nOpen HackerOne in IDE browser\n</USER_REQUEST>",
+                    },
+                    {
+                        "step_index": 1,
+                        "source": "SYSTEM_SDK",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": "The following system message was injected by a SessionStart hook:\n[Local Host]",
+                    },
+                ],
+            )
+            sub_ok = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            tp_sub_ok = _write_transcript(
+                brain / sub_ok / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "source": "SYSTEM_SDK",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": "The following system message was injected by a SessionStart hook:\n[Local Host]",
+                    },
+                    {
+                        "step_index": 1,
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": f"[Message] timestamp=2026-12-07T04:08:48Z sender={parent_ok} priority=MESSAGE_PRIORITY_HIGH content=Open report",
+                    },
+                    {
+                        "step_index": 2,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "model": "gemini-4-hydrogen-tiered-high",
+                        "input_tokens": 10000,
+                        "cache_read_tokens": 0,
+                    },
+                ],
+            )
+            dec_ok = self._run_guard(
+                {
+                    "conversationId": sub_ok,
+                    "transcriptPath": str(tp_sub_ok),
+                    "toolCall": {"name": "webview_browser", "args": {"intention": "Inspect page"}},
+                },
+                env,
+            )
+            self.assertEqual(dec_ok.get("decision"), "allow", json.dumps(dec_ok))
+
+            # 2) wm-sangha-dispatch headless parent -> browser subagent MUST be denied
+            parent_bad = "99999999-8888-7777-6666-555555555555"
+            _write_transcript(
+                brain / parent_bad / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "content": "<USER_REQUEST>\n[Crystal Waterfall Self-Rollover — Pool #10]\n</USER_REQUEST>",
+                    },
+                ],
+            )
+            sub_bad = "ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb"
+            tp_sub_bad = _write_transcript(
+                brain / sub_bad / ".system_generated" / "logs" / "transcript.jsonl",
+                [
+                    {
+                        "step_index": 0,
+                        "source": "SYSTEM_SDK",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": "The following system message was injected by a SessionStart hook:\n[Local Host]",
+                    },
+                    {
+                        "step_index": 1,
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_MESSAGE",
+                        "content": f"[Message] timestamp=2026-12-07T04:08:48Z sender={parent_bad} priority=MESSAGE_PRIORITY_HIGH content=Open report",
+                    },
+                ],
+            )
+            dec_bad = self._run_guard(
+                {
+                    "conversationId": sub_bad,
+                    "transcriptPath": str(tp_sub_bad),
+                    "toolCall": {"name": "webview_browser", "args": {"intention": "Inspect page"}},
+                },
+                env,
+            )
+            self.assertEqual(dec_bad.get("decision"), "deny", json.dumps(dec_bad))
+            self.assertIn("parent:wm-sangha-dispatch", dec_bad.get("reason", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

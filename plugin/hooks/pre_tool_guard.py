@@ -2237,7 +2237,164 @@ def _emit_kill_beacon(payload, args, transcript_path: str):
         pass
 
 
-def _detect_headless_or_spawned(payload, vitals=None):
+_SESSION_START_MARKER = "The following system message was injected by a SessionStart hook:"
+_SANGHA_SPAWN_MARKERS = (
+    "[Autonomous Worker Completion Invariant]",
+    "[Crystal Waterfall Self-Rollover",
+)
+_SWARM_WORKER_MARKERS = (
+    "[swarm]",
+    "You are a swarm worker",
+)
+
+
+def _extract_parent_sender_id(text: str) -> str:
+    if not text or "sender=" not in text:
+        return ""
+    import re
+    m = re.search(
+        r"\bsender=([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b",
+        text,
+    )
+    return m.group(1) if m else ""
+
+
+def _infer_brain_root_from_transcript(transcript_path: str) -> str:
+    norm = str(transcript_path or "").replace("\\", "/")
+    marker = "/brain/"
+    idx = norm.rfind(marker)
+    if idx != -1:
+        return norm[: idx + len("/brain")]
+    home_brain = os.path.expanduser("~/.gemini/antigravity/brain")
+    return home_brain if os.path.isdir(home_brain) else ""
+
+
+def _find_parent_transcript(parent_id: str, transcript_path: str) -> str:
+    pid = str(parent_id or "").strip()
+    if not pid:
+        return ""
+    brain_root = _infer_brain_root_from_transcript(transcript_path)
+    if not brain_root:
+        return ""
+    for rel in (
+        os.path.join(brain_root, pid, ".system_generated", "logs", "transcript.jsonl"),
+        os.path.join(brain_root, pid, "transcript.jsonl"),
+    ):
+        if os.path.isfile(rel):
+            return rel
+    return ""
+
+
+def _inspect_transcript_headless(
+    transcript_path: str,
+    *,
+    allow_ide_subagent: bool = False,
+    parent_conv_id: str = "",
+    depth: int = 0,
+):
+    """Distinguish headless/CLI/sangha/swarm transcripts from interactive IDE Hub sessions (and their browser subagents)."""
+    if not transcript_path:
+        return False, ""
+    if "antigravity-cli" in str(transcript_path).replace("\\", "/"):
+        return True, "surface=cli"
+
+    try:
+        st = os.stat(transcript_path)
+        if (st.st_mode & 0o170000) != 0o100000 or st.st_size <= 0:
+            return False, ""
+        lines = []
+        with open(transcript_path, "rb") as fh:
+            for _ in range(4):
+                raw = fh.readline(65536)
+                if not raw:
+                    break
+                s = raw.decode("utf-8", errors="replace").strip()
+                if s:
+                    lines.append(s)
+    except Exception:
+        return False, ""
+
+    saw_user_input = False
+    saw_non_sessionstart_system = False
+    sender_parent_id = str(parent_conv_id or "").strip()
+
+    for line in lines:
+        for mk in _SANGHA_SPAWN_MARKERS:
+            if mk in line:
+                return True, "wm-sangha-dispatch"
+        for mk in _SWARM_WORKER_MARKERS:
+            if mk in line:
+                return True, "swarm-worker"
+
+        obj = None
+        if line.startswith("{"):
+            try:
+                obj = json.loads(line)
+            except Exception:
+                obj = None
+
+        if isinstance(obj, dict):
+            src = str(obj.get("source") or "").upper()
+            typ = str(obj.get("type") or "").upper()
+            content = str(obj.get("content") or "")
+            for mk in _SANGHA_SPAWN_MARKERS:
+                if mk in content:
+                    return True, "wm-sangha-dispatch"
+            for mk in _SWARM_WORKER_MARKERS:
+                if mk in content:
+                    return True, "swarm-worker"
+            if typ == "USER_INPUT" or src == "USER_EXPLICIT":
+                saw_user_input = True
+            elif src in ("SYSTEM", "SYSTEM_SDK") and typ == "SYSTEM_MESSAGE":
+                if _SESSION_START_MARKER in content:
+                    continue
+                if not sender_parent_id:
+                    sender_parent_id = _extract_parent_sender_id(content)
+                saw_non_sessionstart_system = True
+        else:
+            if (
+                '"type":"USER_INPUT"' in line
+                or '"type": "USER_INPUT"' in line
+                or '"source":"USER_EXPLICIT"' in line
+                or '"source": "USER_EXPLICIT"' in line
+            ):
+                saw_user_input = True
+            elif (
+                '"type":"SYSTEM_MESSAGE"' in line
+                or '"type": "SYSTEM_MESSAGE"' in line
+            ) and (
+                '"source":"SYSTEM"' in line
+                or '"source": "SYSTEM"' in line
+                or '"source":"SYSTEM_SDK"' in line
+                or '"source": "SYSTEM_SDK"' in line
+            ):
+                if _SESSION_START_MARKER not in line:
+                    if not sender_parent_id:
+                        sender_parent_id = _extract_parent_sender_id(line)
+                    saw_non_sessionstart_system = True
+
+    if saw_user_input:
+        return False, ""
+
+    if allow_ide_subagent and sender_parent_id and depth < 3:
+        parent_tp = _find_parent_transcript(sender_parent_id, transcript_path)
+        if parent_tp:
+            p_headless, p_tag = _inspect_transcript_headless(
+                parent_tp,
+                allow_ide_subagent=False,
+                depth=depth + 1,
+            )
+            if p_headless:
+                return True, f"parent:{p_tag}"
+            return False, ""
+
+    if saw_non_sessionstart_system:
+        return True, "spawned-worker-or-subagent"
+
+    return False, ""
+
+
+def _detect_headless_or_spawned(payload, vitals=None, *, allow_ide_subagent: bool = False):
     """Return (True, reason_tag) when running in a headless, CLI, or spawned non-Hub session."""
     if os.environ.get("WM_ALLOW_WEBVIEW_HEADLESS") == "1":
         return False, ""
@@ -2261,14 +2418,23 @@ def _detect_headless_or_spawned(payload, vitals=None):
 
     transcript = ""
     conv_id = ""
+    parent_conv_id = ""
+    is_subagent_flag = False
     if isinstance(payload, dict):
         surface = str(payload.get("surface") or "").strip().lower()
-        if surface in ("cli", "headless", "daemon", "background", "subagent", "worker"):
+        if surface in ("cli", "headless", "daemon", "background", "worker"):
             return True, f"surface={surface}"
+        if surface == "subagent":
+            if not allow_ide_subagent:
+                return True, "surface=subagent"
+            is_subagent_flag = True
         if payload.get("headless") is True or payload.get("isHeadless") is True:
             return True, "payload.headless"
-        if payload.get("isSubagent") is True or bool(payload.get("parentConversationId")):
-            return True, "subagent"
+        parent_conv_id = str(payload.get("parentConversationId") or "").strip()
+        if payload.get("isSubagent") is True or bool(parent_conv_id):
+            if not allow_ide_subagent:
+                return True, "subagent"
+            is_subagent_flag = True
         transcript = str(payload.get("transcriptPath") or "")
         if "antigravity-cli" in transcript.replace("\\", "/"):
             return True, "surface=cli"
@@ -2282,42 +2448,32 @@ def _detect_headless_or_spawned(payload, vitals=None):
             return True, f"vitals.surface={v_surf}"
 
     if transcript:
-        try:
-            st = os.stat(transcript)
-            if (st.st_mode & 0o170000) == 0o100000 and st.st_size > 0:
-                with open(transcript, "rb") as fh:
-                    first_line = fh.readline(65536).decode("utf-8", errors="replace").strip()
-                if first_line.startswith("{"):
-                    try:
-                        obj0 = json.loads(first_line)
-                        src0 = str(obj0.get("source") or "").upper()
-                        typ0 = str(obj0.get("type") or "").upper()
-                        c0 = str(obj0.get("content") or "")
-                        if src0 in ("SYSTEM", "SYSTEM_SDK") and typ0 == "SYSTEM_MESSAGE":
-                            return True, "spawned-worker-or-subagent"
-                        if (
-                            "[Autonomous Worker Completion Invariant]" in c0
-                            or "[Crystal Waterfall Self-Rollover" in c0
-                        ):
-                            return True, "wm-sangha-dispatch"
-                    except Exception:
-                        if (
-                            '"type":"SYSTEM_MESSAGE"' in first_line
-                            or '"type": "SYSTEM_MESSAGE"' in first_line
-                        ) and (
-                            '"source":"SYSTEM"' in first_line
-                            or '"source": "SYSTEM"' in first_line
-                            or '"source":"SYSTEM_SDK"' in first_line
-                            or '"source": "SYSTEM_SDK"' in first_line
-                        ):
-                            return True, "spawned-worker-or-subagent"
-                        if (
-                            "[Autonomous Worker Completion Invariant]" in first_line
-                            or "[Crystal Waterfall Self-Rollover" in first_line
-                        ):
-                            return True, "wm-sangha-dispatch"
-        except Exception:
-            pass
+        t_headless, t_tag = _inspect_transcript_headless(
+            transcript,
+            allow_ide_subagent=allow_ide_subagent,
+            parent_conv_id=parent_conv_id,
+        )
+        if t_headless:
+            return True, t_tag
+        if is_subagent_flag and parent_conv_id:
+            parent_tp = _find_parent_transcript(parent_conv_id, transcript)
+            if parent_tp:
+                p_headless, p_tag = _inspect_transcript_headless(parent_tp, allow_ide_subagent=False, depth=1)
+                if p_headless:
+                    return True, f"parent:{p_tag}"
+                return False, ""
+            return True, "subagent"
+        return False, ""
+
+    if is_subagent_flag:
+        if allow_ide_subagent and parent_conv_id:
+            parent_tp = _find_parent_transcript(parent_conv_id, "")
+            if parent_tp:
+                p_headless, p_tag = _inspect_transcript_headless(parent_tp, allow_ide_subagent=False, depth=1)
+                if p_headless:
+                    return True, f"parent:{p_tag}"
+                return False, ""
+        return True, "subagent"
 
     return False, ""
 
@@ -2539,7 +2695,7 @@ def _record_work_tool_if_tracking(conv_id: str, tool_name: str, step_idx: int) -
 def handle_webview_browser(args, payload):
     """Lakshmi Browser Efficiency Reflex: block headless/non-Hub & high-ctx / stressed webview_browser bloat."""
     cur_model, cur_ctx, regime, vitals = _resolve_lakshmi_context(payload)
-    is_headless, h_tag = _detect_headless_or_spawned(payload, vitals=vitals)
+    is_headless, h_tag = _detect_headless_or_spawned(payload, vitals=vitals, allow_ide_subagent=True)
     if is_headless:
         return _headless_webview_deny("webview_browser", h_tag)
     if os.environ.get("WM_ALLOW_WEBVIEW_HIGH_CTX") == "1":
