@@ -2237,6 +2237,106 @@ def _emit_kill_beacon(payload, args, transcript_path: str):
         pass
 
 
+def _detect_headless_or_spawned(payload, vitals=None):
+    """Return (True, reason_tag) when running in a headless, CLI, or spawned non-Hub session."""
+    if os.environ.get("WM_ALLOW_WEBVIEW_HEADLESS") == "1":
+        return False, ""
+    if os.environ.get("WM_SANGHA_SPAWNED", "").strip().lower() in ("1", "true", "yes"):
+        return True, "WM_SANGHA_SPAWNED=1"
+    if os.environ.get("ANTIGRAVITY_CLI", "").strip().lower() in ("1", "true", "yes"):
+        return True, "ANTIGRAVITY_CLI=1"
+    if os.environ.get("WM_HEADLESS", "").strip().lower() in ("1", "true", "yes"):
+        return True, "WM_HEADLESS=1"
+
+    disp = os.environ.get("DISPLAY", "").strip()
+    wdisp = os.environ.get("WAYLAND_DISPLAY", "").strip()
+    if not disp and not wdisp:
+        if (
+            "DISPLAY" in os.environ
+            or os.environ.get("ANTIGRAVITY_AGENT") == "1"
+            or bool(os.environ.get("ANTIGRAVITY_LS_ADDRESS"))
+            or (isinstance(payload, dict) and bool(payload.get("surface")))
+        ):
+            return True, "no-display"
+
+    transcript = ""
+    conv_id = ""
+    if isinstance(payload, dict):
+        surface = str(payload.get("surface") or "").strip().lower()
+        if surface in ("cli", "headless", "daemon", "background", "subagent", "worker"):
+            return True, f"surface={surface}"
+        if payload.get("headless") is True or payload.get("isHeadless") is True:
+            return True, "payload.headless"
+        if payload.get("isSubagent") is True or bool(payload.get("parentConversationId")):
+            return True, "subagent"
+        transcript = str(payload.get("transcriptPath") or "")
+        if "antigravity-cli" in transcript.replace("\\", "/"):
+            return True, "surface=cli"
+        conv_id = str(payload.get("conversationId") or "")
+
+    if vitals is None and conv_id:
+        vitals = _read_lakshmi_vitals(conv_id)
+    if isinstance(vitals, dict) and vitals.get("_specific"):
+        v_surf = str(vitals.get("surface") or "").strip().lower()
+        if v_surf in ("cli", "headless"):
+            return True, f"vitals.surface={v_surf}"
+
+    if transcript:
+        try:
+            st = os.stat(transcript)
+            if (st.st_mode & 0o170000) == 0o100000 and st.st_size > 0:
+                with open(transcript, "rb") as fh:
+                    first_line = fh.readline(65536).decode("utf-8", errors="replace").strip()
+                if first_line.startswith("{"):
+                    try:
+                        obj0 = json.loads(first_line)
+                        src0 = str(obj0.get("source") or "").upper()
+                        typ0 = str(obj0.get("type") or "").upper()
+                        c0 = str(obj0.get("content") or "")
+                        if src0 in ("SYSTEM", "SYSTEM_SDK") and typ0 == "SYSTEM_MESSAGE":
+                            return True, "spawned-worker-or-subagent"
+                        if (
+                            "[Autonomous Worker Completion Invariant]" in c0
+                            or "[Crystal Waterfall Self-Rollover" in c0
+                        ):
+                            return True, "wm-sangha-dispatch"
+                    except Exception:
+                        if (
+                            '"type":"SYSTEM_MESSAGE"' in first_line
+                            or '"type": "SYSTEM_MESSAGE"' in first_line
+                        ) and (
+                            '"source":"SYSTEM"' in first_line
+                            or '"source": "SYSTEM"' in first_line
+                            or '"source":"SYSTEM_SDK"' in first_line
+                            or '"source": "SYSTEM_SDK"' in first_line
+                        ):
+                            return True, "spawned-worker-or-subagent"
+                        if (
+                            "[Autonomous Worker Completion Invariant]" in first_line
+                            or "[Crystal Waterfall Self-Rollover" in first_line
+                        ):
+                            return True, "wm-sangha-dispatch"
+        except Exception:
+            pass
+
+    return False, ""
+
+
+def _headless_webview_deny(tool_label: str, reason_tag: str) -> dict:
+    tag = f" ({reason_tag})" if reason_tag else ""
+    return {
+        "decision": "deny",
+        "reason": (
+            f"[Headless Browser Guard] Blocked `{tool_label}` in non-Hub/spawned session{tag}: "
+            "no Antigravity Hub GUI window is attached (`HUB_WINDOW_REQUIRED`). "
+            "Use `firecrawl_scrape` / `cua_dispatch(action='extract')` for text reads, or "
+            "`cua_dispatch(action='start', profile='<name>', headless=True)` (or named `profile` on `DISPLAY=:1` "
+            "after checking `cua_dispatch(action='status')` so you do not stomp another session's profile) "
+            "(override: WM_ALLOW_WEBVIEW_HEADLESS=1)."
+        ),
+    }
+
+
 def handle_swarm_and_subagent(tool_name, args, payload):
     """Enforce Orchestrator & /swarm cost/bloat guardrails."""
     if os.environ.get("WM_SWARM_GUARD_OFF") == "1":
@@ -2312,6 +2412,10 @@ def handle_swarm_and_subagent(tool_name, args, payload):
     if tool_name == "invoke_subagent":
         tname = str(args.get("TypeName") or "").strip().lower()
         m_arg = str(args.get("Model") or "").strip().lower()
+        if tname == "browser":
+            is_headless, h_tag = _detect_headless_or_spawned(payload)
+            if is_headless:
+                return _headless_webview_deny("invoke_subagent(TypeName='browser')", h_tag)
         if m_arg in ("", "inherit") and os.environ.get("WM_ALLOW_NEON_SUBAGENT") != "1":
             cur_model, _, _, _ = _resolve_lakshmi_context(payload)
             if not cur_model:
@@ -2433,10 +2537,13 @@ def _record_work_tool_if_tracking(conv_id: str, tool_name: str, step_idx: int) -
 
 
 def handle_webview_browser(args, payload):
-    """Lakshmi Browser Efficiency Reflex: block high-ctx / stressed webview_browser screenshot bloat."""
+    """Lakshmi Browser Efficiency Reflex: block headless/non-Hub & high-ctx / stressed webview_browser bloat."""
+    cur_model, cur_ctx, regime, vitals = _resolve_lakshmi_context(payload)
+    is_headless, h_tag = _detect_headless_or_spawned(payload, vitals=vitals)
+    if is_headless:
+        return _headless_webview_deny("webview_browser", h_tag)
     if os.environ.get("WM_ALLOW_WEBVIEW_HIGH_CTX") == "1":
         return {"decision": "allow"}
-    cur_model, cur_ctx, regime, _ = _resolve_lakshmi_context(payload)
     is_neon = "neon" in cur_model.lower()
     blocked = (
         regime in ("stressed", "critical")
