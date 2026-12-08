@@ -1628,9 +1628,9 @@ fn classify_regime(
     let budget_hit = budget_warn > 0 && tail_uncached >= budget_warn;
     if cur_ctx >= 200_000 || budget_hit {
         ("critical", "STOP_AND_RESET")
-    } else if (is_neon && cur_ctx >= 120_000) || (!is_neon && cur_ctx >= 180_000) || flip_count >= 2 {
+    } else if (is_neon && cur_ctx >= 135_000) || (!is_neon && cur_ctx >= 185_000) || flip_count >= 2 {
         ("stressed", "WRAP_AND_HANDOFF")
-    } else if (is_neon && cur_ctx >= 100_000) || (!is_neon && cur_ctx >= 105_000) || flip_count == 1 {
+    } else if (is_neon && cur_ctx >= 115_000) || (!is_neon && cur_ctx >= 155_000) || flip_count == 1 {
         ("conserving", "BATCH_AND_PIN")
     } else {
         ("nominal", "CONTINUE")
@@ -1638,12 +1638,12 @@ fn classify_regime(
 }
 
 fn longevity_warn_thresh(is_neon: bool) -> u64 {
-    if is_neon { 100_000 } else { 105_000 }
+    if is_neon { 115_000 } else { 155_000 }
 }
 
 fn non_neon_context_watch(cur_ctx: u64, hit_pct: f64, crystal_short: &str) -> String {
     format!(
-        "🟡 **Context Watch (~{:.0}k tok · {:.0}% cache hit):** Hydrogen 105k ceiling — hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.{}",
+        "🟡 **Context Watch (~{:.0}k tok · {:.0}% cache hit):** Hydrogen 170k ceiling — hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.{}",
         (cur_ctx as f64) / 1000.0,
         hit_pct,
         crystal_short
@@ -1652,13 +1652,13 @@ fn non_neon_context_watch(cur_ctx: u64, hit_pct: f64, crystal_short: &str) -> St
 
 fn compute_ttl(t_last: Option<i64>, now_epoch: i64) -> (i64, &'static str) {
     let rem = match t_last {
-        None => 300,
+        None => 180,
         Some(ts) => {
             let age = (now_epoch - ts).max(0);
-            (300 - age).max(0)
+            (180 - age).max(0)
         }
     };
-    let state = if rem >= 240 {
+    let state = if rem >= 120 {
         "warm"
     } else if rem >= 60 {
         "cooling"
@@ -1924,7 +1924,7 @@ fn run_hud() {
 
     let is_neon = cur_model.to_ascii_lowercase().contains("neon");
     let warn_thresh: u64 = longevity_warn_thresh(is_neon);
-    let cliff_thresh: u64 = if is_neon { 120_000 } else { 200_000 };
+    let cliff_thresh: u64 = if is_neon { 135_000 } else { 200_000 };
     let reset_thresh: u64 = if is_neon { 80_000 } else { 90_000 };
 
     if checkpoints > state.epoch {
@@ -2826,8 +2826,8 @@ fn pretool_san_id(conv_id: &str) -> String {
         .collect()
 }
 
-const HYDROGEN_CEILING_TOK: u64 = 105_000;
-const HYDROGEN_CEILING_REASON: &str = "[Hydrogen 105k Ceiling] Non-Neon context is >=105k. Hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.";
+const HYDROGEN_CEILING_TOK: u64 = 170_000;
+const HYDROGEN_CEILING_REASON: &str = "[Hydrogen 170k Ceiling] Non-Neon context is >=170k. Hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.";
 const RETRY_OFFLOAD_REASON: &str = "[Retry Offload Rail] Normalized command retry_count >= 2. Offload via `wm-fleet immortal` or `wm-grok-fleet --preset patch --confined`.";
 const SERIAL_NUDGE_MSG: &str = "[Work Efficiently] 3+ serial calls detected: batch independent reads/searches/edits in parallel (or batch_search/read_slices/apply_edits), chain shell cmds with &&, avoid unchanged re-reads.";
 
@@ -6350,11 +6350,11 @@ mod tests {
     #[test]
     fn test_lakshmi_classify_regime() {
         assert_eq!(classify_regime(80_000, false, 0, 10_000, 0), ("nominal", "CONTINUE"));
-        assert_eq!(classify_regime(125_000, false, 0, 10_000, 0), ("conserving", "BATCH_AND_PIN"));
-        assert_eq!(classify_regime(105_000, true, 0, 10_000, 0), ("conserving", "BATCH_AND_PIN"));
+        assert_eq!(classify_regime(160_000, false, 0, 10_000, 0), ("conserving", "BATCH_AND_PIN"));
+        assert_eq!(classify_regime(120_000, true, 0, 10_000, 0), ("conserving", "BATCH_AND_PIN"));
         assert_eq!(classify_regime(90_000, false, 1, 10_000, 0), ("conserving", "BATCH_AND_PIN"));
-        assert_eq!(classify_regime(125_000, true, 0, 10_000, 0), ("stressed", "WRAP_AND_HANDOFF"));
-        assert_eq!(classify_regime(185_000, false, 0, 10_000, 0), ("stressed", "WRAP_AND_HANDOFF"));
+        assert_eq!(classify_regime(140_000, true, 0, 10_000, 0), ("stressed", "WRAP_AND_HANDOFF"));
+        assert_eq!(classify_regime(188_000, false, 0, 10_000, 0), ("stressed", "WRAP_AND_HANDOFF"));
         assert_eq!(classify_regime(90_000, false, 2, 10_000, 0), ("stressed", "WRAP_AND_HANDOFF"));
         assert_eq!(classify_regime(200_000, false, 0, 10_000, 0), ("critical", "STOP_AND_RESET"));
         assert_eq!(classify_regime(50_000, false, 0, 200_000, 200_000), ("critical", "STOP_AND_RESET"));
@@ -6362,11 +6362,11 @@ mod tests {
 
     #[test]
     fn test_lakshmi_compute_ttl_and_mini_bar() {
-        assert_eq!(compute_ttl(None, 1000), (300, "warm"));
-        assert_eq!(compute_ttl(Some(970), 1000), (270, "warm"));
-        assert_eq!(compute_ttl(Some(895), 1000), (195, "cooling"));
-        assert_eq!(compute_ttl(Some(720), 1000), (20, "expiring"));
-        assert_eq!(compute_ttl(Some(500), 1000), (0, "cold"));
+        assert_eq!(compute_ttl(None, 1000), (180, "warm"));
+        assert_eq!(compute_ttl(Some(970), 1000), (150, "warm"));
+        assert_eq!(compute_ttl(Some(900), 1000), (80, "cooling"));
+        assert_eq!(compute_ttl(Some(840), 1000), (20, "expiring"));
+        assert_eq!(compute_ttl(Some(700), 1000), (0, "cold"));
 
         let bar_ide = format_mini_bar(125_000, 200_000, 92.4, 195, 0, "conserving", false);
         assert!(bar_ide.contains("[▓▓▓▓▓▓░░░░]"));
@@ -6464,11 +6464,11 @@ mod tests {
 
     #[test]
     fn test_v3c_hydrogen_ceiling_and_retry_offload_rail() {
-        assert_eq!(longevity_warn_thresh(true), 100_000);
-        assert_eq!(longevity_warn_thresh(false), 105_000);
-        assert_eq!(classify_regime(104_999, false, 0, 0, 0), ("nominal", "CONTINUE"));
-        assert_eq!(classify_regime(105_000, false, 0, 0, 0), ("conserving", "BATCH_AND_PIN"));
-        assert!(non_neon_context_watch(108_000, 91.0, "").contains("Hydrogen 105k ceiling"));
+        assert_eq!(longevity_warn_thresh(true), 115_000);
+        assert_eq!(longevity_warn_thresh(false), 155_000);
+        assert_eq!(classify_regime(154_999, false, 0, 0, 0), ("nominal", "CONTINUE"));
+        assert_eq!(classify_regime(155_000, false, 0, 0, 0), ("conserving", "BATCH_AND_PIN"));
+        assert!(non_neon_context_watch(172_000, 91.0, "").contains("Hydrogen 170k ceiling"));
 
         for action_tool in [
             "run_command",
@@ -6496,28 +6496,28 @@ mod tests {
         record_cmd_retry_outcome_in(&dir, conv, "pytest -q", true);
         assert_eq!(cmd_retry_count_in(&dir, conv, "pytest -q"), 1);
 
-        // Action tool >=105k non-Neon -> [Hydrogen 105k Ceiling]
-        let adv_ceil = build_v3c_advisory_in(&dir, "edit_file", "gemini-4-hydrogen-high", 105_000, conv, "");
-        assert!(adv_ceil.contains("[Hydrogen 105k Ceiling]"));
+        // Action tool >=170k non-Neon -> [Hydrogen 170k Ceiling]
+        let adv_ceil = build_v3c_advisory_in(&dir, "edit_file", "gemini-4-hydrogen-high", 170_000, conv, "");
+        assert!(adv_ceil.contains("[Hydrogen 170k Ceiling]"));
         assert!(!adv_ceil.contains("[Retry Offload Rail]"));
 
-        // Non-action tool at 124k stays silent
-        assert_eq!(build_v3c_advisory_in(&dir, "some_tool", "gemini-4-hydrogen-high", 124_000, conv, ""), "");
-        // Below 105k stays silent
-        assert_eq!(build_v3c_advisory_in(&dir, "edit_file", "gemini-4-hydrogen-high", 104_999, conv, ""), "");
-        // Neon does not emit Hydrogen 105k Ceiling (Neon has its own guard)
-        assert_eq!(build_v3c_advisory_in(&dir, "edit_file", "gemini-4-neon-high", 124_000, conv, ""), "");
+        // Non-action tool at 175k stays silent
+        assert_eq!(build_v3c_advisory_in(&dir, "some_tool", "gemini-4-hydrogen-high", 175_000, conv, ""), "");
+        // Below 170k stays silent
+        assert_eq!(build_v3c_advisory_in(&dir, "edit_file", "gemini-4-hydrogen-high", 169_999, conv, ""), "");
+        // Neon does not emit Hydrogen 170k Ceiling (Neon has its own guard)
+        assert_eq!(build_v3c_advisory_in(&dir, "edit_file", "gemini-4-neon-high", 175_000, conv, ""), "");
 
-        // run_command with >=2 retries emits [Retry Offload Rail], even below 105k
+        // run_command with >=2 retries emits [Retry Offload Rail], even below 170k
         let adv_retry = build_v3c_advisory_in(&dir, "run_command", "gemini-4-hydrogen-high", 40_000, conv, "cargo test");
         assert!(adv_retry.contains("[Retry Offload Rail]"));
         assert!(adv_retry.contains("wm-fleet immortal"));
         assert!(adv_retry.contains("wm-grok-fleet --preset patch --confined"));
-        assert!(!adv_retry.contains("[Hydrogen 105k Ceiling]"));
+        assert!(!adv_retry.contains("[Hydrogen 170k Ceiling]"));
 
         // Combined ceiling + retry offload when both trigger
-        let adv_both = build_v3c_advisory_in(&dir, "run_command", "gemini-4-hydrogen-high", 110_000, conv, "cargo test");
-        assert!(adv_both.contains("[Hydrogen 105k Ceiling]"));
+        let adv_both = build_v3c_advisory_in(&dir, "run_command", "gemini-4-hydrogen-high", 175_000, conv, "cargo test");
+        assert!(adv_both.contains("[Hydrogen 170k Ceiling]"));
         assert!(adv_both.contains("[Retry Offload Rail]"));
 
         // Success clears only the succeeded command while keeping other failing commands

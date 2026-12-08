@@ -147,9 +147,9 @@ def _classify_regime(
     budget_hit = budget_warn > 0 and session_uncached >= budget_warn
     if last_ctx >= 200_000 or budget_hit:
         return "critical", "STOP_AND_RESET"
-    if (is_neon and last_ctx >= 120_000) or (not is_neon and last_ctx >= 180_000) or model_flips >= 2:
+    if (is_neon and last_ctx >= 135_000) or (not is_neon and last_ctx >= 185_000) or model_flips >= 2:
         return "stressed", "WRAP_AND_HANDOFF"
-    if (is_neon and last_ctx >= 100_000) or (not is_neon and last_ctx >= 120_000) or model_flips == 1:
+    if (is_neon and last_ctx >= 115_000) or (not is_neon and last_ctx >= 155_000) or model_flips == 1:
         return "conserving", "BATCH_AND_PIN"
     return "nominal", "CONTINUE"
 
@@ -182,10 +182,10 @@ def _write_vitals(
     flips = int(stats.get("model_flips") or 0)
     now_epoch = int(now)
     if last_ts_epoch is None:
-        ttl_rem = 300
+        ttl_rem = 180
     else:
-        ttl_rem = max(0, 300 - max(0, now_epoch - int(last_ts_epoch)))
-    if ttl_rem >= 240:
+        ttl_rem = max(0, 180 - max(0, now_epoch - int(last_ts_epoch)))
+    if ttl_rem >= 120:
         ttl_state = "warm"
     elif ttl_rem >= 60:
         ttl_state = "cooling"
@@ -201,8 +201,8 @@ def _write_vitals(
         "model": model,
         "regime": regime,
         "ctx_tok": last_ctx,
-        "warn_tok": 100_000 if is_neon else 120_000,
-        "cliff_tok": 120_000 if is_neon else 200_000,
+        "warn_tok": 115_000 if is_neon else 155_000,
+        "cliff_tok": 135_000 if is_neon else 200_000,
         "long_ctx_200k": last_ctx >= 200_000,
         "cache_hit_pct": round(float(stats.get("last_hit_pct") or 0.0), 1),
         "ttl_remaining_sec": ttl_rem,
@@ -500,11 +500,11 @@ def _maybe_auto_crystal(payload: dict, stats: dict, now: float, host: str = "agy
     is_neon = "neon" in str(stats.get("model") or "").lower()
     tuning = _load_grimoire_tuning(host)
     if is_neon:
-        warn_tok = min(100_000, int(tuning.get("neon_warn_tokens") or tuning.get("context_warn_tokens") or 100_000))
-        cliff_tok = min(120_000, int(tuning.get("neon_rollover_tokens") or tuning.get("context_cliff_tokens") or 120_000))
+        warn_tok = min(115_000, int(tuning.get("neon_warn_tokens") or tuning.get("context_warn_tokens") or 115_000))
+        cliff_tok = min(135_000, int(tuning.get("neon_rollover_tokens") or tuning.get("context_cliff_tokens") or 135_000))
     else:
-        warn_tok = min(99_000, int(tuning.get("context_warn_tokens") or 99_000))
-        cliff_tok = min(130_000, int(tuning.get("context_cliff_tokens") or 130_000))
+        warn_tok = min(155_000, int(tuning.get("context_warn_tokens") or 155_000))
+        cliff_tok = min(170_000, int(tuning.get("context_cliff_tokens") or 170_000))
     flip_guard = bool(tuning.get("enable_flip_guard", True))
 
     last_ctx = int(stats.get("last_ctx") or 0)
@@ -565,13 +565,13 @@ def _maybe_auto_crystal(payload: dict, stats: dict, now: float, host: str = "agy
 
 
 # ── Lakshmi Quiescent Auto-Waterfall Valve (3-stage) ───────────────────────────────
-# Stage 1 AMBER  (>= 85k):  $0 local shadow crystal (detached, debounced)
-# Stage 2 ORANGE (>= 105k Hydrogen / >= 95k Neon): quiescent self-rollover via wm-sangha-dispatch
-# Stage 3 RED    (>= 165k): advisory cliff shield lives in pre_tool_guard.py / sangha_hook.py
-VALVE_AMBER_TOK = 85_000
-VALVE_ORANGE_TOK = 105_000
-VALVE_NEON_ORANGE_TOK = 95_000
-VALVE_RED_TOK = 165_000
+# Stage 1 AMBER  (>= 115k): $0 local shadow crystal (detached, debounced)
+# Stage 2 ORANGE (>= 170k Hydrogen / >= 135k Neon): quiescent self-rollover via wm-sangha-dispatch
+# Stage 3 RED    (>= 185k): advisory cliff shield lives in pre_tool_guard.py / sangha_hook.py
+VALVE_AMBER_TOK = 115_000
+VALVE_ORANGE_TOK = 170_000
+VALVE_NEON_ORANGE_TOK = 135_000
+VALVE_RED_TOK = 185_000
 VALVE_SHADOW_DEBOUNCE_SECS = 300
 VALVE_SHADOW_DEBOUNCE_TOK = 10_000
 VALVE_LOCK_FRESH_SECS = 120
@@ -1374,8 +1374,8 @@ def main():
                 **stats,
             }
             if is_neon:
-                rec["neon_warn"] = last_ctx >= 100_000
-                rec["neon_rollover_recommended"] = last_ctx >= 120_000
+                rec["neon_warn"] = last_ctx >= 115_000
+                rec["neon_rollover_recommended"] = last_ctx >= 135_000
             TELEM_PATH.parent.mkdir(parents=True, exist_ok=True)
             with open(TELEM_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")

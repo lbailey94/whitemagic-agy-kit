@@ -122,7 +122,7 @@ def test_post_cpr_gate_blocks_on_sangha_handoff_to_coordination(st, env, monkeyp
     _setup_bins(env, monkeypatch)
     _init_chat_db(env, [(CID, "@coordination", "handoff", "Task complete; all tests pass.")])
     tp = _write_transcript(env / "tp1.jsonl", [{"type": "PLANNER_RESPONSE", "content": "Done."}])
-    res = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 110_000, "model": "gemini-4-hydrogen-high"}, time.time())
+    res = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 175_000, "model": "gemini-4-hydrogen-high"}, time.time())
     assert res["stage"] == "orange_blocked"
     assert res["reason"] == "post_cpr_complete"
     assert not any("self-rollover" in c["cmd"] for c in spawns)
@@ -136,7 +136,7 @@ def test_post_cpr_gate_blocks_on_cpr_in_last_assistant_turn(st, env, monkeypatch
         env / "tp2.jsonl",
         [{"type": "PLANNER_RESPONSE", "content": "[CPR -> @coordination] Shipped fix; 10/10 tests pass."}],
     )
-    res = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 112_000, "model": "gemini-4-hydrogen-high"}, time.time())
+    res = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 176_000, "model": "gemini-4-hydrogen-high"}, time.time())
     assert res["stage"] == "orange_blocked"
     assert res["reason"] == "post_cpr_complete"
     assert not any("self-rollover" in c["cmd"] for c in spawns)
@@ -146,7 +146,7 @@ def test_post_cpr_gate_allows_when_only_ambient_non_cpr_message(st, env, monkeyp
     _setup_bins(env, monkeypatch)
     _init_chat_db(env, [(CID, "@all", "fyi", "Working on step 1")])
     tp = _write_transcript(env / "tp3.jsonl", [{"type": "PLANNER_RESPONSE", "content": "Continuing work."}])
-    res = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 112_000, "model": "gemini-4-hydrogen-high"}, time.time())
+    res = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 176_000, "model": "gemini-4-hydrogen-high"}, time.time())
     assert res["stage"] == "orange_rollover"
     assert any("self-rollover" in c["cmd"] for c in spawns)
 
@@ -175,7 +175,7 @@ def test_zero_diff_breaker_caps_consecutive_empty_hydrogen_rollovers(st, env, mo
     # Rollover #1 (empty diff, streak=0 < cap=1) -> allowed
     r1 = st.evaluate_lakshmi_valve(
         _payload(env, tp, workspace=ws, cid=CID),
-        {"last_ctx": 110_000, "model": "gemini-4-hydrogen-high"},
+        {"last_ctx": 175_000, "model": "gemini-4-hydrogen-high"},
         now,
     )
     assert r1["stage"] == "orange_rollover"
@@ -183,7 +183,7 @@ def test_zero_diff_breaker_caps_consecutive_empty_hydrogen_rollovers(st, env, mo
     # Rollover #2 in Pool #2 (still zero diff & no new commit) -> BLOCKED
     r2 = st.evaluate_lakshmi_valve(
         _payload(env, tp, workspace=ws, cid=CID2),
-        {"last_ctx": 110_000, "model": "gemini-4-hydrogen-high"},
+        {"last_ctx": 175_000, "model": "gemini-4-hydrogen-high"},
         now + 5,
     )
     assert r2["stage"] == "orange_blocked"
@@ -193,7 +193,7 @@ def test_zero_diff_breaker_caps_consecutive_empty_hydrogen_rollovers(st, env, mo
     (ws / "work.txt").write_text("real change\n", encoding="utf-8")
     r3 = st.evaluate_lakshmi_valve(
         _payload(env, tp, workspace=ws, cid="eeeeeeee-1111-2222-3333-444444444444"),
-        {"last_ctx": 110_000, "model": "gemini-4-hydrogen-high"},
+        {"last_ctx": 175_000, "model": "gemini-4-hydrogen-high"},
         now + 10,
     )
     assert r3["stage"] == "orange_rollover"
@@ -209,12 +209,12 @@ def test_zero_diff_breaker_does_not_block_neon_coordinator(st, env, monkeypatch,
 
     r1 = st.evaluate_lakshmi_valve(
         _payload(env, tp, workspace=ws, cid=CID),
-        {"last_ctx": 98_000, "model": "gemini-4-neon-high"},
+        {"last_ctx": 138_000, "model": "gemini-4-neon-high"},
         now,
     )
     r2 = st.evaluate_lakshmi_valve(
         _payload(env, tp, workspace=ws, cid=CID2),
-        {"last_ctx": 98_000, "model": "gemini-4-neon-high"},
+        {"last_ctx": 138_000, "model": "gemini-4-neon-high"},
         now + 5,
     )
     assert r1["stage"] == "orange_rollover"
@@ -231,7 +231,7 @@ def test_valve_pins_coordination_dec1_and_preserves_source_model(st, env, monkey
     monkeypatch.setenv("WM_VALVE_TRACK", "coordination_dec1")
     r_coord = st.evaluate_lakshmi_valve(
         _payload(env, tp, cid=CID),
-        {"last_ctx": 108_000, "model": "gemini-4-hydrogen-tiered-high"},
+        {"last_ctx": 175_000, "model": "gemini-4-hydrogen-tiered-high"},
         time.time(),
     )
     assert r_coord["stage"] == "orange_rollover"
@@ -242,7 +242,7 @@ def test_valve_pins_coordination_dec1_and_preserves_source_model(st, env, monkey
     monkeypatch.setenv("WM_VALVE_TRACK", "feature_lane_x")
     r_worker = st.evaluate_lakshmi_valve(
         _payload(env, tp, cid=CID2),
-        {"last_ctx": 110_000, "model": "gemini-4-hydrogen-high"},
+        {"last_ctx": 175_000, "model": "gemini-4-hydrogen-high"},
         time.time() + 1,
     )
     assert r_worker["stage"] == "orange_rollover"

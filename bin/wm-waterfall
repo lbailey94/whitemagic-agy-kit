@@ -86,8 +86,8 @@ try:
 except Exception:
     braid_oracle = None  # type: ignore[assignment]
 
-SOFT_ROLLOVER_TOK = 85_000
-HARD_ROLLOVER_TOK = 105_000
+SOFT_ROLLOVER_TOK = 140_000
+HARD_ROLLOVER_TOK = 170_000
 TURN0_MAX_TOKENS = 2_200
 L1_PIN_LIMIT = 10
 SHADOW_DRAFT_MAX_AGE_S = 30.0

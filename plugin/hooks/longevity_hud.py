@@ -199,20 +199,20 @@ def classify_regime(
     budget_hit = budget_warn > 0 and tail_uncached >= budget_warn
     if cur_ctx >= 200_000 or budget_hit:
         return "critical", "STOP_AND_RESET"
-    if (is_neon and cur_ctx >= 120_000) or (not is_neon and cur_ctx >= 180_000) or flip_count >= 2:
+    if (is_neon and cur_ctx >= 135_000) or (not is_neon and cur_ctx >= 185_000) or flip_count >= 2:
         return "stressed", "WRAP_AND_HANDOFF"
-    if (is_neon and cur_ctx >= 100_000) or (not is_neon and cur_ctx >= 105_000) or flip_count == 1:
+    if (is_neon and cur_ctx >= 115_000) or (not is_neon and cur_ctx >= 155_000) or flip_count == 1:
         return "conserving", "BATCH_AND_PIN"
     return "nominal", "CONTINUE"
 
 
 def compute_ttl(t_last: float | None, now_epoch: int) -> tuple[int, str]:
     if t_last is None:
-        rem = 300
+        rem = 180
     else:
         age = max(0, now_epoch - int(t_last))
-        rem = max(0, 300 - age)
-    if rem >= 240:
+        rem = max(0, 180 - age)
+    if rem >= 120:
         state = "warm"
     elif rem >= 60:
         state = "cooling"
@@ -368,9 +368,9 @@ def main():
         idle_secs = int(t_last - t_prev) if (t_prev is not None and t_last is not None and t_last > t_prev) else 0
 
         is_neon = "neon" in cur_model.lower()
-        warn_thresh = 100_000 if is_neon else 105_000
-        cliff_thresh = 120_000 if is_neon else 200_000
-        reset_thresh = 80_000 if is_neon else 90_000
+        warn_thresh = 115_000 if is_neon else 155_000
+        cliff_thresh = 135_000 if is_neon else 200_000
+        reset_thresh = 95_000 if is_neon else 120_000
 
         # Reset context-threshold flags after compaction or context shrink
         prev_epoch = int(state.get("epoch") or 0)

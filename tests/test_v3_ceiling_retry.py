@@ -157,8 +157,8 @@ def test_v3c_hydrogen_105k_ceiling_on_action_tools_py_and_rs() -> None:
         sample.write_text("print('ok')\n", encoding="utf-8")
         env = _base_env(root)
 
-        cid_hi = "v3c-hyd-105k-conv"
-        _write_vitals(root, cid_hi, "gemini-4-hydrogen-high", 105_000, regime="conserving")
+        cid_hi = "v3c-hyd-170k-conv"
+        _write_vitals(root, cid_hi, "gemini-4-hydrogen-high", 170_000, regime="conserving")
 
         for tool_name in action_tools:
             payload = _action_payload(cid_hi, tool_name, sample)
@@ -167,32 +167,32 @@ def test_v3c_hydrogen_105k_ceiling_on_action_tools_py_and_rs() -> None:
                 assert out.get("decision") == "allow", (tool_name, out)
                 assert set(out.keys()) <= VALID_AGY_PRETOOL_KEYS, (tool_name, out)
                 reason = out.get("reason", "")
-                assert "[Hydrogen 105k Ceiling]" in reason, (tool_name, out)
+                assert "[Hydrogen 170k Ceiling]" in reason, (tool_name, out)
                 assert "wm-fleet immortal" in reason, (tool_name, out)
                 assert "wm-sangha-dispatch self-rollover" in reason, (tool_name, out)
 
-        # Below 105k stays quiet
-        cid_lo = "v3c-hyd-104k-conv"
-        _write_vitals(root, cid_lo, "gemini-4-hydrogen-high", 104_999, regime="nominal")
+        # Below 170k stays quiet
+        cid_lo = "v3c-hyd-169k-conv"
+        _write_vitals(root, cid_lo, "gemini-4-hydrogen-high", 169_999, regime="conserving")
         for runner in (_run_py_pre, lambda p, e: _run_rs_pre(squeeze_bin, p, e)):
             out_lo = runner(_action_payload(cid_lo, "edit_file", sample), env)
             assert out_lo == {"decision": "allow"}, out_lo
 
-        # Non-action some_tool at 124k on Hydrogen stays allow (Gap 4 invariant)
-        cid_some = "v3c-hyd-some-124k"
-        _write_vitals(root, cid_some, "gemini-4-hydrogen-high", 124_000, regime="conserving")
+        # Non-action some_tool at 175k on Hydrogen stays allow (Gap 4 invariant)
+        cid_some = "v3c-hyd-some-175k"
+        _write_vitals(root, cid_some, "gemini-4-hydrogen-high", 175_000, regime="conserving")
         for runner in (_run_py_pre, lambda p, e: _run_rs_pre(squeeze_bin, p, e)):
             out_some = runner({"conversationId": cid_some, "stepIdx": 2, "toolCall": {"name": "some_tool", "args": {}}}, env)
             assert out_some == {"decision": "allow"}, out_some
 
-        # Neon uses Lakshmi Neon Burst Guard (keeps Hydrogen/Sonnet/Grok) and does NOT emit Hydrogen 105k Ceiling
-        cid_neon = "v3c-neon-108k-conv"
-        _write_vitals(root, cid_neon, "gemini-4-neon-high", 108_000, regime="conserving")
+        # Neon uses Lakshmi Neon Burst Guard (Hydrogen/Grok) and does NOT emit Hydrogen 170k Ceiling
+        cid_neon = "v3c-neon-120k-conv"
+        _write_vitals(root, cid_neon, "gemini-4-neon-high", 120_000, regime="conserving")
         out_neon = _run_py_pre(_action_payload(cid_neon, "edit_file", sample), env)
         assert out_neon.get("decision") == "allow"
-        assert "Lakshmi Neon Burst Guard - 108k" in out_neon.get("reason", "")
-        assert "Hydrogen/Sonnet/Grok" in out_neon.get("reason", "")
-        assert "[Hydrogen 105k Ceiling]" not in out_neon.get("reason", "")
+        assert "Lakshmi Neon Burst Guard - 120k" in out_neon.get("reason", "")
+        assert "Hydrogen/Grok" in out_neon.get("reason", "")
+        assert "[Hydrogen 170k Ceiling]" not in out_neon.get("reason", "")
 
 
 def test_v3c_post_tool_tracks_normalized_retries_and_clears_on_success() -> None:
@@ -295,8 +295,8 @@ def test_v3c_combined_ceiling_and_retry_offload_and_non_agy_post_tool() -> None:
     with tempfile.TemporaryDirectory(prefix="v3c-combined-") as tmp:
         root = Path(tmp)
         env = _base_env(root)
-        cid = "v3c-combo-110k"
-        _write_vitals(root, cid, "gemini-4-hydrogen-high", 110_000, regime="conserving")
+        cid = "v3c-combo-175k"
+        _write_vitals(root, cid, "gemini-4-hydrogen-high", 175_000, regime="conserving")
 
         # Exercise non-agy post-tool path (regression test for cmd borrow fix)
         for _ in range(2):
@@ -321,7 +321,7 @@ def test_v3c_combined_ceiling_and_retry_offload_and_non_agy_post_tool() -> None:
             out = runner(pre_payload, env)
             assert out.get("decision") == "allow", out
             reason = out.get("reason", "")
-            assert "[Hydrogen 105k Ceiling]" in reason, out
+            assert "[Hydrogen 170k Ceiling]" in reason, out
             assert "[Retry Offload Rail]" in reason, out
 
         # Success clears codex/non-agy tracked entry too

@@ -213,12 +213,12 @@ BINARY_EXTS = (
 IGNORED_HINT_NAMES = {".git", "node_modules", "__pycache__", ".DS_Store"}
 
 
-NEON_WARN_TOK = 100_000
-NEON_ESCALATE_TOK = 120_000
-RED_CLIFF_TOK = 165_000
-HYDROGEN_CEILING_TOK = 105_000
+NEON_WARN_TOK = 115_000
+NEON_ESCALATE_TOK = 135_000
+RED_CLIFF_TOK = 185_000
+HYDROGEN_CEILING_TOK = 170_000
 HYDROGEN_CEILING_REASON = (
-    "[Hydrogen 105k Ceiling] Non-Neon context is >=105k. Hand off via `wm-fleet immortal` "
+    "[Hydrogen 170k Ceiling] Non-Neon context is >=170k. Hand off via `wm-fleet immortal` "
     "or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff."
 )
 RETRY_OFFLOAD_REASON = (
@@ -237,13 +237,13 @@ def _neon_burst_message(ctx_tok: int, escalated: bool = False) -> str:
     k = ctx_tok // 1000
     if escalated:
         return (
-            f"[Lakshmi Neon Burst Guard - ESCALATE {k}k] gemini-4-neon* mid-turn >=120k: "
-            "stop solo multi-file edits now — offload remaining work to fresh Hydrogen/Sonnet/Grok workers "
+            f"[Lakshmi Neon Burst Guard - ESCALATE {k}k] gemini-4-neon* mid-turn >=135k: "
+            "stop solo multi-file edits now — offload remaining work to fresh Hydrogen/Grok workers "
             "(`swarm`/`wm-fleet`/`wm-grok-fleet`) and seal via `wm-sangha-dispatch self-rollover` at the next clean boundary."
         )
     return (
-        f"[Lakshmi Neon Burst Guard - {k}k] gemini-4-neon* mid-turn >=100k: "
-        "offload heavy multi-file work to fresh Hydrogen/Sonnet/Grok workers (`swarm`/`wm-fleet`/`wm-grok-fleet`) "
+        f"[Lakshmi Neon Burst Guard - {k}k] gemini-4-neon* mid-turn >=115k: "
+        "offload heavy multi-file work to fresh Hydrogen/Grok workers (`swarm`/`wm-fleet`/`wm-grok-fleet`) "
         "or seal via `wm-sangha-dispatch self-rollover` at the next clean boundary."
     )
 

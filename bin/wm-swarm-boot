@@ -702,7 +702,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--out-dir", required=True, help="Directory for officer_brief.md and swarm_map.md")
     parser.add_argument("--conv", default="", help="Optional conversation id recorded on the brief")
     parser.add_argument("--officer-model", default="gemini-4-hydrogen-xhigh")
-    parser.add_argument("--soldier-model", default="gemini-4-hydrogen-high")
+    parser.add_argument("--soldier-model", default="gemini-4-hydrogen-medium")
     army = parser.add_mutually_exclusive_group()
     army.add_argument(
         "--grok-army",

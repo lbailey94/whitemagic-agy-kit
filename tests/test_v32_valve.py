@@ -124,20 +124,20 @@ def test_active_binding_checked_before_turn0_crystal(st, env):
 
 def test_hydrogen_autobind_writes_binding_and_respects_dry_run(st, env, spawns, monkeypatch):
     _setup_bins(env, monkeypatch)
-    tp = _write_transcript(env / "t1.jsonl", [{"type": "PLANNER_RESPONSE", "input_tokens": 100, "cache_read_tokens": 107_900}])
+    tp = _write_transcript(env / "t1.jsonl", [{"type": "PLANNER_RESPONSE", "input_tokens": 100, "cache_read_tokens": 171_900}])
     ws = env / "my cool repo"
     ws.mkdir()
 
     # Dry run resolves track cleanly without writing active_binding.json
     monkeypatch.setenv("WM_VALVE_DRY_RUN", "1")
-    r_dry = st.evaluate_lakshmi_valve(_payload(env, tp, workspace=ws), {"last_ctx": 108_000, "model": "gemini-4-hydrogen-high"}, time.time())
+    r_dry = st.evaluate_lakshmi_valve(_payload(env, tp, workspace=ws), {"last_ctx": 172_000, "model": "gemini-4-hydrogen-high"}, time.time())
     assert r_dry["track"] == "auto_my_cool_repo"
     assert r_dry["stage"] == "orange_rollover"
     assert not (env / "waterfall" / "auto_my_cool_repo" / "active_binding.json").exists()
 
     # Non-dry-run atomically writes active_binding.json
     monkeypatch.delenv("WM_VALVE_DRY_RUN")
-    r_live = st.evaluate_lakshmi_valve(_payload(env, tp, workspace=ws), {"last_ctx": 108_000, "model": "gemini-4-hydrogen-high"}, time.time())
+    r_live = st.evaluate_lakshmi_valve(_payload(env, tp, workspace=ws), {"last_ctx": 172_000, "model": "gemini-4-hydrogen-high"}, time.time())
     assert r_live["track"] == "auto_my_cool_repo"
     ab = env / "waterfall" / "auto_my_cool_repo" / "active_binding.json"
     assert ab.is_file()
@@ -147,21 +147,21 @@ def test_hydrogen_autobind_writes_binding_and_respects_dry_run(st, env, spawns, 
     # No workspace -> fallback rollover_<cid[:8]>
     ab.unlink()
     (env / "xdg" / "sangha" / f"rollover_inflight_{CID[:8]}.lock").unlink(missing_ok=True)
-    r_nows = st.evaluate_lakshmi_valve(_payload(env, tp, workspace=Path("")), {"last_ctx": 108_000}, time.time())
+    r_nows = st.evaluate_lakshmi_valve(_payload(env, tp, workspace=Path("")), {"last_ctx": 172_000}, time.time())
     assert r_nows["track"] == f"rollover_{CID[:8]}"
     assert (env / "waterfall" / f"rollover_{CID[:8]}" / "active_binding.json").is_file()
 
 
 def test_hydrogen_autobind_opt_out_and_neon_stays_track_bound(st, env, spawns, monkeypatch):
     _setup_bins(env, monkeypatch)
-    tp = _write_transcript(env / "t2.jsonl", [{"type": "PLANNER_RESPONSE", "input_tokens": 100, "cache_read_tokens": 95_900}])
+    tp = _write_transcript(env / "t2.jsonl", [{"type": "PLANNER_RESPONSE", "input_tokens": 100, "cache_read_tokens": 135_900}])
 
     monkeypatch.setenv("WM_VALVE_HYDROGEN_AUTO", "0")
-    r_h = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 108_000, "model": "gemini-4-hydrogen-high"}, time.time())
+    r_h = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 172_000, "model": "gemini-4-hydrogen-high"}, time.time())
     assert r_h["reason"] == "untracked_session" and r_h["track"] == ""
 
     monkeypatch.setenv("WM_VALVE_HYDROGEN_AUTO", "1")
-    r_n = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 96_000, "model": "gemini-4-neon-high"}, time.time())
+    r_n = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 136_000, "model": "gemini-4-neon-high"}, time.time())
     assert r_n["reason"] == "untracked_session" and r_n["track"] == ""
 
 
@@ -195,7 +195,7 @@ def test_neon_95k_threshold_and_pending_question_guard(st, env, spawns, monkeypa
         last_event,
     ]
     tp = _write_transcript(env / "t_neon.jsonl", events)
-    r = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 96_000, "model": "gemini-4-neon-high"}, time.time())
+    r = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 136_000, "model": "gemini-4-neon-high"}, time.time())
     if expect_blocked:
         assert r["stage"] == "orange_blocked"
         assert r["reason"] == "pending_operator_question"
@@ -208,9 +208,9 @@ def test_neon_95k_threshold_and_pending_question_guard(st, env, spawns, monkeypa
 def test_neon_orange_threshold_env_override(st, env, spawns, monkeypatch):
     _setup_bins(env, monkeypatch)
     monkeypatch.setenv("WM_VALVE_TRACK", "neon_trk")
-    monkeypatch.setenv("WM_VALVE_NEON_ORANGE_THRESHOLD", "110000")
+    monkeypatch.setenv("WM_VALVE_NEON_ORANGE_THRESHOLD", "150000")
     tp = _write_transcript(env / "t_neon_ov.jsonl", [{"type": "PLANNER_RESPONSE", "content": "Done."}])
-    r = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 96_000, "model": "gemini-4-neon-high"}, time.time())
+    r = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 136_000, "model": "gemini-4-neon-high"}, time.time())
     assert r["stage"] == "amber_shadow"
     assert not any("self-rollover" in c["cmd"] for c in spawns)
 
@@ -261,7 +261,7 @@ def test_active_tasks_subagent_quiescence_and_swarm_phases(st, env, spawns, monk
 
     pay = _payload(env, tp)
     assert st._valve_active_tasks(pay, CID, now=now) == 0
-    r_ok = st.evaluate_lakshmi_valve(pay, {"last_ctx": 108_000}, now)
+    r_ok = st.evaluate_lakshmi_valve(pay, {"last_ctx": 172_000}, now)
     assert r_ok["stage"] == "orange_rollover"
 
     # Now add a truly active subagent (fresh mtime + tool_calls) -> blocks
@@ -272,7 +272,7 @@ def test_active_tasks_subagent_quiescence_and_swarm_phases(st, env, spawns, monk
         [{"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}]}],
     )
     assert st._valve_active_tasks(pay, CID, now=now) == 1
-    r_blk = st.evaluate_lakshmi_valve(pay, {"last_ctx": 108_000}, now)
+    r_blk = st.evaluate_lakshmi_valve(pay, {"last_ctx": 172_000}, now)
     assert r_blk["stage"] == "orange_blocked" and r_blk["reason"] == "active_tasks"
 
     # Swap live subagent off, test WORKING swarm worker -> blocks
@@ -299,14 +299,14 @@ def test_shadow_pour_uses_wm_waterfall_and_falls_back_to_handoff(st, env, spawns
     tp = _write_transcript(env / "main.jsonl", [{"type": "PLANNER_RESPONSE", "content": "Step 1"}])
     now = time.time()
 
-    r1 = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 90_000}, now)
+    r1 = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 120_000}, now)
     assert r1["stage"] == "amber_shadow"
     assert spawns[0]["cmd"] == [wf, "shadow-draft", "--track", "trk", "--conv", CID[:8]]
     assert spawns[0]["env"]["WM_WATERFALL_ROOT"] == str(env / "waterfall")
 
     # Fallback when wm-waterfall is missing
     monkeypatch.setattr(st, "_valve_resolve_bin", lambda env_name, name: None if name == "wm-waterfall" else hb)
-    r2 = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 101_000}, now + 400)
+    r2 = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 132_000}, now + 400)
     assert r2["stage"] == "amber_shadow"
     assert str(env / "waterfall" / "trk" / "SHADOW_CRYSTAL.md") in spawns[1]["cmd"]
     assert "--no-waterfall" in spawns[1]["cmd"]
@@ -346,7 +346,7 @@ def test_mission_carry_priority_and_1200_bound(st, env, spawns, monkeypatch):
     assert len(extracted) <= 1200 and extracted.endswith("...")
 
     (tdir / "ACTIVE_MISSION.md").write_text("Ship Braid v3.2", encoding="utf-8")
-    r = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 108_000}, time.time())
+    r = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 172_000}, time.time())
     assert r["stage"] == "orange_rollover"
     ro = [c for c in spawns if "self-rollover" in c["cmd"]][0]["cmd"]
     assert "--mission" in ro

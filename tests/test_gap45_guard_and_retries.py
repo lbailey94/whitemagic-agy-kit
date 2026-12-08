@@ -98,16 +98,16 @@ class Gap4And5Tests(unittest.TestCase):
             cid = "neon-conv-1234567890"
             env = _base_env(root)
 
-            # 105k on gemini-4-neon-high -> 1-line delegation/rollover nudge in valid AGY protojson
-            _write_vitals(root, cid, "gemini-4-neon-high", 105_000, regime="conserving")
+            # 120k on gemini-4-neon-high -> 1-line delegation/rollover nudge in valid AGY protojson
+            _write_vitals(root, cid, "gemini-4-neon-high", 120_000, regime="conserving")
             out1 = _run_guard(
                 {"conversationId": cid, "stepIdx": 4, "toolCall": {"name": "some_tool", "args": {}}},
                 env,
             )
             self.assertEqual(out1.get("decision"), "allow")
             self.assertTrue(set(out1.keys()) <= VALID_AGY_PRETOOL_KEYS, out1)
-            self.assertIn("Lakshmi Neon Burst Guard - 105k", out1.get("reason", ""))
-            self.assertIn("Hydrogen/Sonnet/Grok", out1.get("reason", ""))
+            self.assertIn("Lakshmi Neon Burst Guard - 120k", out1.get("reason", ""))
+            self.assertIn("Hydrogen/Grok", out1.get("reason", ""))
             self.assertIn("self-rollover", out1.get("reason", ""))
 
             # Debounced on immediate next call at same tier
@@ -117,19 +117,19 @@ class Gap4And5Tests(unittest.TestCase):
             )
             self.assertEqual(out2, {"decision": "allow"})
 
-            # Crossing >=120k immediately escalates (tier change bypasses debounce)
-            _write_vitals(root, cid, "gemini-4-neon-high", 124_000, regime="stressed")
+            # Crossing >=135k immediately escalates (tier change bypasses debounce)
+            _write_vitals(root, cid, "gemini-4-neon-high", 138_000, regime="stressed")
             out3 = _run_guard(
                 {"conversationId": cid, "stepIdx": 6, "toolCall": {"name": "some_tool", "args": {}}},
                 env,
             )
             self.assertEqual(out3.get("decision"), "allow")
             self.assertTrue(set(out3.keys()) <= VALID_AGY_PRETOOL_KEYS, out3)
-            self.assertIn("ESCALATE 124k", out3.get("reason", ""))
+            self.assertIn("ESCALATE 138k", out3.get("reason", ""))
 
-            # Non-Neon model at 124k stays quiet
+            # Non-Neon model at 150k stays quiet
             cid_hyd = "hydrogen-conv-123456"
-            _write_vitals(root, cid_hyd, "gemini-4-hydrogen-high", 124_000, regime="conserving")
+            _write_vitals(root, cid_hyd, "gemini-4-hydrogen-high", 150_000, regime="nominal")
             out_hyd = _run_guard(
                 {"conversationId": cid_hyd, "stepIdx": 2, "toolCall": {"name": "some_tool", "args": {}}},
                 env,
@@ -140,7 +140,7 @@ class Gap4And5Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="gap4-codex-") as tmp:
             root = Path(tmp)
             cid = "codex-neon-12345"
-            _write_vitals(root, cid, "gemini-4-neon-high", 112_000, regime="conserving")
+            _write_vitals(root, cid, "gemini-4-neon-high", 122_000, regime="conserving")
             out = _run_guard(
                 {"conversationId": cid, "tool_name": "Read", "tool_input": {"path": "/tmp/x"}},
                 _base_env(root),
@@ -149,7 +149,7 @@ class Gap4And5Tests(unittest.TestCase):
             hso = out.get("hookSpecificOutput") or {}
             self.assertEqual(hso.get("hookEventName"), "PreToolUse")
             self.assertEqual(hso.get("permissionDecision"), "allow")
-            self.assertIn("Lakshmi Neon Burst Guard - 112k", hso.get("additionalContext", ""))
+            self.assertIn("Lakshmi Neon Burst Guard - 122k", hso.get("additionalContext", ""))
             self.assertNotIn("additionalContext", out)
 
     def test_gap5a_call_mcp_tool_shape_and_colab_lease_guard(self) -> None:
