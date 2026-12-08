@@ -1188,6 +1188,7 @@ def _merge_typed_invariants(
 
 
 AMBITION_MATRIX_PATH = Path(os.environ.get("WM_AMBITION_MATRIX") or "/home/lucas/SharedWorkspace/AMBITION_MATRIX.md")
+REVIEW_DECK_PATH = Path(os.environ.get("WM_REVIEW_DECK") or "/home/lucas/SharedWorkspace/REVIEW_DECK.md")
 _SKIP_RE = re.compile(r"SKIPPED_OPERATOR|\bskip(?:ped|ping|s)?\b|don'?t worry about", re.IGNORECASE)
 _GO_RE = re.compile(r"(?<![A-Za-z-])GO\b")
 _NOT_GO_RE = re.compile(r"SKIPPED|NO[- ]GO|\bDEFER|\bPARK|\bDROPPED|\bCANCEL", re.IGNORECASE)
@@ -1296,10 +1297,70 @@ def _gate_base(key: str) -> str:
     return k
 
 
-def _derive_gate_matches(key: str, extra: list[str] | None = None) -> list[str]:
+_NEXT_ACTION_STOPWORDS = frozenset({
+    "done", "true", "false", "item", "completed", "complete", "confirmed", "rotated",
+    "cleared", "pending", "status", "pool", "gen3", "wave", "check", "review", "update",
+    "test", "tests", "verified", "already", "permanently", "none", "null", "accepted",
+    "resolved", "submitted", "gate", "next", "action", "actions", "track", "tracks",
+})
+
+
+def _extract_completed_item_tokens(text: str) -> list[str]:
+    """Extract concrete completed task/token phrases from a completion note or REVIEW_DECK DONE line."""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    out: list[str] = []
+
+    def _add(cand: str) -> None:
+        c = re.sub(r"\s+", " ", cand).strip(" \t\r\n`.,;:()[]{}\"'")
+        c = re.sub(r"^(?:and|or)\s+", "", c, flags=re.IGNORECASE).strip()
+        if not c:
+            return
+        norm = re.sub(r"[^a-z0-9]+", " ", c.lower()).strip()
+        if len(norm) < 4 or norm in _NEXT_ACTION_STOPWORDS:
+            return
+        if re.fullmatch(r"(?:gen3\s*\d+|pool\s*\d+|item\s*\d+|no\s*claude\s*1|20\d{2}\s+\d{2}\s+\d{2}.*|[0-9a-f]{7,40})", norm):
+            return
+        if c not in out and norm not in {re.sub(r"[^a-z0-9]+", " ", x.lower()).strip() for x in out}:
+            out.append(c)
+
+    for m in re.finditer(r"`([^`]{3,80})`", raw):
+        _add(m.group(1))
+    raw_plain = raw.replace("`", "")
+    for m in re.finditer(r"do\s+not\s+re-?flag\s+(.+?)(?:\s+as\s+pending|\s+in\s+|\.|$)", raw_plain, re.IGNORECASE):
+        chunk = m.group(1)
+        for part in re.split(r"\s*,\s*|\s+\bor\b\s+|\s+\band\b\s+", chunk):
+            _add(part)
+    for m in re.finditer(
+        r"(?:^|[,;&:]|\*\*)\s*([A-Za-z0-9_.-]+(?:\s+[A-Za-z0-9_#.-]+){0,3})\s+(?:is|are|was|were)?\s*(?:ALREADY\s+)?(?:rotated|confirmed|cleared|completed|done)\b",
+        raw_plain,
+        re.IGNORECASE,
+    ):
+        cand = m.group(1).strip()
+        if not re.match(r"^(?:item\s*#?\d+|operator|lucas|already|permanently)$", cand, re.IGNORECASE):
+            _add(cand)
+    # Also support bare comma-separated completion values like "npm wmv9, crates.io wm9, x402 payer #11"
+    if "," in raw_plain and not re.search(r"https?://|\b(?:def|class|assert)\b", raw_plain):
+        for part in raw_plain.split(","):
+            part_s = part.strip()
+            if 4 <= len(part_s) <= 48 and len(part_s.split()) <= 5:
+                _add(part_s)
+    return out
+
+
+def _derive_gate_matches(key: str, extra: list[str] | None = None, value: str = "") -> list[str]:
     base = _gate_base(key)
     out: list[str] = []
-    for tok in [base, base.replace("_", " ").lower(), base.lower(), *(extra or [])]:
+    cands = [base, base.replace("_", " ").lower(), base.lower()]
+    for verb_suf in ("_ROTATED", "_CONFIRMED", "_CLEARED", "_VERIFIED"):
+        if base.endswith(verb_suf) and len(base) > len(verb_suf):
+            stem = base[: -len(verb_suf)]
+            cands.extend([stem, stem.replace("_", " ").lower(), stem.lower()])
+    cands.extend(extra or [])
+    if value:
+        cands.extend(_extract_completed_item_tokens(value))
+    for tok in cands:
         tok = str(tok).strip()
         if tok and tok not in out:
             out.append(tok)
@@ -1374,7 +1435,7 @@ def _upsert_completed_gate(
         prev = ledger["gates"].get(gkey)
         if prev and not force_refresh and prev.get("value") == value and (not evidence or prev.get("evidence") == evidence):
             return prev
-        merged_matches = _derive_gate_matches(gkey, list(matches or []))
+        merged_matches = _derive_gate_matches(gkey, list(matches or []), value=value)
         rec = {
             "key": gkey,
             "status": "completed",
@@ -1494,12 +1555,232 @@ def _completed_gates_from_pins(
             "value": val,
             "evidence": _gate_evidence_of(val),
             "source_track": source_track,
-            "matches": _derive_gate_matches(k),
+            "matches": _derive_gate_matches(k, value=val),
             "completed_epoch": ep if ep is not None else 0.0,
             "completed_at_utc": datetime.fromtimestamp(ep or 0.0, timezone.utc).isoformat(),
             "discovered_from": "chain",
         })
     return out
+
+
+_REVIEW_DECK_DONE_RE = re.compile(
+    r"(?:\bDONE\b|permanently\s+cleared|ALREADY\s+(?:rotated|confirmed|cleared)|Do\s+NOT\s+re-?flag)",
+    re.IGNORECASE,
+)
+
+
+def _discover_review_deck_gates(review_deck_path: Path | str | None = None) -> list[dict[str, Any]]:
+    """Fast (<2ms) read-only scan of REVIEW_DECK.md DONE/permanently-cleared items."""
+    env_rd = os.environ.get("WM_REVIEW_DECK", "").strip()
+    if review_deck_path is not None:
+        path = Path(review_deck_path)
+    elif env_rd:
+        path = Path(env_rd)
+    elif str(WF_ROOT).startswith("/tmp"):
+        return []
+    else:
+        path = REVIEW_DECK_PATH
+    if not path.is_file():
+        return []
+    try:
+        st = path.stat()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    gates: list[dict[str, Any]] = []
+    in_completed_section = False
+    for idx, raw_ln in enumerate(lines, 1):
+        ln = raw_ln.strip()
+        if ln.startswith("## "):
+            in_completed_section = "completed" in ln.lower()
+            continue
+        if not ln.startswith("-"):
+            continue
+        if not (in_completed_section or _REVIEW_DECK_DONE_RE.search(ln)):
+            continue
+        if not _REVIEW_DECK_DONE_RE.search(ln):
+            continue
+        tokens = _extract_completed_item_tokens(ln)
+        if not tokens:
+            continue
+        m_item = re.search(r"Item\s*#(\d+)", ln, re.IGNORECASE)
+        gkey = f"REVIEW_DECK_ITEM_{m_item.group(1)}_DONE" if m_item else f"REVIEW_DECK_L{idx}_DONE"
+        gates.append({
+            "key": gkey,
+            "status": "completed",
+            "value": re.sub(r"\*+", "", ln.lstrip("- ")).strip()[:160],
+            "evidence": _gate_evidence_of(ln),
+            "source_track": "review_deck",
+            "matches": tokens,
+            "completed_epoch": float(st.st_mtime),
+            "completed_at_utc": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+            "discovered_from": "review_deck",
+        })
+    return gates
+
+
+def _gate_specific_matches(gate: dict[str, Any]) -> list[str]:
+    raw_matches = list(gate.get("matches") or _derive_gate_matches(str(gate.get("key") or ""), value=str(gate.get("value") or "")))
+    out: list[str] = []
+    for tok in raw_matches:
+        norm = re.sub(r"[^a-z0-9]+", " ", str(tok).lower()).strip()
+        if len(norm) >= 4 and norm not in _NEXT_ACTION_STOPWORDS:
+            out.append(str(tok))
+    return out
+
+
+def _match_completed_gate(text: str, completed_gates: list[dict[str, Any]]) -> tuple[dict[str, Any], str] | None:
+    if not text.strip():
+        return None
+    for g in completed_gates:
+        for tok in _gate_specific_matches(g):
+            if _gate_matches_text([tok], text):
+                return g, tok
+    return None
+
+
+def _sanitize_next_action_text(
+    text: str,
+    completed_gates: list[dict[str, Any]],
+    *,
+    fallback_on_empty: str = "",
+) -> tuple[str, list[dict[str, Any]]]:
+    """Strip completed gates/operator tasks from Next Action text while keeping pending items intact."""
+    raw = str(text or "")
+    if not raw.strip() or not completed_gates:
+        return raw.strip(), []
+
+    superseded: list[dict[str, Any]] = []
+    seen_hits: set[tuple[str, str]] = set()
+
+    def _rec(gate: dict[str, Any], tok: str, excerpt: str, mode: str) -> None:
+        gk = str(gate.get("key") or "COMPLETED")
+        nt = tok.lower().strip()
+        if (gk, nt) in seen_hits:
+            return
+        seen_hits.add((gk, nt))
+        superseded.append({
+            "gate_key": gk,
+            "matched_token": tok,
+            "mode": mode,
+            "source_track": str(gate.get("source_track") or ""),
+            "excerpt": excerpt.strip()[:120],
+        })
+
+    kept_lines: list[str] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _GATE_NEGATION_RE.search(line) or "[COMPLETED:" in line:
+            kept_lines.append(raw_line)
+            continue
+
+        # 1) Prune completed items from comma-separated parentheticals (...)
+        had_empty_paren = False
+
+        def _prune_paren(m: re.Match[str]) -> str:
+            nonlocal had_empty_paren
+            inner = m.group(1)
+            if "," not in inner:
+                return m.group(0)
+            parts = [p.strip() for p in inner.split(",") if p.strip()]
+            kept_parts: list[str] = []
+            dropped_any = False
+            for part in parts:
+                hit = _match_completed_gate(part, completed_gates)
+                if hit is not None:
+                    g, tok = hit
+                    _rec(g, tok, part, "paren_item")
+                    dropped_any = True
+                else:
+                    kept_parts.append(part)
+            if not dropped_any:
+                return m.group(0)
+            if not kept_parts:
+                had_empty_paren = True
+                return ""
+            return "(" + ", ".join(kept_parts) + ")"
+
+        cleaned_line = re.sub(r"\(([^()]{3,})\)", _prune_paren, line)
+        if had_empty_paren:
+            cleaned_line = re.sub(r"\s{2,}", " ", cleaned_line).strip()
+
+        # 2) Check semicolon-separated clauses; drop clauses whose remaining text still matches a completed gate
+        if ";" in cleaned_line:
+            clauses = [c.strip() for c in cleaned_line.split(";") if c.strip()]
+            kept_clauses: list[str] = []
+            for cl in clauses:
+                if _GATE_NEGATION_RE.search(cl):
+                    kept_clauses.append(cl)
+                    continue
+                hit = _match_completed_gate(cl, completed_gates)
+                if hit is not None:
+                    g, tok = hit
+                    _rec(g, tok, cl, "clause")
+                else:
+                    kept_clauses.append(cl)
+            rebuilt = "; ".join(kept_clauses).strip()
+        else:
+            hit = _match_completed_gate(cleaned_line, completed_gates)
+            if hit is not None:
+                g, tok = hit
+                _rec(g, tok, cleaned_line, "line")
+                rebuilt = ""
+            else:
+                rebuilt = cleaned_line
+
+        if rebuilt:
+            # Preserve original bullet/indent prefix if line wasn't rebuilt empty
+            lead = raw_line[: len(raw_line) - len(raw_line.lstrip())]
+            kept_lines.append(f"{lead}{rebuilt}" if lead else rebuilt)
+
+    out_text = "\n".join(kept_lines).strip()
+    if not out_text and raw.strip() and superseded:
+        out_text = fallback_on_empty
+    return out_text, superseded
+
+
+def _sanitize_raw_handoff_next_actions(
+    raw_md: str,
+    completed_gates: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Prune completed gate items from `## Next Actions` bullets inside raw handoff markdown."""
+    if not raw_md.strip() or not completed_gates or "## Next Actions" not in raw_md:
+        return raw_md, []
+    lines = raw_md.splitlines()
+    out_lines: list[str] = []
+    in_next = False
+    section_buf: list[str] = []
+    all_sup: list[dict[str, Any]] = []
+
+    def _flush_section() -> None:
+        nonlocal section_buf
+        if not section_buf:
+            return
+        body = "\n".join(section_buf)
+        cleaned, sup = _sanitize_next_action_text(body, completed_gates, fallback_on_empty="- (none)")
+        all_sup.extend(sup)
+        out_lines.extend(cleaned.splitlines() if cleaned else ["- (none)"])
+        section_buf = []
+
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("## "):
+            if in_next:
+                _flush_section()
+                in_next = False
+            out_lines.append(ln)
+            if s.lower() == "## next actions":
+                in_next = True
+            continue
+        if in_next:
+            section_buf.append(ln)
+        else:
+            out_lines.append(ln)
+    if in_next:
+        _flush_section()
+    return "\n".join(out_lines) + ("\n" if raw_md.endswith("\n") else ""), all_sup
 
 
 def _safe_track_name(track: str) -> str:
@@ -3012,7 +3293,8 @@ def do_pour(
     ledger_gates = list((_load_gate_ledger().get("gates") or {}).values())
     sibling_gates = _discover_sibling_gates(track)
     own_gates = _completed_gates_from_pins(all_invariants, track, gate_epoch_lookup)
-    all_completed_gates = _merge_gate_sets(ledger_gates, sibling_gates, own_gates, newly_registered_gates)
+    review_deck_gates = _discover_review_deck_gates()
+    all_completed_gates = _merge_gate_sets(ledger_gates, sibling_gates, own_gates, newly_registered_gates, review_deck_gates)
     gate_plan = _plan_gate_supersessions(
         all_invariants,
         all_completed_gates,
@@ -3033,7 +3315,16 @@ def do_pour(
 
     invariants, l2_invariants = _tier_pins(all_invariants, max_l1=L1_PIN_LIMIT)
 
-    full_next = (next_action or "").strip()
+    raw_next = (next_action or "").strip()
+    superseded_next_actions: list[dict[str, Any]] = []
+    if auto_supersede_gates and _gate_demote_allowed(track) and raw_next:
+        full_next, superseded_next_actions = _sanitize_next_action_text(
+            raw_next,
+            all_completed_gates,
+            fallback_on_empty="All prior Next Actions completed; resume from LATEST_TURN0_CRYSTAL.md.",
+        )
+    else:
+        full_next = raw_next
     capped_next = _smart_cap(full_next, 1600)
     unlanded_work = _check_unlanded_work(cwd)
 
@@ -3179,6 +3470,12 @@ def do_pour(
     turn0_tokens_saved = 0
     tokens_saved = 0
 
+    if auto_supersede_gates and _gate_demote_allowed(track) and raw_handoff_md:
+        raw_handoff_md, raw_next_sup = _sanitize_raw_handoff_next_actions(raw_handoff_md, all_completed_gates)
+        if raw_next_sup:
+            superseded_next_actions.extend(raw_next_sup)
+            raw_md_path.write_text(raw_handoff_md, encoding="utf-8")
+
     if prune_unused:
         unpruned_spine_md = _build_epoch_spine(track, invariants, ap_dict, l2_count=len(l2_invariants))
         unpruned_sup = [s for s in superseded_ledger if s.get("superseded_at_pool", 0) >= max(1, pool_seq - 1)]
@@ -3190,7 +3487,7 @@ def do_pour(
             epoch_spine_md=unpruned_spine_md,
             epoch_spine_sha=_sha256_text(unpruned_spine_md),
             superseded_recent=unpruned_sup,
-            next_action=next_action,
+            next_action=next_for_crystal,
             raw_handoff_md=raw_handoff_md,
             history_index=chain,
             siblings=siblings,
@@ -3204,7 +3501,7 @@ def do_pour(
             invariants=all_invariants,
             anti_patterns=ap_dict,
             superseded_ledger=superseded_ledger,
-            next_action=next_action,
+            next_action=full_next,
             pool_seq=pool_seq,
             fresh_ap_keys=fresh_ap_keys,
         )
@@ -3334,6 +3631,7 @@ def do_pour(
         "prune_unused": prune_unused,
         "stale_pin_warnings": stale_pin_warnings,
         "auto_superseded_gates": auto_superseded_gates,
+        "superseded_next_actions": superseded_next_actions,
         "demoted_pins": [d.split("=", 1)[0].strip() for d in (demote_pins or [])],
         "pruned_items": pruned_items,
         "pruned_count": len(pruned_items),
