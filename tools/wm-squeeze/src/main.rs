@@ -2379,13 +2379,18 @@ fn run_post_tool(host: HostKind) {
 
     // Ultra-fast clean path (<2ms total runtime): small payload with no error field cannot fail or spill.
     // run_command / *_run_checks still parse so a success can clear cmd_retries_<san>.json.
+    // AGY serial/batch tools still parse so serial_streak_<san>.json stays accurate.
     let tracks_retries = stdin_buf.contains("run_command") || stdin_buf.contains("_run_checks");
+    let tracks_serial = host == HostKind::Agy
+        && env::var("WM_SERIAL_GUARD_OFF").ok().as_deref() != Some("1")
+        && env::var("WM_AGY_BENCH_VANILLA").ok().as_deref() != Some("1")
+        && is_serial_or_batch_hint(&stdin_buf);
     if stdin_buf.len() <= 16_000
         && !stdin_buf.contains("\"error\"")
         && !stdin_buf.contains("\"error_message\"")
         && !tracks_retries
+        && !tracks_serial
     {
-        let _ = host;
         println!("{{}}");
         return;
     }
@@ -2516,8 +2521,24 @@ fn run_post_tool(host: HostKind) {
 
     let payload = extract_top_level_fields(
         &stdin_buf,
-        &["error", "toolCall", "result", "output", "toolOutput", "conversationId", "cwd", "modelName"],
+        &[
+            "error",
+            "toolCall",
+            "result",
+            "output",
+            "toolOutput",
+            "conversationId",
+            "conversation_id",
+            "session_id",
+            "is_interrupt",
+            "cwd",
+            "modelName",
+        ],
     );
+    if payload.get("is_interrupt").map(|s| s.trim() == "true").unwrap_or(false) {
+        println!("{{}}");
+        return;
+    }
     let err_raw = payload
         .get("error")
         .map(|s| s.trim())
@@ -2603,7 +2624,12 @@ fn run_post_tool(host: HostKind) {
     }
 
     {
-        let conv_full = payload.get("conversationId").map(|s| s.as_str()).unwrap_or("");
+        let conv_full = payload
+            .get("conversationId")
+            .or_else(|| payload.get("conversation_id"))
+            .or_else(|| payload.get("session_id"))
+            .map(|s| s.as_str())
+            .unwrap_or("");
         let cmd_line = args_fields
             .get("CommandLine")
             .or_else(|| args_fields.get("command"))
@@ -2612,6 +2638,8 @@ fn run_post_tool(host: HostKind) {
         let commands_raw = args_fields.get("commands").map(|s| s.as_str()).unwrap_or("");
         let retry_cmds = post_tool_retry_commands(tool_name, cmd_line, commands_raw);
         update_cmd_retries(conv_full, &retry_cmds, err_raw.is_some());
+        let mcp_tool_name = args_fields.get("ToolName").map(|s| s.as_str()).unwrap_or("");
+        update_serial_streak(conv_full, tool_name, mcp_tool_name);
     }
 
     if let Some(err_str) = err_raw {
@@ -2801,6 +2829,257 @@ fn pretool_san_id(conv_id: &str) -> String {
 const HYDROGEN_CEILING_TOK: u64 = 105_000;
 const HYDROGEN_CEILING_REASON: &str = "[Hydrogen 105k Ceiling] Non-Neon context is >=105k. Hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.";
 const RETRY_OFFLOAD_REASON: &str = "[Retry Offload Rail] Normalized command retry_count >= 2. Offload via `wm-fleet immortal` or `wm-grok-fleet --preset patch --confined`.";
+const SERIAL_NUDGE_MSG: &str = "[Work Efficiently] 3+ serial calls detected: batch independent reads/searches/edits in parallel (or batch_search/read_slices/apply_edits), chain shell cmds with &&, avoid unchanged re-reads.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SerialToolKind {
+    Serial,
+    Batch,
+    Other,
+}
+
+fn is_serial_or_batch_hint(s: &str) -> bool {
+    s.contains("read_file")
+        || s.contains("run_command")
+        || s.contains("find_by_name")
+        || s.contains("grep_search")
+        || s.contains("list_dir")
+        || s.contains("batch_search")
+        || s.contains("read_slices")
+        || s.contains("apply_edits")
+        || s.contains("run_checks")
+        || s.contains("code_graph")
+}
+
+fn is_batch_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "batch_search" | "read_slices" | "apply_edits" | "run_checks" | "code_graph"
+    ) || name.ends_with("_batch_search")
+        || name.ends_with("_read_slices")
+        || name.ends_with("_apply_edits")
+        || name.ends_with("_run_checks")
+        || name.ends_with("_code_graph")
+}
+
+fn serial_tool_kind(tool_name: &str, mcp_tool_name: &str) -> SerialToolKind {
+    if is_batch_tool_name(tool_name)
+        || (tool_name == "call_mcp_tool" && is_batch_tool_name(mcp_tool_name))
+    {
+        return SerialToolKind::Batch;
+    }
+    if matches!(
+        tool_name,
+        "read_file" | "run_command" | "find_by_name" | "grep_search" | "list_dir"
+    ) {
+        return SerialToolKind::Serial;
+    }
+    SerialToolKind::Other
+}
+
+fn serial_state_dir() -> PathBuf {
+    if let Ok(d) = env::var("WM_SERIAL_STATE_DIR") {
+        let t = d.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_CACHE_HOME") {
+        let t = xdg.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t).join("whitemagic");
+        }
+    }
+    PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+        .join(".cache")
+        .join("whitemagic")
+}
+
+fn serial_state_path_in(dir: &Path, conv_id: &str) -> Option<PathBuf> {
+    let san = pretool_san_id(conv_id);
+    if san.is_empty() {
+        return None;
+    }
+    Some(dir.join(format!("serial_streak_{}.json", san)))
+}
+
+fn serial_now_ts() -> f64 {
+    if let Ok(raw) = env::var("WM_SERIAL_NOW_TS") {
+        if let Ok(v) = raw.trim().parse::<f64>() {
+            if v.is_finite() && v > 0.0 {
+                return v;
+            }
+        }
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn serial_cooldown_secs() -> f64 {
+    if let Ok(raw) = env::var("WM_SERIAL_COOLDOWN_SEC") {
+        if let Ok(v) = raw.trim().parse::<f64>() {
+            if v.is_finite() && v >= 0.0 {
+                return v;
+            }
+        }
+    }
+    120.0
+}
+
+#[derive(Default, Clone, Debug)]
+struct SerialStreakState {
+    streak: u64,
+    last_ts: f64,
+    last_tool: String,
+    last_nudge_ts: f64,
+    calls_since_nudge: u64,
+    pending_nudge: String,
+}
+
+fn load_serial_streak_at(path: &Path) -> SerialStreakState {
+    let Ok(txt) = fs::read_to_string(path) else {
+        return SerialStreakState::default();
+    };
+    let f = extract_top_level_fields(
+        &txt,
+        &[
+            "streak",
+            "last_ts",
+            "last_tool",
+            "last_nudge_ts",
+            "calls_since_nudge",
+            "pending_nudge",
+        ],
+    );
+    SerialStreakState {
+        streak: f.get("streak").and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0),
+        last_ts: f.get("last_ts").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0),
+        last_tool: f.get("last_tool").cloned().unwrap_or_default(),
+        last_nudge_ts: f.get("last_nudge_ts").and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0),
+        calls_since_nudge: f.get("calls_since_nudge").and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0),
+        pending_nudge: f.get("pending_nudge").cloned().unwrap_or_default(),
+    }
+}
+
+fn save_serial_streak_at(path: &Path, st: &SerialStreakState) {
+    let body = format!(
+        "{{\"streak\":{},\"last_ts\":{:.6},\"last_tool\":\"{}\",\"last_nudge_ts\":{:.6},\"calls_since_nudge\":{},\"pending_nudge\":\"{}\"}}",
+        st.streak,
+        st.last_ts,
+        json_escape(&st.last_tool),
+        st.last_nudge_ts,
+        st.calls_since_nudge,
+        json_escape(&st.pending_nudge),
+    );
+    write_bytes_atomic(path, body.as_bytes());
+}
+
+fn update_serial_streak_in(
+    dir: &Path,
+    conv_id: &str,
+    tool_name: &str,
+    mcp_tool_name: &str,
+    now_ts: f64,
+    cooldown_sec: f64,
+) {
+    let kind = serial_tool_kind(tool_name, mcp_tool_name);
+    if kind == SerialToolKind::Other {
+        return;
+    }
+    let Some(path) = serial_state_path_in(dir, conv_id) else {
+        return;
+    };
+    let mut st = load_serial_streak_at(&path);
+    if st.last_nudge_ts > 0.0 {
+        st.calls_since_nudge = st.calls_since_nudge.saturating_add(1);
+    }
+    match kind {
+        SerialToolKind::Batch => {
+            st.streak = 0;
+            st.pending_nudge.clear();
+            st.last_ts = now_ts;
+            st.last_tool = if tool_name == "call_mcp_tool" && !mcp_tool_name.is_empty() {
+                mcp_tool_name.to_string()
+            } else {
+                tool_name.to_string()
+            };
+        }
+        SerialToolKind::Serial => {
+            if st.last_ts <= 0.0 {
+                st.streak = 1;
+            } else {
+                let delta = now_ts - st.last_ts;
+                if delta <= 0.5 {
+                    st.streak = 0;
+                    st.pending_nudge.clear();
+                } else if delta >= 0.8 {
+                    st.streak = st.streak.saturating_add(1);
+                }
+            }
+            st.last_ts = now_ts;
+            st.last_tool = tool_name.to_string();
+            if st.streak >= 3 {
+                let elapsed = now_ts - st.last_nudge_ts;
+                let in_cooldown = st.last_nudge_ts > 0.0
+                    && st.calls_since_nudge < 5
+                    && elapsed < cooldown_sec;
+                if !in_cooldown {
+                    st.pending_nudge = SERIAL_NUDGE_MSG.to_string();
+                    st.last_nudge_ts = now_ts;
+                    st.calls_since_nudge = 0;
+                }
+            }
+        }
+        SerialToolKind::Other => {}
+    }
+    save_serial_streak_at(&path, &st);
+}
+
+fn update_serial_streak(conv_id: &str, tool_name: &str, mcp_tool_name: &str) {
+    if conv_id.is_empty()
+        || env::var("WM_SERIAL_GUARD_OFF").ok().as_deref() == Some("1")
+        || env::var("WM_AGY_BENCH_VANILLA").ok().as_deref() == Some("1")
+    {
+        return;
+    }
+    update_serial_streak_in(
+        &serial_state_dir(),
+        conv_id,
+        tool_name,
+        mcp_tool_name,
+        serial_now_ts(),
+        serial_cooldown_secs(),
+    );
+}
+
+fn read_pending_serial_nudge(conv_id: &str) -> String {
+    if conv_id.is_empty() {
+        return String::new();
+    }
+    let Some(path) = serial_state_path_in(&serial_state_dir(), conv_id) else {
+        return String::new();
+    };
+    if !path.is_file() {
+        return String::new();
+    }
+    load_serial_streak_at(&path).pending_nudge
+}
+
+fn clear_pending_serial_nudge(conv_id: &str) {
+    let Some(path) = serial_state_path_in(&serial_state_dir(), conv_id) else {
+        return;
+    };
+    if !path.is_file() {
+        return;
+    }
+    let mut st = load_serial_streak_at(&path);
+    if !st.pending_nudge.is_empty() {
+        st.pending_nudge.clear();
+        save_serial_streak_at(&path, &st);
+    }
+}
 
 fn is_neon_model_name(model: &str) -> bool {
     model.to_ascii_lowercase().contains("neon")
@@ -3100,6 +3379,7 @@ impl HostKind {
 
 thread_local! {
     static PRETOOL_ADVISORY: RefCell<String> = RefCell::new(String::new());
+    static SERIAL_NUDGE_ARMED_CONV: RefCell<String> = RefCell::new(String::new());
 }
 
 fn set_pretool_advisory(msg: &str) {
@@ -3110,11 +3390,27 @@ fn current_pretool_advisory() -> String {
     PRETOOL_ADVISORY.with(|c| c.borrow().clone())
 }
 
+fn set_serial_nudge_armed_conv(conv_id: &str) {
+    SERIAL_NUDGE_ARMED_CONV.with(|c| *c.borrow_mut() = conv_id.to_string());
+}
+
+fn clear_pending_serial_nudge_if_armed() {
+    let conv = SERIAL_NUDGE_ARMED_CONV.with(|c| {
+        let s = c.borrow().clone();
+        s
+    });
+    if !conv.is_empty() {
+        clear_pending_serial_nudge(&conv);
+        set_serial_nudge_armed_conv("");
+    }
+}
+
 fn pretool_allow() {
     let adv = current_pretool_advisory();
     if adv.is_empty() {
         println!("{{\"decision\":\"allow\"}}");
     } else {
+        clear_pending_serial_nudge_if_armed();
         println!("{{\"decision\":\"allow\",\"reason\":\"{}\"}}", json_escape(&adv));
     }
 }
@@ -3124,6 +3420,7 @@ fn emit_pretool_allow_overwrite_raw(overwrite_body: &str) {
     if adv.is_empty() {
         println!("{{\"decision\":\"allow\",\"overwrite\":{}}}", overwrite_body);
     } else {
+        clear_pending_serial_nudge_if_armed();
         println!(
             "{{\"decision\":\"allow\",\"reason\":\"{}\",\"overwrite\":{}}}",
             json_escape(&adv),
@@ -4293,7 +4590,7 @@ fn handle_whitemagic_mcp_rs(tool_name: &str, args: &HashMap<String, String>) {
         "mcp_whitemagic_session_continuity" | "mcp_whitemagic_whitemagic_gen3_session_continuity" => {
             let tb = args.get("token_budget").and_then(|v| v.trim().parse::<f64>().ok());
             if tb.is_none() || tb.map(|v| v > 2000.0).unwrap_or(false) {
-                println!("{{\"decision\":\"allow\",\"overwrite\":{{\"token_budget\":1200}}}}");
+                emit_pretool_allow_overwrite_raw("{\"token_budget\":1200}");
             } else {
                 pretool_allow();
             }
@@ -4304,16 +4601,16 @@ fn handle_whitemagic_mcp_rs(tool_name: &str, args: &HashMap<String, String>) {
             let set_lim = lim.is_none() || lim.map(|v| v > 6.0).unwrap_or(false);
             let set_mcb = mcb.is_none() || mcb.map(|v| v > 1200.0).unwrap_or(false);
             match (set_lim, set_mcb) {
-                (true, true) => println!("{{\"decision\":\"allow\",\"overwrite\":{{\"limit\":5,\"max_content_bytes\":900}}}}"),
-                (true, false) => println!("{{\"decision\":\"allow\",\"overwrite\":{{\"limit\":5}}}}"),
-                (false, true) => println!("{{\"decision\":\"allow\",\"overwrite\":{{\"max_content_bytes\":900}}}}"),
+                (true, true) => emit_pretool_allow_overwrite_raw("{\"limit\":5,\"max_content_bytes\":900}"),
+                (true, false) => emit_pretool_allow_overwrite_raw("{\"limit\":5}"),
+                (false, true) => emit_pretool_allow_overwrite_raw("{\"max_content_bytes\":900}"),
                 (false, false) => pretool_allow(),
             }
         }
         "mcp_whitemagic_whitemagic_gen3_memory_recall" => {
             let lim = args.get("limit").and_then(|v| v.trim().parse::<f64>().ok());
             if lim.is_none() || lim.map(|v| v > 6.0).unwrap_or(false) {
-                println!("{{\"decision\":\"allow\",\"overwrite\":{{\"limit\":5}}}}");
+                emit_pretool_allow_overwrite_raw("{\"limit\":5}");
             } else {
                 pretool_allow();
             }
@@ -4321,14 +4618,14 @@ fn handle_whitemagic_mcp_rs(tool_name: &str, args: &HashMap<String, String>) {
         "mcp_wm-research-engine_research_hunt" => {
             let lim = args.get("limit").and_then(|v| v.trim().parse::<f64>().ok());
             if lim.map(|v| v > 8.0).unwrap_or(false) {
-                println!("{{\"decision\":\"allow\",\"overwrite\":{{\"limit\":8}}}}");
+                emit_pretool_allow_overwrite_raw("{\"limit\":8}");
             } else {
                 pretool_allow();
             }
         }
         "mcp_firecrawl_firecrawl_scrape" => {
             if !args.contains_key("markdown_only") && !args.contains_key("format") {
-                println!("{{\"decision\":\"allow\",\"overwrite\":{{\"markdown_only\":true}}}}");
+                emit_pretool_allow_overwrite_raw("{\"markdown_only\":true}");
             } else {
                 pretool_allow();
             }
@@ -4657,6 +4954,29 @@ fn run_py_fallback_host(fallback_py: Option<&str>, stdin_buf: &str, host: HostKi
         let txt = String::from_utf8_lossy(&out.stdout);
         let t = txt.trim();
         if !t.is_empty() && t.starts_with('{') {
+            if host == HostKind::Agy {
+                let adv = current_pretool_advisory();
+                if !adv.is_empty() {
+                    let f = extract_top_level_fields(t, &["decision", "reason"]);
+                    if f.get("decision").map(|s| s.as_str()) == Some("allow") {
+                        let prev = f.get("reason").map(|s| s.as_str()).unwrap_or("");
+                        let merged = if prev.is_empty() {
+                            adv
+                        } else if prev.contains(&adv) {
+                            prev.to_string()
+                        } else {
+                            format!("{}\n{}", prev, adv)
+                        };
+                        let updated = upsert_json_object_raw(
+                            t,
+                            &[("reason", format!("\"{}\"", json_escape(&merged)))],
+                        );
+                        clear_pending_serial_nudge_if_armed();
+                        println!("{}", updated);
+                        return;
+                    }
+                }
+            }
             println!("{}", t);
             return;
         }
@@ -5466,6 +5786,7 @@ fn should_delegate_write_to_py(content_len: usize, swarm_lease: &str) -> bool {
 
 fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, guard_override: Option<&str>) {
     set_pretool_advisory("");
+    set_serial_nudge_armed_conv("");
     if env::var("WM_AGY_BENCH_VANILLA").ok().as_deref() == Some("1") {
         emit_pretool_allow(host);
         return;
@@ -5626,7 +5947,19 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
     } else {
         v_ctx
     };
-    set_pretool_advisory(&build_v3c_advisory(tool_name, &cur_model, cur_ctx, conv_id, cmd_for_retry));
+    let mut adv_parts: Vec<String> = Vec::new();
+    let v3c = build_v3c_advisory(tool_name, &cur_model, cur_ctx, conv_id, cmd_for_retry);
+    if !v3c.is_empty() {
+        adv_parts.push(v3c);
+    }
+    if env::var("WM_SERIAL_GUARD_OFF").ok().as_deref() != Some("1") {
+        let sn = read_pending_serial_nudge(conv_id);
+        if !sn.is_empty() {
+            set_serial_nudge_armed_conv(conv_id);
+            adv_parts.push(sn);
+        }
+    }
+    set_pretool_advisory(&adv_parts.join("\n"));
 
     // 2. run_command compression or compound delegation
     if tool_name == "run_command" {
@@ -6199,6 +6532,56 @@ mod tests {
             r#"[{"name":"t1","command":"cargo check"},{"name":"t2","command":"pytest -q"}]"#,
         );
         assert_eq!(cmds, vec!["cargo check".to_string(), "pytest -q".to_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_serial_call_guard_streak_parallel_and_cooldown() {
+        let dir = env::temp_dir().join(format!("wm_squeeze_serial_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conv = "serial-conv-unit-1";
+        let path = serial_state_path_in(&dir, conv).unwrap();
+
+        // 1st and 2nd spaced serial calls do not trigger nudge
+        update_serial_streak_in(&dir, conv, "read_file", "", 1000.0, 120.0);
+        let st1 = load_serial_streak_at(&path);
+        assert_eq!(st1.streak, 1);
+        assert!(st1.pending_nudge.is_empty());
+
+        update_serial_streak_in(&dir, conv, "grep_search", "", 1002.0, 120.0);
+        let st2 = load_serial_streak_at(&path);
+        assert_eq!(st2.streak, 2);
+        assert!(st2.pending_nudge.is_empty());
+
+        // 3rd spaced serial call arms pending_nudge
+        update_serial_streak_in(&dir, conv, "run_command", "", 1004.0, 120.0);
+        let st3 = load_serial_streak_at(&path);
+        assert_eq!(st3.streak, 3);
+        assert!(st3.pending_nudge.contains("[Work Efficiently]"));
+
+        // Simulate PreToolUse consuming pending_nudge
+        let mut st_consumed = st3.clone();
+        st_consumed.pending_nudge.clear();
+        save_serial_streak_at(&path, &st_consumed);
+
+        // 4th and 5th calls suppressed by cooldown (< 5 calls and < 120s)
+        update_serial_streak_in(&dir, conv, "find_by_name", "", 1006.0, 120.0);
+        assert!(load_serial_streak_at(&path).pending_nudge.is_empty());
+        update_serial_streak_in(&dir, conv, "list_dir", "", 1008.0, 120.0);
+        assert!(load_serial_streak_at(&path).pending_nudge.is_empty());
+
+        // Same-turn parallel call (delta <= 0.5s) resets streak
+        update_serial_streak_in(&dir, conv, "read_file", "", 1008.2, 120.0);
+        assert_eq!(load_serial_streak_at(&path).streak, 0);
+
+        // Batch tool resets streak
+        update_serial_streak_in(&dir, conv, "read_file", "", 1010.0, 120.0);
+        update_serial_streak_in(&dir, conv, "read_file", "", 1012.0, 120.0);
+        assert_eq!(load_serial_streak_at(&path).streak, 2);
+        update_serial_streak_in(&dir, conv, "mcp_whitemagic-agy-kit_fast_batch_search", "", 1014.0, 120.0);
+        assert_eq!(load_serial_streak_at(&path).streak, 0);
 
         let _ = fs::remove_dir_all(&dir);
     }

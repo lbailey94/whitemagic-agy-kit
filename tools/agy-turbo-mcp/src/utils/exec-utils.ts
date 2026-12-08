@@ -475,7 +475,10 @@ function spawnAndCollect(
     }
 
     let settleFallbackTimer: NodeJS.Timeout | null = null;
+    let drainTimer: NodeJS.Timeout | null = null;
+    let childExited = false;
     const timer = setTimeout(() => {
+      if (childExited) return;
       timedOut = true;
       killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
@@ -496,6 +499,7 @@ function spawnAndCollect(
       settled = true;
       clearTimeout(timer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
+      if (drainTimer) clearTimeout(drainTimer);
       resolve({
         exitCode,
         signal,
@@ -542,6 +546,21 @@ function spawnAndCollect(
 
     child.on("error", (err) => {
       finish(null, null, err.message);
+    });
+
+    child.on("exit", (code, signal) => {
+      childExited = true;
+      clearTimeout(timer);
+      if (settled || drainTimer) return;
+      // If a detached grandchild inherited stdout/stderr pipes, drain briefly then
+      // destroy the pipes and settle with the shell's exit code instead of timing out.
+      drainTimer = setTimeout(() => {
+        if (settled) return;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(code, signal);
+      }, 300);
+      drainTimer.unref();
     });
 
     child.on("close", (code, signal) => {

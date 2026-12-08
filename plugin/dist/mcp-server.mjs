@@ -1,12 +1,12 @@
 // whitemagic-agy-kit Fused Turbo+Fast MCP Stdio Server (bundled zero-dependency ESM)
 
 
-// src/mcp-server.ts
+// tools/agy-turbo-mcp/src/mcp-server.ts
 import fs8 from "node:fs";
 import os5 from "node:os";
 import path9 from "node:path";
 
-// src/protocol/mcp.ts
+// tools/agy-turbo-mcp/src/protocol/mcp.ts
 import { fileURLToPath } from "node:url";
 var SUPPORTED_PROTOCOL_VERSIONS = /* @__PURE__ */ new Set([
   "2025-11-25",
@@ -532,7 +532,7 @@ ${serialized}`);
   }
 };
 
-// src/utils/exec-utils.ts
+// tools/agy-turbo-mcp/src/utils/exec-utils.ts
 import { spawn, spawnSync } from "node:child_process";
 import path from "node:path";
 var DEFAULT_MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -892,7 +892,10 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       return;
     }
     let settleFallbackTimer = null;
+    let drainTimer = null;
+    let childExited = false;
     const timer = setTimeout(() => {
+      if (childExited) return;
       timedOut = true;
       killChildTree(child.pid, detached);
       settleFallbackTimer = setTimeout(() => {
@@ -908,6 +911,7 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
       settled = true;
       clearTimeout(timer);
       if (settleFallbackTimer) clearTimeout(settleFallbackTimer);
+      if (drainTimer) clearTimeout(drainTimer);
       resolve({
         exitCode,
         signal,
@@ -952,6 +956,18 @@ function spawnAndCollect(commandOrBin, args, shell, options) {
     child.on("error", (err) => {
       finish(null, null, err.message);
     });
+    child.on("exit", (code, signal) => {
+      childExited = true;
+      clearTimeout(timer);
+      if (settled || drainTimer) return;
+      drainTimer = setTimeout(() => {
+        if (settled) return;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish(code, signal);
+      }, 300);
+      drainTimer.unref();
+    });
     child.on("close", (code, signal) => {
       finish(code, signal);
     });
@@ -969,12 +985,12 @@ async function isRipgrepAvailable() {
   return cachedRgAvailable;
 }
 
-// src/utils/host-compat.ts
+// tools/agy-turbo-mcp/src/utils/host-compat.ts
 import fs from "node:fs";
 import os from "node:os";
 import path2 from "node:path";
 
-// src/utils/output-filter.ts
+// tools/agy-turbo-mcp/src/utils/output-filter.ts
 var ANSI_REGEX = (
   // eslint-disable-next-line no-control-regex
   /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g
@@ -1221,7 +1237,7 @@ function getTailLines(text, count) {
   return lines.slice(-count).join("\n");
 }
 
-// src/utils/host-compat.ts
+// tools/agy-turbo-mcp/src/utils/host-compat.ts
 var HOST_COMPAT_RULES = [
   {
     id: "agy-cli-1.5-call-mcp-tool-empty-edits",
@@ -1504,11 +1520,11 @@ function readSavedEditsFormatSync(env = process.env) {
   }
 }
 
-// src/tools/apply-edits.ts
+// tools/agy-turbo-mcp/src/tools/apply-edits.ts
 import { promises as fs4 } from "node:fs";
 import path5 from "node:path";
 
-// src/utils/arg-validation.ts
+// tools/agy-turbo-mcp/src/utils/arg-validation.ts
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -1580,7 +1596,7 @@ function formatCorruptedArrayError(options) {
   ].join("\n");
 }
 
-// src/utils/fs-utils.ts
+// tools/agy-turbo-mcp/src/utils/fs-utils.ts
 import { promises as fs2 } from "node:fs";
 import os2 from "node:os";
 import path3 from "node:path";
@@ -1796,7 +1812,7 @@ async function walkFiles(rootDir, options = {}) {
   return { files, truncated };
 }
 
-// src/utils/wm-squeeze-bridge.ts
+// tools/agy-turbo-mcp/src/utils/wm-squeeze-bridge.ts
 import fs3 from "node:fs";
 import os3 from "node:os";
 import path4 from "node:path";
@@ -2047,7 +2063,7 @@ async function tryRunWithWmSqueeze(rawCmd, cwd, timeoutMs, maxBytes, env = proce
   return { squeezed: true, result: res };
 }
 
-// src/tools/apply-edits.ts
+// tools/agy-turbo-mcp/src/tools/apply-edits.ts
 var DESTRUCTIVE_VERIFY_PATTERNS = [
   [
     /(?:^|[;&|]\s*)rm\s+(?:-(?:[^\s]*r[^\s]*f|[^\s]*f[^\s]*r)[^\s]*|-[^\s]*r[^\s]*\s+-[^\s]*f[^\s]*|-[^\s]*f[^\s]*\s+-[^\s]*r[^\s]*)\s+(?:\/\s*$|\/\*|~|\$HOME(?:\s|$)|\/(?:home|Users)\/[^/\s]+(?:\s|$))/i,
@@ -2893,11 +2909,11 @@ ${formatted}`
   return { text: finalText, isError: false };
 }
 
-// src/tools/batch-search.ts
+// tools/agy-turbo-mcp/src/tools/batch-search.ts
 import { promises as fs5 } from "node:fs";
 import path6 from "node:path";
 
-// src/utils/fuzzy-match.ts
+// tools/agy-turbo-mcp/src/utils/fuzzy-match.ts
 function findContiguousIndex(haystack, needle) {
   const maxStart = haystack.length - needle.length;
   for (let start = 0; start <= maxStart; start++) {
@@ -2990,7 +3006,7 @@ function rankFuzzyPaths(query, candidates, maxResults) {
   };
 }
 
-// src/tools/batch-search.ts
+// tools/agy-turbo-mcp/src/tools/batch-search.ts
 var READONLY_GIT_SUBCOMMANDS = /* @__PURE__ */ new Set([
   "status",
   "diff",
@@ -4297,7 +4313,7 @@ function clampInt(val, min, max) {
   return Math.max(min, Math.min(max, Math.trunc(val)));
 }
 
-// src/tools/code-graph.ts
+// tools/agy-turbo-mcp/src/tools/code-graph.ts
 import fsSync from "node:fs";
 import { promises as fs6 } from "node:fs";
 import os4 from "node:os";
@@ -4385,7 +4401,7 @@ async function runCodeGraph(input) {
   return { text, isError: false };
 }
 
-// src/tools/read-slices.ts
+// tools/agy-turbo-mcp/src/tools/read-slices.ts
 import path8 from "node:path";
 function isRegexStartContext(line, slashIdx) {
   let j = slashIdx - 1;
@@ -6057,7 +6073,7 @@ ERROR: ${err instanceof Error ? err.message : String(err)}`;
   };
 }
 
-// src/tools/run-checks.ts
+// tools/agy-turbo-mcp/src/tools/run-checks.ts
 import { promises as fs7 } from "node:fs";
 import { performance } from "node:perf_hooks";
 async function mapWithConcurrency(items, concurrency, worker) {
@@ -6074,7 +6090,15 @@ async function mapWithConcurrency(items, concurrency, worker) {
   await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
   return results;
 }
-async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
+var RUN_CHECKS_MAX_BUDGET_SEC = 160;
+var RUN_CHECKS_MAX_BUDGET_MS = RUN_CHECKS_MAX_BUDGET_SEC * 1e3;
+function isUnredirectedSetsidLaunch(command) {
+  const hasSetsidCmd = /(?:^|(?:&&|\|\||[;|(])\s*)setsid\s+/.test(command);
+  if (!hasSetsidCmd) return false;
+  const hasOutputRedirect = /(?:>|>>|&>)\s*\S+/.test(command);
+  return !hasOutputRedirect;
+}
+async function runChecks(input, budgetMs = Math.min(MCP_CALL_BUDGET_SEC * 1e3, RUN_CHECKS_MAX_BUDGET_MS)) {
   const parsedCommands = parseMaybeJsonArray(input?.commands);
   if (!parsedCommands.ok) {
     if (parsedCommands.kind === "corrupted_literal" || parsedCommands.kind === "wrong_type" && (typeof input?.commands === "boolean" || input?.commands === null)) {
@@ -6144,7 +6168,8 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     return { text: `Error: cwd does not exist: ${baseCwd}`, isError: true };
   }
   const concurrency = clampInt2(input.concurrency, 1, 8, 4);
-  const defaultTimeoutSec = clampInt2(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
+  const maxCmdTimeoutSec = Math.min(MCP_CALL_BUDGET_SEC, RUN_CHECKS_MAX_BUDGET_SEC);
+  const defaultTimeoutSec = clampInt2(input.timeoutSec, 1, maxCmdTimeoutSec, 60);
   const outputMode = input.outputMode === "full" ? "full" : "compact";
   const maxChars = clampInt2(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8e3);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
@@ -6185,7 +6210,7 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
     const cmdTimeoutSec = clampInt2(
       spec.timeoutSec,
       1,
-      MCP_CALL_BUDGET_SEC,
+      maxCmdTimeoutSec,
       defaultTimeoutSec
     );
     normalized.push({
@@ -6196,13 +6221,30 @@ async function runChecks(input, budgetMs = MCP_CALL_BUDGET_SEC * 1e3) {
       timeoutMs: cmdTimeoutSec * 1e3
     });
   }
-  const safeBudgetMs = Number.isFinite(budgetMs) && budgetMs > 0 ? Math.max(100, Math.trunc(budgetMs)) : MCP_CALL_BUDGET_SEC * 1e3;
+  const rawBudgetMs = Number.isFinite(budgetMs) && budgetMs > 0 ? Math.trunc(budgetMs) : RUN_CHECKS_MAX_BUDGET_MS;
+  const safeBudgetMs = Math.max(100, Math.min(RUN_CHECKS_MAX_BUDGET_MS, rawBudgetMs));
   const wallStart = performance.now();
   const deadline = wallStart + safeBudgetMs;
   const outcomes = await mapWithConcurrency(
     normalized,
     concurrency,
     async (spec) => {
+      if (isUnredirectedSetsidLaunch(spec.command)) {
+        return {
+          spec,
+          result: {
+            exitCode: 1,
+            signal: null,
+            timedOut: false,
+            durationMs: 0,
+            stdout: "",
+            stderr: "Blocked unredirected `setsid` launch in run_checks (would hold MCP stdio pipes open). Redirect stdio (`</dev/null >/dev/null 2>&1 &`) or use `run_command` with `IsDaemon: true`.",
+            truncated: false
+          },
+          passed: false,
+          squeezed: false
+        };
+      }
       const remainingMs = deadline - performance.now();
       if (remainingMs < 100) return { spec, result: null, passed: false };
       const effTimeoutMs = Math.min(spec.timeoutMs, remainingMs);
@@ -6315,7 +6357,7 @@ function clampInt2(val, min, max, fallback) {
   return Math.max(min, Math.min(max, Math.trunc(num)));
 }
 
-// src/mcp-server.ts
+// tools/agy-turbo-mcp/src/mcp-server.ts
 var SERVER_VERSION = "4.0.0";
 function recordFastTelemetry(tool, outText, wallMs, isError) {
   if (process.env.WM_FAST_NO_STATS === "1") return;

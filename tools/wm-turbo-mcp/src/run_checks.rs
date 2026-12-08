@@ -6,14 +6,30 @@ use crate::util::{
     parse_maybe_json_array, resolve_path, run_shell_command, truncate_with_byte_notice,
     truncate_with_notice,
 };
+use regex::Regex;
 use serde_json::{Map, Value};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub const RUN_CHECKS_MAX_BUDGET_SEC: usize = 160;
+
+pub fn is_unredirected_setsid_launch(command: &str) -> bool {
+    static SETSID_RE: OnceLock<Regex> = OnceLock::new();
+    static REDIR_RE: OnceLock<Regex> = OnceLock::new();
+    let setsid_re = SETSID_RE.get_or_init(|| {
+        Regex::new(r"(?:^|(?:&&|\|\||[;|(])\s*)setsid\s+").expect("valid regex")
+    });
+    if !setsid_re.is_match(command) {
+        return false;
+    }
+    let redir_re = REDIR_RE.get_or_init(|| Regex::new(r"(?:>|>>|&>)\s*\S+").expect("valid regex"));
+    !redir_re.is_match(command)
+}
 
 struct NormalizedCmd {
     name: String,
@@ -120,8 +136,8 @@ pub fn run_checks(args: &Map<String, Value>) -> (String, bool) {
     }
 
     let concurrency = clamp_int(args.get("concurrency"), 1, 8, 4) as usize;
-    let default_timeout_sec =
-        clamp_int(args.get("timeoutSec"), 1, MCP_CALL_BUDGET_SEC as i64, 60) as u64;
+    let max_cmd_timeout_sec = MCP_CALL_BUDGET_SEC.min(RUN_CHECKS_MAX_BUDGET_SEC) as i64;
+    let default_timeout_sec = clamp_int(args.get("timeoutSec"), 1, max_cmd_timeout_sec, 60) as u64;
     let output_mode = if args.get("outputMode").and_then(|v| v.as_str()) == Some("full") {
         "full"
     } else {
@@ -190,7 +206,7 @@ pub fn run_checks(args: &Map<String, Value>) -> (String, bool) {
         let cmd_timeout_sec = clamp_int(
             to_val,
             1,
-            MCP_CALL_BUDGET_SEC as i64,
+            max_cmd_timeout_sec,
             default_timeout_sec as i64,
         ) as u64;
         let name = name_opt
@@ -206,7 +222,7 @@ pub fn run_checks(args: &Map<String, Value>) -> (String, bool) {
         });
     }
 
-    let safe_budget_ms = (MCP_CALL_BUDGET_SEC as u64) * 1000;
+    let safe_budget_ms = (MCP_CALL_BUDGET_SEC.min(RUN_CHECKS_MAX_BUDGET_SEC) as u64) * 1000;
     let wall_start = Instant::now();
     let deadline = wall_start + Duration::from_millis(safe_budget_ms);
 
@@ -244,7 +260,16 @@ pub fn run_checks(args: &Map<String, Value>) -> (String, bool) {
                     let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
                     let eff_to = spec.timeout_ms.min(rem_ms);
                     let mut squeezed = false;
-                    let res = if output_mode == "compact" && !no_squeeze {
+                    let res = if is_unredirected_setsid_launch(&spec.command) {
+                        ExecResult {
+                            stdout: String::new(),
+                            stderr: "Blocked unredirected `setsid` launch in run_checks (would hold MCP stdio pipes open). Redirect stdio (`</dev/null >/dev/null 2>&1 &`) or use `run_command` with `IsDaemon: true`.".into(),
+                            exit_code: Some(1),
+                            timed_out: false,
+                            duration_ms: 0,
+                            error: None,
+                        }
+                    } else if output_mode == "compact" && !no_squeeze {
                         if let Some(sq) =
                             try_run_with_wm_squeeze(&spec.command, &spec.cwd, eff_to, max_chars.min(4000))
                         {
@@ -423,4 +448,35 @@ pub fn run_checks(args: &Map<String, Value>) -> (String, bool) {
     let text = truncate_with_byte_notice(&text, max_bytes);
     let text = append_lakshmi_trailer(text, max_bytes);
     (text, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_run_checks_detached_stdout_and_unredirected_setsid() {
+        let mut args = Map::new();
+        args.insert("outputMode".into(), json!("full"));
+        args.insert("timeoutSec".into(), json!(5));
+        args.insert(
+            "commands".into(),
+            json!([
+                {"name": "bg-stdout", "command": "sh -c '(sleep 5) & echo done'"},
+                {"name": "setsid-block", "command": "setsid sleep 5"}
+            ]),
+        );
+        let t0 = Instant::now();
+        let (text, is_err) = run_checks(&args);
+        let elapsed = t0.elapsed();
+        assert!(!is_err);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected <2s completion, got {elapsed:?}"
+        );
+        assert!(text.contains("1/2 passed, 1 failed"), "text={text}");
+        assert!(text.contains("done"), "text={text}");
+        assert!(text.contains("unredirected `setsid`"), "text={text}");
+    }
 }

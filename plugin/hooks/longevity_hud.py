@@ -82,6 +82,113 @@ def _extract_cwd(payload: dict) -> str:
         return "."
 
 
+def _parse_int_env(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(float(raw))
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _probe_ls_rss_mb() -> float:
+    """Fast (<10ms, fail-open) /proc scan for total Antigravity LS / agy server RSS in MiB."""
+    proc_root = (os.environ.get("WM_PROC_ROOT") or "").strip() or "/proc"
+    if not os.path.isdir(proc_root):
+        return 0.0
+    try:
+        page_size = os.sysconf("SC_PAGESIZE")
+    except (AttributeError, ValueError, OSError):
+        page_size = 4096
+
+    self_pid = os.getpid()
+    total_mb = 0.0
+    try:
+        for entry in os.scandir(proc_root):
+            name = entry.name
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid == self_pid:
+                continue
+            pid_dir = f"{proc_root}/{name}"
+            try:
+                fd = os.open(f"{pid_dir}/comm", os.O_RDONLY)
+                try:
+                    comm = os.read(fd, 128).decode("utf-8", "replace").strip().lower()
+                finally:
+                    os.close(fd)
+                if not (comm.startswith("language_server") or comm in ("agy", "agy-server", "antigravity-server", "agy_server")):
+                    continue
+
+                fd_c = os.open(f"{pid_dir}/cmdline", os.O_RDONLY)
+                try:
+                    raw_cmd = os.read(fd_c, 4096)
+                finally:
+                    os.close(fd_c)
+                if not raw_cmd:
+                    continue
+                parts = [p.decode("utf-8", "replace") for p in raw_cmd.split(b"\x00") if p]
+                if not parts:
+                    continue
+                cmd_l = " ".join(parts).lower()
+                if "wm-shared-server" in cmd_l or "pytest" in cmd_l:
+                    continue
+                exe_base = Path(parts[0]).name.lower()
+
+                matched = False
+                if comm.startswith("language_server") or exe_base.startswith("language_server"):
+                    matched = any(tok in cmd_l for tok in ("antigravity", "agy", "--app_data_dir", "--cloud_code_endpoint"))
+                elif comm in ("agy-server", "antigravity-server", "agy_server") or exe_base.startswith(
+                    ("agy-server", "antigravity-server", "agy_server")
+                ):
+                    matched = True
+                elif comm == "agy" or exe_base == "agy":
+                    args_l = [a.lower() for a in parts[1:]]
+                    if not any(a in ("help", "--help", "-h", "--version", "-v", "changelog") for a in args_l):
+                        matched = any(
+                            a in ("server", "--server", "shared-server", "--shared-server", "acp", "remote-control")
+                            or a.startswith("--shared-server")
+                            for a in args_l
+                        )
+                if not matched:
+                    continue
+
+                rss_mb = None
+                try:
+                    fd_s = os.open(f"{pid_dir}/statm", os.O_RDONLY)
+                    try:
+                        s_parts = os.read(fd_s, 128).decode("utf-8", "replace").split()
+                    finally:
+                        os.close(fd_s)
+                    if len(s_parts) >= 2:
+                        rss_mb = (int(s_parts[1]) * page_size) / (1024.0 * 1024.0)
+                except (OSError, ValueError):
+                    pass
+                if rss_mb is None:
+                    try:
+                        fd_st = os.open(f"{pid_dir}/status", os.O_RDONLY)
+                        try:
+                            st_txt = os.read(fd_st, 4096).decode("utf-8", "replace")
+                        finally:
+                            os.close(fd_st)
+                        for ln in st_txt.splitlines():
+                            if ln.startswith("VmRSS:"):
+                                rss_mb = int(ln.split()[1]) / 1024.0
+                                break
+                    except (OSError, ValueError, IndexError):
+                        pass
+                if rss_mb is not None:
+                    total_mb += rss_mb
+            except OSError:
+                continue
+    except Exception:
+        return 0.0
+    return round(total_mb, 1)
+
+
 def classify_regime(
     cur_ctx: int,
     is_neon: bool,
@@ -94,7 +201,7 @@ def classify_regime(
         return "critical", "STOP_AND_RESET"
     if (is_neon and cur_ctx >= 120_000) or (not is_neon and cur_ctx >= 180_000) or flip_count >= 2:
         return "stressed", "WRAP_AND_HANDOFF"
-    if (is_neon and cur_ctx >= 100_000) or (not is_neon and cur_ctx >= 120_000) or flip_count == 1:
+    if (is_neon and cur_ctx >= 100_000) or (not is_neon and cur_ctx >= 105_000) or flip_count == 1:
         return "conserving", "BATCH_AND_PIN"
     return "nominal", "CONTINUE"
 
@@ -261,7 +368,7 @@ def main():
         idle_secs = int(t_last - t_prev) if (t_prev is not None and t_last is not None and t_last > t_prev) else 0
 
         is_neon = "neon" in cur_model.lower()
-        warn_thresh = 100_000 if is_neon else 120_000
+        warn_thresh = 100_000 if is_neon else 105_000
         cliff_thresh = 120_000 if is_neon else 200_000
         reset_thresh = 80_000 if is_neon else 90_000
 
@@ -340,7 +447,7 @@ def main():
                 else:
                     alerts.append(
                         f"🟡 **Context Watch (~{cur_ctx / 1000:.0f}k tok · {hit_pct:.0f}% cache hit):** "
-                        f"Run `/compact` or `wm-handoff` before stepping away >5m.{crystal_short}"
+                        f"Hydrogen 105k ceiling — hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.{crystal_short}"
                     )
                 state["warned_120k"] = True
 
@@ -383,6 +490,14 @@ def main():
             cur_ctx, is_neon, flip_count_cur, tail_uncached, budget_warn
         )
         ttl_rem, ttl_state = compute_ttl(t_last, now_epoch)
+        ls_rss_mb = _probe_ls_rss_mb()
+        shared_server_enabled = os.environ.get("AGY_ENABLE_SHARED_SERVER", "").strip() == "1"
+        rss_warn_mb = _parse_int_env("WM_AGY_RSS_WARN_MB", 2048)
+        ls_rss_high = ls_rss_mb >= rss_warn_mb
+        rss_suffix = f" [LS RSS WARN: {int(round(ls_rss_mb))} MiB]" if ls_rss_high else ""
+        if not ls_rss_high and ls_rss_mb < (rss_warn_mb * 0.85):
+            state["warned_ls_rss"] = False
+
         vitals = {
             "schema": "lakshmi-vitals/1.0",
             "ts_epoch": now_epoch,
@@ -402,6 +517,8 @@ def main():
             "uncached_session": tail_uncached,
             "recommended_action": recommended_action,
             "crystal_path": str(crystal_path) if has_crystal else "",
+            "ls_rss_mb": ls_rss_mb,
+            "shared_server_enabled": shared_server_enabled,
         }
         try:
             _write_json_atomic(handoff_dir / f"vitals_{san_id}.json", vitals)
@@ -438,6 +555,14 @@ def main():
                 )
                 state["warned_rollover"] = True
 
+        if ls_rss_high and ((not is_cli) or hud_cli_full) and not alerts and not state.get("warned_ls_rss"):
+            alerts.append(
+                f"🟠 **Antigravity LS Memory High ({int(round(ls_rss_mb))} MiB >= {rss_warn_mb} MiB):** "
+                "Inspect via `wm-shared-server status` and roll over heavy tabs via `wm-handoff`."
+            )
+        if ls_rss_high and alerts:
+            state["warned_ls_rss"] = True
+
         ai_pulse = ""
         need_regime_pulse = pulse_eligible and regime != prev_regime and regime not in pulsed_set
         need_rollover_pulse = rollover_ready and not state.get("pulsed_rollover")
@@ -452,13 +577,15 @@ def main():
                 state["pulsed_rollover"] = True
             pulsed_set.add(regime)
             state["pulsed_regimes"] = ",".join(sorted(pulsed_set))
+        if ai_pulse and rss_suffix:
+            ai_pulse += rss_suffix
         state["last_regime"] = regime
 
         _write_json_atomic(sf, state)
 
         if alerts:
             alerts.append(
-                format_mini_bar(cur_ctx, cliff_thresh, hit_pct, ttl_rem, flip_count_cur, regime, is_cli)
+                format_mini_bar(cur_ctx, cliff_thresh, hit_pct, ttl_rem, flip_count_cur, regime, is_cli) + rss_suffix
             )
             emit(
                 {

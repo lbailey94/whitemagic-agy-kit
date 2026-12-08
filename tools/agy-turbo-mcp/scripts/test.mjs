@@ -36,7 +36,7 @@ for (const file of entries) {
   outFiles.push(outFile);
 }
 
-const res = spawnSync(process.execPath, ["--test", ...outFiles], {
+const res = spawnSync(process.execPath, ["--test", "--test-concurrency=1", ...outFiles], {
   cwd: rootDir,
   stdio: "inherit",
 });

@@ -1,0 +1,820 @@
+#!/usr/bin/env python3
+"""
+wm-compress-audit — Strictly Read-Only 10,000x Compression, MCP, Disk & Friction Auditor.
+
+Quantifies:
+  (a) Turn-0 context tax (GEMINI.md, plugin rules, skill frontmatter descriptions, eager vs lazy MCP schemas)
+  (b) Repo inventory / zombies (flt-* branches, duplicate scripts, oversized skill descriptions >250 chars)
+  (c) Host reclaimable disk space in Cargo target/ dirs and .git/worktrees (bounded <3s, dry-run only)
+  (d) Dream Digest 7-day top friction (sim_ledger.jsonl tool_failure signatures & agy_telemetry.jsonl spills)
+
+STRICTLY READ-ONLY: never deletes, prunes, or modifies any file or git state.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_REPOS_DIR = "/home/lucas/Desktop/front burner/repos"
+OVERSIZED_SKILL_DESC_CHARS = 250
+BYTES_PER_TOKEN = 4
+SKIP_WALK_DIRS = frozenset(
+    {".git", "node_modules", ".venv", "venv", "__pycache__", ".cache", ".pytest_cache", ".tmp", "dist"}
+)
+
+
+def _est_tokens(num_bytes: int) -> int:
+    return max(0, int(num_bytes)) // BYTES_PER_TOKEN
+
+
+def _parse_iso_ts(ts_val: Any) -> float | None:
+    if ts_val is None or ts_val == "":
+        return None
+    if isinstance(ts_val, (int, float)):
+        return float(ts_val)
+    try:
+        return datetime.fromisoformat(str(ts_val).strip().replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def _trunc(text: str, limit: int = 80) -> str:
+    s = " ".join(str(text or "").split())
+    if len(s) <= limit:
+        return s
+    return s[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _extract_skill_description(skill_md: Path) -> tuple[str, int]:
+    """Parse YAML frontmatter description from SKILL.md using stdlib only."""
+    try:
+        raw = skill_md.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "", 0
+    total_bytes = len(raw.encode("utf-8"))
+    lines = raw.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return "", total_bytes
+
+    fm_lines: list[str] = []
+    for ln in lines[1:]:
+        if ln.strip() == "---":
+            break
+        fm_lines.append(ln)
+
+    desc = ""
+    i = 0
+    while i < len(fm_lines):
+        ln = fm_lines[i]
+        stripped = ln.lstrip()
+        indent = len(ln) - len(stripped)
+        if indent == 0 and stripped.startswith("description:"):
+            val = stripped[len("description:") :].strip()
+            if val in (">", ">-", "|", "|-"):
+                block: list[str] = []
+                i += 1
+                while i < len(fm_lines):
+                    nxt = fm_lines[i]
+                    if nxt.strip() == "":
+                        block.append("")
+                        i += 1
+                        continue
+                    nxt_indent = len(nxt) - len(nxt.lstrip())
+                    if nxt_indent == 0:
+                        break
+                    block.append(nxt.strip())
+                    i += 1
+                joiner = " " if val.startswith(">") else "\n"
+                desc = joiner.join(part for part in block if part != "").strip()
+                break
+            if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+                val = val[1:-1]
+            desc = val
+            break
+        i += 1
+
+    return desc, total_bytes
+
+
+def _load_json_dict(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _audit_turn0_tax(home: Path, repo: Path) -> dict[str, Any]:
+    gemini_global = home / ".gemini" / "GEMINI.md"
+    gemini_home = home / "GEMINI.md"
+
+    def _file_stat(p: Path) -> dict[str, Any]:
+        if not p.is_file():
+            return {"path": str(p), "exists": False, "bytes": 0, "est_tokens": 0, "lines": 0}
+        data = p.read_bytes()
+        return {
+            "path": str(p),
+            "exists": True,
+            "bytes": len(data),
+            "est_tokens": _est_tokens(len(data)),
+            "lines": data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0),
+        }
+
+    gemini_md_files = [_file_stat(gemini_global), _file_stat(gemini_home)]
+
+    # Rules
+    repo_rules: list[dict[str, Any]] = []
+    repo_rules_dir = repo / "plugin" / "rules"
+    if repo_rules_dir.is_dir():
+        for p in sorted(repo_rules_dir.glob("*.md")):
+            if p.is_file():
+                sz = p.stat().st_size
+                repo_rules.append({"name": p.name, "path": str(p), "bytes": sz, "est_tokens": _est_tokens(sz)})
+
+    installed_rules: list[dict[str, Any]] = []
+    plugins_root = home / ".gemini" / "config" / "plugins"
+    if plugins_root.is_dir():
+        for pdir in sorted(plugins_root.iterdir()):
+            rdir = pdir / "rules"
+            if not pdir.is_dir() or pdir.name.startswith(".") or not rdir.is_dir():
+                continue
+            for rf in sorted(rdir.glob("*.md")):
+                if rf.is_file():
+                    sz = rf.stat().st_size
+                    installed_rules.append(
+                        {"plugin": pdir.name, "name": rf.name, "path": str(rf), "bytes": sz, "est_tokens": _est_tokens(sz)}
+                    )
+
+    # Skills frontmatter description bytes
+    repo_skills: list[dict[str, Any]] = []
+    repo_skills_dir = repo / "plugin" / "skills"
+    if repo_skills_dir.is_dir():
+        for sk in sorted(repo_skills_dir.glob("*/SKILL.md")):
+            desc, total_sz = _extract_skill_description(sk)
+            db = len(desc.encode("utf-8"))
+            repo_skills.append(
+                {
+                    "skill": sk.parent.name,
+                    "path": str(sk),
+                    "description_chars": len(desc),
+                    "description_bytes": db,
+                    "est_tokens": _est_tokens(db),
+                    "total_file_bytes": total_sz,
+                }
+            )
+
+    installed_skills: list[dict[str, Any]] = []
+    if plugins_root.is_dir():
+        for pdir in sorted(plugins_root.iterdir()):
+            sdir = pdir / "skills"
+            if not pdir.is_dir() or pdir.name.startswith(".") or not sdir.is_dir():
+                continue
+            for sk in sorted(sdir.glob("*/SKILL.md")):
+                desc, total_sz = _extract_skill_description(sk)
+                db = len(desc.encode("utf-8"))
+                installed_skills.append(
+                    {
+                        "plugin": pdir.name,
+                        "skill": sk.parent.name,
+                        "description_chars": len(desc),
+                        "description_bytes": db,
+                        "est_tokens": _est_tokens(db),
+                        "total_file_bytes": total_sz,
+                    }
+                )
+
+    # MCP config + cached schemas (~/.gemini/antigravity/mcp/)
+    eager_map: dict[str, set[str]] = defaultdict(set)
+    configured_servers: dict[str, dict[str, Any]] = {}
+
+    def _ingest_mcp_config(cfg_path: Path, plugin_prefix: str | None = None) -> None:
+        if not cfg_path.is_file():
+            return
+        data = _load_json_dict(cfg_path)
+        servers = data.get("mcpServers")
+        if not isinstance(servers, dict):
+            return
+        for srv_name, srv_cfg in servers.items():
+            if not isinstance(srv_cfg, dict):
+                continue
+            key = f"{plugin_prefix}_{srv_name}" if plugin_prefix else str(srv_name)
+            disabled = bool(srv_cfg.get("disabled", False))
+            tools_cfg = srv_cfg.get("tools")
+            eager_tools: set[str] = set()
+            if isinstance(tools_cfg, dict):
+                for tname, tcfg in tools_cfg.items():
+                    if isinstance(tcfg, dict) and tcfg.get("eager") is True:
+                        eager_tools.add(str(tname))
+            eager_map[key].update(eager_tools)
+            if plugin_prefix:
+                eager_map[str(srv_name)].update(eager_tools)
+            configured_servers[key] = {
+                "source": str(cfg_path),
+                "disabled": disabled,
+                "configured_eager_tools": sorted(eager_tools),
+            }
+
+    user_mcp_cfg = home / ".gemini" / "config" / "mcp_config.json"
+    _ingest_mcp_config(user_mcp_cfg)
+
+    repo_plugin_json = _load_json_dict(repo / "plugin" / "plugin.json")
+    repo_plugin_name = str(repo_plugin_json.get("name") or repo.name)
+    _ingest_mcp_config(repo / "plugin" / "mcp_config.json", plugin_prefix=repo_plugin_name)
+
+    if plugins_root.is_dir():
+        for pdir in sorted(plugins_root.iterdir()):
+            if pdir.is_dir() and not pdir.name.startswith("."):
+                _ingest_mcp_config(pdir / "mcp_config.json", plugin_prefix=pdir.name)
+
+    mcp_cache_dir = home / ".gemini" / "antigravity" / "mcp"
+    eager_tools_count = 0
+    eager_schema_bytes = 0
+    lazy_tools_count = 0
+    lazy_schema_bytes = 0
+    mcp_servers_summary: list[dict[str, Any]] = []
+
+    if mcp_cache_dir.is_dir():
+        for sdir in sorted(mcp_cache_dir.iterdir()):
+            if not sdir.is_dir():
+                continue
+            srv_eager_set = eager_map.get(sdir.name, set())
+            s_eager_cnt = s_eager_bytes = s_lazy_cnt = s_lazy_bytes = 0
+            for tf in sorted(sdir.glob("*.json")):
+                if not tf.is_file():
+                    continue
+                sz = tf.stat().st_size
+                if tf.stem in srv_eager_set:
+                    s_eager_cnt += 1
+                    s_eager_bytes += sz
+                else:
+                    s_lazy_cnt += 1
+                    s_lazy_bytes += sz
+            eager_tools_count += s_eager_cnt
+            eager_schema_bytes += s_eager_bytes
+            lazy_tools_count += s_lazy_cnt
+            lazy_schema_bytes += s_lazy_bytes
+            mcp_servers_summary.append(
+                {
+                    "server": sdir.name,
+                    "eager_tools": s_eager_cnt,
+                    "eager_bytes": s_eager_bytes,
+                    "lazy_tools": s_lazy_cnt,
+                    "lazy_bytes": s_lazy_bytes,
+                }
+            )
+
+    gemini_bytes = sum(item["bytes"] for item in gemini_md_files)
+    repo_rules_bytes = sum(item["bytes"] for item in repo_rules)
+    installed_rules_bytes = sum(item["bytes"] for item in installed_rules)
+    effective_rules_bytes = installed_rules_bytes if installed_rules else repo_rules_bytes
+
+    repo_skill_desc_bytes = sum(item["description_bytes"] for item in repo_skills)
+    installed_skill_desc_bytes = sum(item["description_bytes"] for item in installed_skills)
+    effective_skill_desc_bytes = installed_skill_desc_bytes if installed_skills else repo_skill_desc_bytes
+
+    total_turn0_bytes = gemini_bytes + effective_rules_bytes + effective_skill_desc_bytes + eager_schema_bytes
+
+    return {
+        "gemini_md": gemini_md_files,
+        "gemini_md_bytes": gemini_bytes,
+        "gemini_md_est_tokens": _est_tokens(gemini_bytes),
+        "repo_rules": repo_rules,
+        "repo_rules_bytes": repo_rules_bytes,
+        "installed_rules": installed_rules,
+        "installed_rules_bytes": installed_rules_bytes,
+        "installed_rules_est_tokens": _est_tokens(effective_rules_bytes),
+        "repo_skills": repo_skills,
+        "repo_skill_desc_bytes": repo_skill_desc_bytes,
+        "repo_skill_desc_est_tokens": _est_tokens(repo_skill_desc_bytes),
+        "installed_skills_count": len(installed_skills),
+        "installed_skill_desc_bytes": installed_skill_desc_bytes,
+        "installed_skill_desc_est_tokens": _est_tokens(effective_skill_desc_bytes),
+        "mcp": {
+            "configured_servers_count": len(configured_servers),
+            "eager_tools": eager_tools_count,
+            "eager_schema_bytes": eager_schema_bytes,
+            "eager_est_tokens": _est_tokens(eager_schema_bytes),
+            "lazy_tools": lazy_tools_count,
+            "lazy_schema_bytes": lazy_schema_bytes,
+            "lazy_est_tokens": _est_tokens(lazy_schema_bytes),
+            "lazy_savings_pct": round(
+                100.0 * lazy_schema_bytes / max(1, eager_schema_bytes + lazy_schema_bytes), 1
+            ),
+            "servers": mcp_servers_summary,
+        },
+        "total_turn0_bytes": total_turn0_bytes,
+        "total_turn0_est_tokens": _est_tokens(total_turn0_bytes),
+    }
+
+
+def _git_lines(repo: Path, args: list[str]) -> list[str]:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo), *args],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        )
+        return [ln.strip().lstrip("* ").strip() for ln in out.splitlines() if ln.strip()]
+    except Exception:
+        return []
+
+
+def _audit_inventory(home: Path, repo: Path, turn0: dict[str, Any]) -> dict[str, Any]:
+    local_flt = _git_lines(repo, ["for-each-ref", "--format=%(refname:short)", "refs/heads/flt-*"])
+    local_unmerged_flt = _git_lines(repo, ["branch", "--no-merged", "HEAD", "--list", "flt-*"])
+    remote_flt = _git_lines(repo, ["for-each-ref", "--format=%(refname:short)", "refs/remotes/*/flt-*"])
+    remote_unmerged_flt = _git_lines(repo, ["branch", "-r", "--no-merged", "HEAD", "--list", "*/flt-*"])
+
+    # Duplicate scripts check inside repo
+    by_hash: dict[str, list[str]] = defaultdict(list)
+    by_name: dict[str, list[str]] = defaultdict(list)
+    for sub in ("bin", "scripts", "plugin", "tools"):
+        base = repo / sub
+        if not base.is_dir():
+            continue
+        for root_str, dirnames, filenames in os.walk(base):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_WALK_DIRS and d != "target"]
+            root_p = Path(root_str)
+            for fn in filenames:
+                fp = root_p / fn
+                if not fp.is_file():
+                    continue
+                is_script = fp.suffix in (".py", ".sh", ".mjs", ".js", ".ts") or (
+                    fp.suffix == "" and os.access(fp, os.X_OK)
+                )
+                if not is_script:
+                    continue
+                rel = str(fp.relative_to(repo))
+                by_name[fn].append(rel)
+                try:
+                    raw = fp.read_bytes()
+                    if raw:
+                        digest = hashlib.sha256(raw).hexdigest()[:16]
+                        by_hash[digest].append(rel)
+                except OSError:
+                    pass
+
+    exact_dups = [{"sha256_prefix": h, "paths": paths} for h, paths in sorted(by_hash.items()) if len(paths) > 1]
+    name_dups = [{"name": n, "paths": paths} for n, paths in sorted(by_name.items()) if len(paths) > 1]
+
+    oversized_repo_skills = [
+        s for s in turn0.get("repo_skills", []) if int(s.get("description_chars", 0)) > OVERSIZED_SKILL_DESC_CHARS
+    ]
+
+    # Also check installed plugins' skills if present
+    oversized_installed_count = 0
+    plugins_root = home / ".gemini" / "config" / "plugins"
+    if plugins_root.is_dir():
+        for pdir in plugins_root.iterdir():
+            sdir = pdir / "skills"
+            if not pdir.is_dir() or pdir.name.startswith(".") or not sdir.is_dir():
+                continue
+            for sk in sdir.glob("*/SKILL.md"):
+                desc, _ = _extract_skill_description(sk)
+                if len(desc) > OVERSIZED_SKILL_DESC_CHARS:
+                    oversized_installed_count += 1
+
+    return {
+        "flt_branches": {
+            "local_count": len(local_flt),
+            "local_unmerged_count": len(local_unmerged_flt),
+            "remote_count": len(remote_flt),
+            "remote_unmerged_count": len(remote_unmerged_flt),
+            "local_sample": local_flt[:15],
+            "local_unmerged_sample": local_unmerged_flt[:15],
+        },
+        "duplicate_scripts": {
+            "exact_content_count": len(exact_dups),
+            "exact_content": exact_dups,
+            "same_name_count": len(name_dups),
+            "same_name": name_dups,
+        },
+        "oversized_skills_gt250_chars": {
+            "threshold_chars": OVERSIZED_SKILL_DESC_CHARS,
+            "repo_count": len(oversized_repo_skills),
+            "repo_skills": oversized_repo_skills,
+            "installed_plugins_count": oversized_installed_count,
+        },
+    }
+
+
+def _scandir_size(root: Path, deadline: float) -> tuple[int, bool]:
+    """Bounded read-only directory size via os.scandir."""
+    total = 0
+    truncated = False
+    stack = [str(root)]
+    while stack:
+        if time.monotonic() >= deadline:
+            truncated = True
+            break
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total, truncated
+
+
+def _measure_dirs_fast(dirs: list[Path], deadline: float) -> tuple[dict[str, int], bool]:
+    """Measure directory sizes quickly via `du -sb` within budget, falling back to scandir."""
+    sizes: dict[str, int] = {}
+    if not dirs:
+        return sizes, False
+    rem = deadline - time.monotonic()
+    if rem > 0.25:
+        try:
+            out = subprocess.check_output(
+                ["du", "-sb", *[str(d) for d in dirs]],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=max(0.25, rem),
+            )
+            for ln in out.splitlines():
+                parts = ln.split("\t", 1)
+                if len(parts) == 2 and parts[0].strip().isdigit():
+                    sizes[parts[1].strip()] = int(parts[0].strip())
+            if len(sizes) == len(dirs):
+                return sizes, False
+        except Exception:
+            pass
+    truncated = False
+    for d in dirs:
+        key = str(d)
+        if key in sizes:
+            continue
+        sz, tr = _scandir_size(d, deadline)
+        sizes[key] = sz
+        if tr:
+            truncated = True
+    return sizes, truncated
+
+
+def _audit_disk_and_worktrees(roots: list[Path], time_budget_sec: float = 2.4) -> dict[str, Any]:
+    deadline = time.monotonic() + max(0.3, time_budget_sec)
+    target_dirs: list[Path] = []
+    worktree_dirs: list[Path] = []
+    scan_truncated = False
+
+    def _discover(root: Path, max_depth: int = 4) -> None:
+        nonlocal scan_truncated
+        if not root.is_dir():
+            return
+        stack: list[tuple[str, int]] = [(str(root), 0)]
+        while stack:
+            if time.monotonic() >= deadline - 1.5:
+                scan_truncated = True
+                break
+            cur, depth = stack.pop()
+            if depth > max_depth:
+                continue
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if not entry.is_dir(follow_symlinks=False):
+                                continue
+                            name = entry.name
+                            if name == "target":
+                                target_dirs.append(Path(entry.path))
+                                continue
+                            if name == ".git":
+                                wt = Path(entry.path) / "worktrees"
+                                if wt.is_dir():
+                                    worktree_dirs.append(wt)
+                                continue
+                            if name in SKIP_WALK_DIRS:
+                                continue
+                            if depth + 1 <= max_depth:
+                                stack.append((entry.path, depth + 1))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+    for r in roots:
+        _discover(r)
+
+    target_sizes, du_trunc = _measure_dirs_fast(target_dirs, deadline)
+    wt_sizes, wt_trunc = _measure_dirs_fast(worktree_dirs, deadline)
+    scan_truncated = scan_truncated or du_trunc or wt_trunc
+
+    target_items = sorted(
+        (
+            {
+                "path": str(td),
+                "bytes": target_sizes.get(str(td), 0),
+                "gb": round(target_sizes.get(str(td), 0) / (1024**3), 3),
+            }
+            for td in target_dirs
+        ),
+        key=lambda x: -x["bytes"],
+    )
+    total_target_bytes = sum(x["bytes"] for x in target_items)
+
+    worktree_entries_total = 0
+    stale_worktrees: list[dict[str, str]] = []
+    repos_with_stale_wt: set[str] = set()
+    for wt_root in worktree_dirs:
+        repo_path = str(wt_root.parent.parent)
+        try:
+            with os.scandir(wt_root) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    worktree_entries_total += 1
+                    gitdir_file = Path(entry.path) / "gitdir"
+                    target_checkout = ""
+                    is_stale = False
+                    if gitdir_file.is_file():
+                        try:
+                            target_checkout = gitdir_file.read_text(encoding="utf-8", errors="replace").strip()
+                            if target_checkout and not Path(target_checkout).exists():
+                                is_stale = True
+                        except OSError:
+                            is_stale = True
+                    else:
+                        is_stale = True
+                    if is_stale:
+                        repos_with_stale_wt.add(repo_path)
+                        stale_worktrees.append(
+                            {"repo": repo_path, "worktree": entry.name, "missing_gitdir": target_checkout}
+                        )
+        except OSError:
+            continue
+
+    total_wt_bytes = sum(wt_sizes.values())
+    total_reclaimable_bytes = total_target_bytes + total_wt_bytes
+
+    dry_run_recommendations: list[str] = []
+    if target_items:
+        dry_run_recommendations.append(
+            "cargo-gc --dry-run (or review top target/ dirs manually; STOP AT 99% for operator confirmation)"
+        )
+    if stale_worktrees:
+        for rp in sorted(repos_with_stale_wt)[:8]:
+            dry_run_recommendations.append(f'git -C "{rp}" worktree prune --dry-run')
+    elif worktree_entries_total > 0:
+        dry_run_recommendations.append(
+            "git worktree list (0 stale .git/worktrees detected; confirm before pruning active worktrees)"
+        )
+
+    return {
+        "scanned_roots": [str(r) for r in roots if r.is_dir()],
+        "scan_truncated": scan_truncated,
+        "target_dirs_count": len(target_items),
+        "target_total_bytes": total_target_bytes,
+        "target_total_gb": round(total_target_bytes / (1024**3), 3),
+        "top_target_dirs": target_items[:10],
+        "worktree_repos_count": len(worktree_dirs),
+        "worktree_entries_count": worktree_entries_total,
+        "stale_worktrees_count": len(stale_worktrees),
+        "stale_worktrees_sample": stale_worktrees[:15],
+        "worktrees_total_bytes": total_wt_bytes,
+        "worktrees_total_gb": round(total_wt_bytes / (1024**3), 3),
+        "reclaimable_total_bytes": total_reclaimable_bytes,
+        "reclaimable_total_gb": round(total_reclaimable_bytes / (1024**3), 3),
+        "dry_run_recommendations": dry_run_recommendations,
+        "confirmation_required": True,
+    }
+
+
+def _clean_err_sig(raw_err: str) -> str:
+    first = next((ln.strip() for ln in str(raw_err or "").splitlines() if ln.strip()), "")
+    for prefix in ("Encountered error in step execution:", "Encountered error in tool execution:", "Error:"):
+        if first.startswith(prefix):
+            first = first[len(prefix) :].strip()
+    return _trunc(first.rstrip(": "), 64)
+
+
+def _audit_dream_friction(home: Path, days: int = 7) -> dict[str, Any]:
+    data_dir = home / ".local" / "share" / "whitemagic"
+    sim_path = Path(os.environ.get("WM_SIM_LEDGER") or str(data_dir / "sim_ledger.jsonl"))
+    telem_path = Path(os.environ.get("WM_AGY_TELEMETRY") or str(data_dir / "agy_telemetry.jsonl"))
+    cutoff = time.time() - max(1, days) * 86400
+
+    tool_counts: Counter[str] = Counter()
+    sig_counts: Counter[tuple[str, str]] = Counter()
+    total_failures = 0
+
+    if sim_path.is_file():
+        for raw in sim_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                row = json.loads(raw)
+            except Exception:
+                continue
+            if row.get("event") != "tool_failure":
+                continue
+            ts_ep = _parse_iso_ts(row.get("ts"))
+            if ts_ep is not None and ts_ep < cutoff:
+                continue
+            tool = str(row.get("tool") or "unknown")
+            sig = _clean_err_sig(str(row.get("error") or ""))
+            total_failures += 1
+            tool_counts[tool] += 1
+            sig_counts[(tool, sig)] += 1
+
+    stop_rows = 0
+    spill_events = 0
+    stop_spills_sum = 0
+    compactions_sum = 0
+    hit_vals: list[float] = []
+    spill_kinds: Counter[str] = Counter()
+
+    if telem_path.is_file():
+        for raw in telem_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                row = json.loads(raw)
+            except Exception:
+                continue
+            ts_val = row.get("ts_epoch")
+            if ts_val is None:
+                ts_val = _parse_iso_ts(row.get("ts"))
+            if ts_val is not None and float(ts_val) < cutoff:
+                continue
+            ev = row.get("event", "stop")
+            if ev == "tool_spill":
+                spill_events += 1
+                spill_kinds[str(row.get("kind") or "spill")] += 1
+            else:
+                stop_rows += 1
+                if isinstance(row.get("spills"), int):
+                    stop_spills_sum += row["spills"]
+                if isinstance(row.get("compactions"), int):
+                    compactions_sum += row["compactions"]
+                if row.get("last_hit_pct") is not None:
+                    try:
+                        hit_vals.append(float(row["last_hit_pct"]))
+                    except Exception:
+                        pass
+
+    avg_hit_pct = round(sum(hit_vals) / len(hit_vals), 1) if hit_vals else None
+
+    return {
+        "window_days": days,
+        "sim_ledger_path": str(sim_path),
+        "agy_telemetry_path": str(telem_path),
+        "total_tool_failures": total_failures,
+        "top_failing_tools": [{"tool": t, "count": c} for t, c in tool_counts.most_common(8)],
+        "top_error_signatures": [
+            {"tool": t, "signature": s, "count": c} for (t, s), c in sig_counts.most_common(8)
+        ],
+        "telemetry": {
+            "stop_rows": stop_rows,
+            "avg_cache_hit_pct": avg_hit_pct,
+            "compactions": compactions_sum,
+            "spill_events": spill_events,
+            "stop_reported_spills": stop_spills_sum,
+            "spill_kinds": dict(spill_kinds.most_common()),
+        },
+    }
+
+
+def run_audit(repos_dir: Path, repo: Path, back_burner_dir: Path, days: int = 7) -> dict[str, Any]:
+    t0 = time.monotonic()
+    home = Path.home()
+    turn0 = _audit_turn0_tax(home, repo)
+    inventory = _audit_inventory(home, repo, turn0)
+    disk = _audit_disk_and_worktrees([repos_dir, back_burner_dir], time_budget_sec=2.3)
+    friction = _audit_dream_friction(home, days=days)
+    elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
+
+    return {
+        "schema": "wm-compress-audit/1.0",
+        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "read_only": True,
+        "elapsed_ms": elapsed_ms,
+        "repo": str(repo),
+        "repos_dir": str(repos_dir),
+        "turn0_tax": turn0,
+        "inventory": inventory,
+        "disk_and_worktrees": disk,
+        "dream_friction": friction,
+    }
+
+
+def format_markdown(report: dict[str, Any]) -> str:
+    t0 = report["turn0_tax"]
+    inv = report["inventory"]
+    disk = report["disk_and_worktrees"]
+    fr = report["dream_friction"]
+    mcp = t0["mcp"]
+
+    lines: list[str] = [
+        f"# WhiteMagic Compression, MCP & Disk Audit ({report['generated_at_utc']})",
+        "",
+        f"- **Mode**: Strictly Read-Only (`elapsed_ms={report['elapsed_ms']}`)",
+        f"- **Repo**: `{report['repo']}`",
+        f"- **Repos Dir**: `{report['repos_dir']}`",
+        "",
+        "## 1. Turn-0 Context Tax",
+        f"- **Estimated Turn-0 Total**: **{t0['total_turn0_bytes']:,} B** (~**{t0['total_turn0_est_tokens']:,} tok**)",
+        f"- **GEMINI.md**: {t0['gemini_md_bytes']:,} B (~{t0['gemini_md_est_tokens']:,} tok)",
+    ]
+    for gm in t0["gemini_md"]:
+        lines.append(f"  - `{gm['path']}`: {gm['bytes']:,} B (~{gm['est_tokens']:,} tok, {gm['lines']} lines)")
+    lines.append(
+        f"- **Plugin Rules (`rules/*.md`)**: installed {t0['installed_rules_bytes']:,} B (~{t0['installed_rules_est_tokens']:,} tok across {len(t0['installed_rules'])} files); repo {t0['repo_rules_bytes']:,} B"
+    )
+    lines.append(
+        f"- **Skill Frontmatter Descriptions**: installed {t0['installed_skill_desc_bytes']:,} B (~{t0['installed_skill_desc_est_tokens']:,} tok across {t0['installed_skills_count']} skills); repo {t0['repo_skill_desc_bytes']:,} B (~{t0['repo_skill_desc_est_tokens']:,} tok across {len(t0['repo_skills'])} skills)"
+    )
+    lines.append(
+        f"- **MCP Schemas (Eager vs Lazy)**: **{mcp['eager_tools']} eager** ({mcp['eager_schema_bytes']:,} B / ~{mcp['eager_est_tokens']:,} tok) vs **{mcp['lazy_tools']} lazy** ({mcp['lazy_schema_bytes']:,} B / ~{mcp['lazy_est_tokens']:,} tok, **{mcp['lazy_savings_pct']}%** deferred)"
+    )
+
+    lines.extend([
+        "",
+        "## 2. Inventory & Zombies",
+        f"- **`flt-*` Branches**: local={inv['flt_branches']['local_count']} (unmerged={inv['flt_branches']['local_unmerged_count']}), remote={inv['flt_branches']['remote_count']} (unmerged={inv['flt_branches']['remote_unmerged_count']})",
+        f"- **Duplicate Scripts**: exact_sha256={inv['duplicate_scripts']['exact_content_count']}, same_name={inv['duplicate_scripts']['same_name_count']}",
+        f"- **Oversized Skill Descriptions (> {inv['oversized_skills_gt250_chars']['threshold_chars']} chars)**: repo={inv['oversized_skills_gt250_chars']['repo_count']}, installed_plugins={inv['oversized_skills_gt250_chars']['installed_plugins_count']}",
+    ])
+    for sk in inv["oversized_skills_gt250_chars"]["repo_skills"]:
+        lines.append(f"  - `{sk['skill']}`: {sk['description_chars']} chars ({sk['description_bytes']} B)")
+
+    lines.extend([
+        "",
+        "## 3. Reclaimable Disk Space (Cargo `target/` & `.git/worktrees` — Read-Only Scan)",
+        f"- **Total Reclaimable Estimate**: **{disk['reclaimable_total_gb']} GB** (`{disk['reclaimable_total_bytes']:,} B`, truncated={disk['scan_truncated']})",
+        f"- **Cargo `target/` Dirs ({disk['target_dirs_count']})**: {disk['target_total_gb']} GB ({disk['target_total_bytes']:,} B)",
+    ])
+    for td in disk["top_target_dirs"][:6]:
+        lines.append(f"  - `{td['path']}`: {td['gb']} GB")
+    lines.append(
+        f"- **Git Worktrees (`.git/worktrees`)**: {disk['worktree_repos_count']} repos, {disk['worktree_entries_count']} worktrees ({disk['stale_worktrees_count']} stale), {disk['worktrees_total_gb']} GB"
+    )
+    lines.append("- **Dry-Run Recommendations (STOP AT 99% — Operator Confirmation Required)**:")
+    for rec in disk["dry_run_recommendations"]:
+        lines.append(f"  - `{rec}`")
+
+    tel = fr["telemetry"]
+    lines.extend([
+        "",
+        f"## 4. Dream Digest Friction Summary (Last {fr['window_days']} Days)",
+        f"- **SIM `tool_failure` Events**: {fr['total_tool_failures']}",
+        "- **Top Failing Tools / Signatures**:",
+    ])
+    for item in fr["top_error_signatures"][:5]:
+        lines.append(f"  - `{item['count']}x` `{item['tool']}` — {item['signature']}")
+    lines.append(
+        f"- **AGY Telemetry**: stops={tel['stop_rows']}, avg_hit={tel['avg_cache_hit_pct']}%, compactions={tel['compactions']}, spill_events={tel['spill_events']} ({tel['spill_kinds']}), stop_reported_spills={tel['stop_reported_spills']}"
+    )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Strictly read-only WhiteMagic compression, MCP, disk & friction audit.")
+    ap.add_argument("--json", action="store_true", help="Output structured JSON")
+    ap.add_argument("--markdown", action="store_true", help="Output Markdown report (default)")
+    ap.add_argument("--repos-dir", default=DEFAULT_REPOS_DIR, help="Root repos directory to scan")
+    ap.add_argument("--repo", default="", help="Target repo path (defaults to <repos-dir>/whitemagic-agy-kit or script parent)")
+    ap.add_argument("--back-burner-dir", default=str(Path.home() / "Desktop" / "back burner"), help="Optional secondary directory to scan")
+    ap.add_argument("--days", type=int, default=7, help="Telemetry lookback window in days (default: 7)")
+    args = ap.parse_args()
+
+    repos_dir = Path(args.repos_dir).expanduser()
+    if args.repo:
+        repo = Path(args.repo).expanduser()
+    elif (repos_dir / "whitemagic-agy-kit").is_dir():
+        repo = repos_dir / "whitemagic-agy-kit"
+    else:
+        repo = Path(__file__).resolve().parents[1]
+    back_burner_dir = Path(args.back_burner_dir).expanduser()
+
+    report = run_audit(repos_dir=repos_dir, repo=repo, back_burner_dir=back_burner_dir, days=args.days)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_markdown(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

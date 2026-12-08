@@ -17,6 +17,17 @@ Built from empirical offline forensics across `50` real sessions (`12,740` turns
 
 ---
 
+## Dec 8 Hardening & R&D Upgrades
+
+- **Work Efficiently Serial-Call Guard & `AGENTS.md` Audit:** Stateful low-noise serial-call detector in both Rust `wm-squeeze --post-tool` (`tools/wm-squeeze/src/main.rs`) and `plugin/hooks/post_tool_sim.py` (`WM_SERIAL_GUARD_OFF=1`, `WM_SERIAL_COOLDOWN_SEC`), nudging after `>=3` spaced single-call read/search/shell turns while resetting on parallel calls or batch verbs (`batch_search`, `read_slices`, `apply_edits`, `run_checks`, `code_graph`), paired with deduplicated Work Efficiently invariants in `plugin/rules/AGENTS.md`.
+- **Opt-In `AGY_ENABLE_SHARED_SERVER=1` & RSS Watchdog ([`docs/SHARED_SERVER.md`](./docs/SHARED_SERVER.md)):** Stdlib-only read-only process/RSS watchdog (`bin/wm-shared-server status|doctor|rss-check|snippet [--apply|--rollback]`, `WM_AGY_RSS_WARN_MB=2048`, `WM_AGY_RSS_CRIT_MB=4096`) wired fail-open into `session_start_brief.py` and `longevity_hud.py` (`vitals.json`, zero Turn-0 overhead when off and healthy).
+  - **LAN opt-in / rollback:** `export AGY_ENABLE_SHARED_SERVER=1` (or `bin/wm-shared-server snippet --apply` writing `~/.config/whitemagic/agy_shared_server.env`); rollback with `unset AGY_ENABLE_SHARED_SERVER` (or `bin/wm-shared-server snippet --rollback`).
+- **Read-Only `bin/wm-compress-audit` & Top Friction Fixes:** Strictly read-only audit CLI (`bin/wm-compress-audit --json|--markdown`) quantifying Turn-0 tax, stale `flt-*` / skill-bloat inventory, reclaimable Cargo `target/` & `.git/worktrees` disk, and 7-day Dream Digest friction; paired with `run_checks` detached-subshell stdio-drain timeout protection and `pre_tool_guard.py` read-only `whitemagic` MCP mutation blocking (`WM_ALLOW_RO_MCP_MUTATION=1`).
+- **On-Demand R&D Skill & Context Hygiene Memo:** Compact zero-bloat [`plugin/skills/ambition-and-optimization/SKILL.md`](./plugin/skills/ambition-and-optimization/SKILL.md) (`description <= 220` chars: `/ambition` & `/be-delusional` 4-part scope gate, `/move-37` 5-axis divergence + Adversarial Kill Log, and DuoDiscover yardstick/clean-room verifier loop) plus [`docs/MCPFS_AND_CONTEXT_HYGIENE_MEMO.md`](./docs/MCPFS_AND_CONTEXT_HYGIENE_MEMO.md) (`openai/mcpfs` vs. lazy-schema-on-disk + 5-tool eager MCP, and NOOA / FreeHand alignment with Lakshmi `vitals.json` + Crystal Waterfall).
+- **LAN Quick Update:** `git pull && ./install.sh --hosts agy`
+
+---
+
 ## Headline Empirical Results ([v4.5.1 Benchmarks](./benchmarks/RESULTS_2026-11-25_v451.md) · [v4.5.0 Benchmarks](./benchmarks/RESULTS_2026-11-25_v450.md) · [v4.4.2 Benchmarks](./benchmarks/RESULTS_2026-11-25_v442.md) · [v4.4.1 Benchmarks](./benchmarks/RESULTS_2026-11-25_v441.md) · [v4.4.0 Benchmarks](./benchmarks/RESULTS_2026-11-25_v44.md) · [v3/Wave4 Benchmarks](./benchmarks/RESULTS_2026-11-21.md))
 
 - **Sidecar UI, Sangha CPR Bridge & Turn-0 Scoping (`v4.5.1`, [RESULTS_2026-11-25_v451.md](./benchmarks/RESULTS_2026-11-25_v451.md)):**

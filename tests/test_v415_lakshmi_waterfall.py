@@ -157,6 +157,8 @@ class V415LakshmiWaterfallTests(unittest.TestCase):
             }
             base_env.pop("WM_WATERFALL_INNER", None)
             base_env.pop("WM_HANDOFF_WATERFALL", None)
+            base_env["WM_BRAID_ORACLE_ENABLE"] = "0"
+            base_env["WM_DISTILLER_ENABLE"] = "0"
 
             # 1. Long session (>=85k) routes to wm-waterfall automatically and forwards pins/anti-patterns/next
             out_wf = td / "long_crystal.md"

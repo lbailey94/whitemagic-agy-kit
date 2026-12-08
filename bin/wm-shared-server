@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""
+wm-shared-server — Read-only Antigravity Shared Server (`AGY_ENABLE_SHARED_SERVER=1`)
+opt-in helper, doctor, and RSS memory watchdog.
+
+Pure Python 3 stdlib, zero external dependencies, strictly read-only process inspection
+(never kills or signals running Antigravity IDE / LS / CLI sessions).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+DEFAULT_WARN_MB = 2048
+DEFAULT_CRIT_MB = 4096
+MIN_SHARED_SERVER_VERSION = (1, 5, 25)
+
+MANAGED_ENV_REL = Path(".config") / "whitemagic" / "agy_shared_server.env"
+PROFILE_CANDIDATES = (".bashrc", ".bash_profile", ".zshrc", ".profile")
+
+_LS_COMMS = {"agy", "agy-server", "antigravity-server", "agy_server"}
+_SERVER_ARGS = {
+    "server",
+    "--server",
+    "shared-server",
+    "--shared-server",
+    "acp",
+    "remote-control",
+}
+_TRANSIENT_AGY_ARGS = {"help", "--help", "-h", "--version", "-v", "changelog"}
+
+
+def _home_dir() -> Path:
+    return Path(os.environ.get("HOME") or str(Path.home())).expanduser()
+
+
+def _managed_env_path() -> Path:
+    override = (os.environ.get("WM_SHARED_SERVER_ENV_FILE") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _home_dir() / MANAGED_ENV_REL
+
+
+def _parse_int_env(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(float(raw))
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _resolve_thresholds(warn_arg: int | None = None, crit_arg: int | None = None) -> tuple[int, int]:
+    warn_mb = warn_arg if (warn_arg is not None and warn_arg > 0) else _parse_int_env("WM_AGY_RSS_WARN_MB", DEFAULT_WARN_MB)
+    crit_mb = crit_arg if (crit_arg is not None and crit_arg > 0) else _parse_int_env("WM_AGY_RSS_CRIT_MB", DEFAULT_CRIT_MB)
+    warn_mb = max(1, warn_mb)
+    crit_mb = max(warn_mb, crit_mb)
+    return warn_mb, crit_mb
+
+
+def _parse_semver(text: str) -> tuple[int, ...] | None:
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(text or ""))
+    if not m:
+        return None
+    return tuple(int(g) for g in m.groups())
+
+
+def _is_antigravity_ls_process(pid: int, comm: str, argv: list[str], cmdline: str) -> tuple[bool, str]:
+    """Return (matched, role) for Antigravity LS / agy server processes only."""
+    if pid == os.getpid():
+        return False, ""
+    cmd_l = cmdline.lower()
+    if "wm-shared-server" in cmd_l or "pytest" in cmd_l:
+        return False, ""
+
+    exe_base = Path(argv[0]).name.lower() if argv else ""
+    comm_l = comm.strip().lower()
+
+    if comm_l.startswith("language_server") or exe_base.startswith("language_server"):
+        if any(tok in cmd_l for tok in ("antigravity", "agy", "--app_data_dir", "--cloud_code_endpoint")):
+            role = "shared-ls" if ("shared" in cmd_l or "shared-server" in cmd_l) else "ide-ls"
+            return True, role
+        return False, ""
+
+    if comm_l in ("agy-server", "antigravity-server", "agy_server") or exe_base.startswith(
+        ("agy-server", "antigravity-server", "agy_server")
+    ):
+        return True, "agy-server"
+
+    if comm_l == "agy" or exe_base == "agy":
+        args_l = [a.lower() for a in argv[1:]]
+        if any(a in _TRANSIENT_AGY_ARGS for a in args_l):
+            return False, ""
+        if any(a in _SERVER_ARGS or a.startswith("--shared-server") for a in args_l):
+            return True, "agy-server"
+
+    return False, ""
+
+
+def _read_proc_file(path: str, max_bytes: int = 4096) -> bytes:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return os.read(fd, max_bytes)
+    finally:
+        os.close(fd)
+
+
+def _read_rss_mb_from_proc(pid_dir: str, page_size: int) -> float | None:
+    statm_path = f"{pid_dir}/statm"
+    try:
+        raw = _read_proc_file(statm_path, 128).decode("utf-8", "replace").split()
+        if len(raw) >= 2:
+            pages = int(raw[1])
+            return round((pages * page_size) / (1024.0 * 1024.0), 1)
+    except (OSError, ValueError):
+        pass
+
+    status_path = f"{pid_dir}/status"
+    try:
+        txt = _read_proc_file(status_path, 4096).decode("utf-8", "replace")
+        for line in txt.splitlines():
+            if line.startswith("VmRSS:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    kb = int(parts[1])
+                    return round(kb / 1024.0, 1)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _scan_proc_linux(proc_root: str) -> list[dict[str, Any]]:
+    try:
+        page_size = os.sysconf("SC_PAGESIZE")
+    except (AttributeError, ValueError, OSError):
+        page_size = 4096
+
+    procs: list[dict[str, Any]] = []
+    try:
+        entries = list(os.scandir(proc_root))
+    except OSError:
+        return procs
+
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        pid_dir = f"{proc_root}/{name}"
+        try:
+            comm = _read_proc_file(f"{pid_dir}/comm", 128).decode("utf-8", "replace").strip()
+        except OSError:
+            continue
+
+        comm_l = comm.lower()
+        if not (comm_l.startswith("language_server") or comm_l in _LS_COMMS):
+            continue
+
+        try:
+            raw_cmd = _read_proc_file(f"{pid_dir}/cmdline", 8192)
+        except OSError:
+            continue
+        if not raw_cmd:
+            continue
+        parts = [p.decode("utf-8", "replace") for p in raw_cmd.split(b"\x00") if p]
+        if not parts:
+            continue
+        cmdline = " ".join(parts)
+
+        matched, role = _is_antigravity_ls_process(pid, comm, parts, cmdline)
+        if not matched:
+            continue
+
+        rss_mb = _read_rss_mb_from_proc(pid_dir, page_size)
+        if rss_mb is None:
+            continue
+        procs.append(
+            {
+                "pid": pid,
+                "rss_mb": rss_mb,
+                "comm": comm,
+                "role": role,
+                "cmd": cmdline[:200],
+            }
+        )
+
+    procs.sort(key=lambda item: (-item["rss_mb"], item["pid"]))
+    return procs
+
+
+def _scan_ps_fallback() -> list[dict[str, Any]]:
+    """Cross-platform `ps` fallback (e.g. macOS) returning RSS in MiB."""
+    try:
+        res = subprocess.run(
+            ["ps", "-eo", "pid=,rss=,comm=,args="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return []
+    if res.returncode != 0:
+        return []
+
+    procs: list[dict[str, Any]] = []
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            rss_kb = int(parts[1])
+        except ValueError:
+            continue
+        comm = parts[2]
+        cmdline = parts[3]
+        argv = cmdline.split()
+        matched, role = _is_antigravity_ls_process(pid, comm, argv, cmdline)
+        if not matched:
+            continue
+        procs.append(
+            {
+                "pid": pid,
+                "rss_mb": round(rss_kb / 1024.0, 1),
+                "comm": Path(comm).name,
+                "role": role,
+                "cmd": cmdline[:200],
+            }
+        )
+    procs.sort(key=lambda item: (-item["rss_mb"], item["pid"]))
+    return procs
+
+
+def discover_ls_processes(proc_root: str | None = None) -> list[dict[str, Any]]:
+    """Read-only discovery of Antigravity LS / agy server processes."""
+    root = proc_root or (os.environ.get("WM_PROC_ROOT") or "").strip() or "/proc"
+    if os.path.isdir(root):
+        return _scan_proc_linux(root)
+    return _scan_ps_fallback()
+
+
+def _parse_env_file_state(path: Path) -> tuple[bool, bool]:
+    """Return (explicit_enabled, mentions_managed_source) from a shell script."""
+    if not path.is_file():
+        return False, False
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False, False
+
+    enabled = False
+    sources_managed = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        # Strip inline comment when outside quotes (best-effort)
+        if "agy_shared_server.env" in line:
+            sources_managed = True
+        if re.match(r"^(?:export\s+)?AGY_ENABLE_SHARED_SERVER\s*=\s*['\"]?1['\"]?(?:\s|$)", line):
+            enabled = True
+        elif re.match(r"^(?:export\s+)?AGY_ENABLE_SHARED_SERVER\s*=\s*['\"]?0['\"]?(?:\s|$)", line):
+            enabled = False
+        elif re.match(r"^unset\s+AGY_ENABLE_SHARED_SERVER(?:\s|$)", line):
+            enabled = False
+    return enabled, sources_managed
+
+
+def inspect_profile_opt_in() -> dict[str, Any]:
+    home = _home_dir()
+    managed = _managed_env_path()
+    managed_enabled, _ = _parse_env_file_state(managed)
+
+    profile_sources: list[str] = []
+    hooked_profiles: list[str] = []
+    for fname in PROFILE_CANDIDATES:
+        p = home / fname
+        direct_on, sources_managed = _parse_env_file_state(p)
+        if direct_on:
+            profile_sources.append(str(p))
+        if sources_managed:
+            hooked_profiles.append(str(p))
+
+    if managed_enabled:
+        profile_sources.insert(0, str(managed))
+
+    return {
+        "managed_env_file": str(managed),
+        "managed_env_exists": managed.is_file(),
+        "managed_env_enabled": managed_enabled,
+        "hooked_profiles": hooked_profiles,
+        "profile_sources": profile_sources,
+        "profile_enabled": bool(profile_sources),
+    }
+
+
+def classify_health(total_rss_mb: float, max_rss_mb: float, warn_mb: int, crit_mb: int) -> str:
+    peak = max(total_rss_mb, max_rss_mb)
+    if peak >= crit_mb:
+        return "critical"
+    if peak >= warn_mb:
+        return "warn"
+    return "ok"
+
+
+def build_status(warn_mb: int, crit_mb: int, proc_root: str | None = None) -> dict[str, Any]:
+    env_val = (os.environ.get("AGY_ENABLE_SHARED_SERVER") or "").strip()
+    env_enabled = env_val == "1"
+    prof = inspect_profile_opt_in()
+    procs = discover_ls_processes(proc_root=proc_root)
+
+    total_rss_mb = round(sum(float(p["rss_mb"]) for p in procs), 1)
+    max_rss_mb = round(max((float(p["rss_mb"]) for p in procs), default=0.0), 1)
+    health = classify_health(total_rss_mb, max_rss_mb, warn_mb, crit_mb)
+
+    return {
+        "schema": "wm-shared-server/1.0",
+        "platform": sys.platform,
+        "enabled": env_enabled or prof["profile_enabled"],
+        "env_enabled": env_enabled,
+        "env_value": env_val,
+        "profile_enabled": prof["profile_enabled"],
+        "profile_sources": prof["profile_sources"],
+        "hooked_profiles": prof["hooked_profiles"],
+        "managed_env_file": prof["managed_env_file"],
+        "managed_env_exists": prof["managed_env_exists"],
+        "managed_env_enabled": prof["managed_env_enabled"],
+        "count": len(procs),
+        "total_rss_mb": total_rss_mb,
+        "max_rss_mb": max_rss_mb,
+        "warn_mb": warn_mb,
+        "crit_mb": crit_mb,
+        "health": health,
+        "processes": procs,
+    }
+
+
+def _probe_agy_version() -> dict[str, Any]:
+    agy_bin = (os.environ.get("WM_AGY_BIN") or "").strip() or shutil.which("agy")
+    if not agy_bin:
+        return {
+            "found": False,
+            "path": "",
+            "version": "",
+            "supports_shared_server": False,
+            "error": "agy binary not found on PATH",
+        }
+    try:
+        res = subprocess.run(
+            [agy_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        raw_out = (res.stdout or res.stderr or "").strip()
+        ver_tuple = _parse_semver(raw_out)
+        ver_str = ".".join(str(x) for x in ver_tuple) if ver_tuple else raw_out.splitlines()[0] if raw_out else ""
+        supported = bool(ver_tuple and ver_tuple >= MIN_SHARED_SERVER_VERSION)
+        return {
+            "found": True,
+            "path": agy_bin,
+            "version": ver_str,
+            "supports_shared_server": supported,
+            "error": "" if res.returncode == 0 else f"exit={res.returncode}",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "found": True,
+            "path": agy_bin,
+            "version": "",
+            "supports_shared_server": False,
+            "error": "agy --version timed out (>2s)",
+        }
+    except OSError as exc:
+        return {
+            "found": False,
+            "path": agy_bin,
+            "version": "",
+            "supports_shared_server": False,
+            "error": str(exc),
+        }
+
+
+def build_doctor(warn_mb: int, crit_mb: int, proc_root: str | None = None) -> dict[str, Any]:
+    agy_info = _probe_agy_version()
+    status = build_status(warn_mb, crit_mb, proc_root=proc_root)
+    recs: list[str] = []
+
+    if not agy_info["found"]:
+        recs.append("Install Antigravity CLI >= 1.5.25 (`agy`) and ensure it is on PATH.")
+    elif not agy_info["supports_shared_server"]:
+        ver = agy_info["version"] or "unknown"
+        recs.append(f"Upgrade `agy` (found {ver}; experimental shared server requires >= 1.5.25).")
+
+    if not status["env_enabled"] and not status["profile_enabled"]:
+        recs.append(
+            "Opt in safely with `wm-shared-server snippet --apply` and source `~/.config/whitemagic/agy_shared_server.env` in your shell."
+        )
+    elif status["managed_env_enabled"] and not status["hooked_profiles"] and not status["env_enabled"]:
+        recs.append(
+            'Managed drop-in is enabled, but no shell profile sources it yet. Add: `[ -f "$HOME/.config/whitemagic/agy_shared_server.env" ] && . "$HOME/.config/whitemagic/agy_shared_server.env"`'
+        )
+    elif status["profile_enabled"] and not status["env_enabled"]:
+        recs.append("Opt-in is configured in profile; open a fresh shell or `export AGY_ENABLE_SHARED_SERVER=1` in the current shell.")
+
+    if status["health"] == "critical":
+        recs.append(
+            f"LS RSS is CRITICAL ({status['total_rss_mb']} MiB >= {crit_mb} MiB). Save work and restart idle Antigravity/LS windows cleanly when convenient."
+        )
+    elif status["health"] == "warn":
+        recs.append(
+            f"LS RSS is elevated ({status['total_rss_mb']} MiB >= {warn_mb} MiB). Monitor with `wm-shared-server status` and roll over heavy sessions via `wm-handoff`."
+        )
+
+    if not recs:
+        recs.append("Shared-server configuration and LS memory look healthy.")
+
+    return {
+        "schema": "wm-shared-server-doctor/1.0",
+        "ok": agy_info["found"] and agy_info["supports_shared_server"] and status["health"] == "ok",
+        "agy": agy_info,
+        "status": status,
+        "recommendations": recs,
+    }
+
+
+def _snippet_lines(managed_path: Path) -> dict[str, str]:
+    source_hook = '[ -f "$HOME/.config/whitemagic/agy_shared_server.env" ] && . "$HOME/.config/whitemagic/agy_shared_server.env"'
+    return {
+        "opt_in": "export AGY_ENABLE_SHARED_SERVER=1",
+        "rollback": "unset AGY_ENABLE_SHARED_SERVER",
+        "managed_env_file": str(managed_path),
+        "source_hook": source_hook,
+    }
+
+
+def _write_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(content, encoding="utf-8")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    warn_mb, crit_mb = _resolve_thresholds(args.warn_mb, args.crit_mb)
+    data = build_status(warn_mb, crit_mb)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    print("=== Antigravity Shared Server & LS RSS Status ===")
+    print(f"AGY_ENABLE_SHARED_SERVER : {'1 (env active)' if data['env_enabled'] else (data['env_value'] or 'unset')}")
+    print(f"Profile opt-in           : {'yes (' + ', '.join(data['profile_sources']) + ')' if data['profile_enabled'] else 'no'}")
+    print(f"Managed drop-in          : {data['managed_env_file']} ({'present' if data['managed_env_exists'] else 'absent'})")
+    print(
+        f"LS / agy server procs    : {data['count']} | total RSS: {data['total_rss_mb']} MiB | "
+        f"max RSS: {data['max_rss_mb']} MiB | health: {data['health'].upper()} "
+        f"(warn>={warn_mb} MiB, crit>={crit_mb} MiB)"
+    )
+    if data["processes"]:
+        print("\nPID      RSS(MiB)  Role        Command")
+        print("-" * 76)
+        for p in data["processes"]:
+            print(f"{p['pid']:<8d} {p['rss_mb']:<9.1f} {p['role']:<11s} {p['cmd'][:46]}")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    warn_mb, crit_mb = _resolve_thresholds(args.warn_mb, args.crit_mb)
+    data = build_doctor(warn_mb, crit_mb)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+
+    agy = data["agy"]
+    st = data["status"]
+    print("=== Antigravity Shared Server Doctor ===")
+    print(f"agy CLI        : {'OK v' + agy['version'] if agy['found'] else 'MISSING'} ({agy['path'] or agy['error']})")
+    print(f"1.5.25+ ready  : {'yes' if agy['supports_shared_server'] else 'no'}")
+    print(f"Env opt-in     : {'enabled (1)' if st['env_enabled'] else 'disabled/unset'}")
+    print(f"Profile opt-in : {'enabled' if st['profile_enabled'] else 'not configured'}")
+    print(
+        f"RSS watchdog   : {st['health'].upper()} "
+        f"({st['count']} proc, total={st['total_rss_mb']} MiB, max={st['max_rss_mb']} MiB; "
+        f"warn={st['warn_mb']} / crit={st['crit_mb']} MiB)"
+    )
+    print("\nRecommendations:")
+    for rec in data["recommendations"]:
+        print(f"  - {rec}")
+    return 0
+
+
+def cmd_rss_check(args: argparse.Namespace) -> int:
+    warn_mb, crit_mb = _resolve_thresholds(args.warn_mb, args.crit_mb)
+    st = build_status(warn_mb, crit_mb)
+    code_map = {"ok": 0, "warn": 1, "critical": 2}
+    rc = code_map[st["health"]]
+    payload = {
+        "schema": "wm-shared-server-rss/1.0",
+        "health": st["health"],
+        "exit_code": rc,
+        "count": st["count"],
+        "total_rss_mb": st["total_rss_mb"],
+        "max_rss_mb": st["max_rss_mb"],
+        "warn_mb": warn_mb,
+        "crit_mb": crit_mb,
+        "enabled": st["enabled"],
+    }
+    if args.json:
+        print(json.dumps(payload))
+    else:
+        print(
+            f"[{st['health']}] ls_procs={st['count']} total_rss={st['total_rss_mb']} MiB "
+            f"max_rss={st['max_rss_mb']} MiB (warn={warn_mb} crit={crit_mb})"
+        )
+    return rc
+
+
+def cmd_snippet(args: argparse.Namespace) -> int:
+    if args.apply and args.rollback:
+        print("Error: specify at most one of --apply or --rollback.", file=sys.stderr)
+        return 2
+
+    managed = _managed_env_path()
+    snip = _snippet_lines(managed)
+    action = "print"
+    content = ""
+    if args.apply:
+        action = "apply"
+        content = "# Managed by wm-shared-server snippet --apply\nexport AGY_ENABLE_SHARED_SERVER=1\n"
+    elif args.rollback:
+        action = "rollback"
+        content = "# Managed by wm-shared-server snippet --rollback\nunset AGY_ENABLE_SHARED_SERVER\n"
+
+    if action in ("apply", "rollback") and not args.dry_run:
+        _write_atomic(managed, content)
+
+    payload = {
+        "schema": "wm-shared-server-snippet/1.0",
+        "action": action,
+        "dry_run": bool(args.dry_run),
+        "wrote_file": (action in ("apply", "rollback") and not args.dry_run),
+        **snip,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if action == "print":
+        print("# Copy-pasteable LAN opt-in (Antigravity CLI 1.5.25+):")
+        print(snip["opt_in"])
+        print("\n# Rollback in current shell:")
+        print(snip["rollback"])
+        print("\n# Optional 1-line ~/.bashrc / ~/.zshrc hook for managed drop-in:")
+        print(snip["source_hook"])
+        print(f"# (Manage drop-in safely via: wm-shared-server snippet --apply | --rollback)")
+    else:
+        verb = "Would write" if args.dry_run else "Wrote"
+        print(f"{verb} managed drop-in: {managed}")
+        print(f"Contents:\n{content.rstrip()}")
+        print("\n~/.bashrc was NOT modified. Exact 1-line source hook if desired:")
+        print(f"  {snip['source_hook']}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="wm-shared-server",
+        description="Read-only Antigravity Shared Server (AGY_ENABLE_SHARED_SERVER=1) status, doctor & RSS watchdog.",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_st = sub.add_parser("status", help="Report shared-server opt-in status and LS RSS usage.")
+    p_st.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_st.add_argument("--warn-mb", type=int, default=None, help="Warn threshold in MiB (default: WM_AGY_RSS_WARN_MB or 2048).")
+    p_st.add_argument("--crit-mb", type=int, default=None, help="Critical threshold in MiB (default: WM_AGY_RSS_CRIT_MB or 4096).")
+    p_st.set_defaults(func=cmd_status)
+
+    p_doc = sub.add_parser("doctor", help="Check agy version, env/profile opt-in, and RSS watchdog health.")
+    p_doc.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_doc.add_argument("--warn-mb", type=int, default=None, help="Warn threshold in MiB.")
+    p_doc.add_argument("--crit-mb", type=int, default=None, help="Critical threshold in MiB.")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_rss = sub.add_parser("rss-check", help="Exit 0 (ok), 1 (warn), 2 (critical) for LS RSS.")
+    p_rss.add_argument("--warn-mb", type=int, default=None, help="Warn threshold in MiB.")
+    p_rss.add_argument("--crit-mb", type=int, default=None, help="Critical threshold in MiB.")
+    p_rss.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_rss.set_defaults(func=cmd_rss_check)
+
+    p_sn = sub.add_parser("snippet", help="Print LAN opt-in/rollback snippets or manage drop-in env file.")
+    p_sn.add_argument("--apply", action="store_true", help="Write opt-in to ~/.config/whitemagic/agy_shared_server.env.")
+    p_sn.add_argument("--rollback", action="store_true", help="Write rollback (unset) to ~/.config/whitemagic/agy_shared_server.env.")
+    p_sn.add_argument("--dry-run", action="store_true", help="Preview managed file write and 1-line bashrc hook without writing.")
+    p_sn.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_sn.set_defaults(func=cmd_snippet)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2,12 +2,12 @@
 // whitemagic-agy-kit Offline Transcript Benchmark CLI
 
 
-// src/benchmark.ts
+// tools/agy-turbo-mcp/src/benchmark.ts
 import { promises as fs2 } from "node:fs";
 import os from "node:os";
 import path2 from "node:path";
 
-// src/benchmark-core.ts
+// tools/agy-turbo-mcp/src/benchmark-core.ts
 import { promises as fs } from "node:fs";
 import path from "node:path";
 var BLOCKING_TOOLS = /* @__PURE__ */ new Set([
@@ -1401,7 +1401,7 @@ function formatUsageSplitMarkdown(split) {
   ].join("\n");
 }
 
-// src/benchmark.ts
+// tools/agy-turbo-mcp/src/benchmark.ts
 async function assertPathsExist(paths) {
   for (const p of paths) {
     try {

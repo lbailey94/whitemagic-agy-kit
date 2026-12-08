@@ -3034,6 +3034,54 @@ def _find_active_colab_lease(conv_id: str):
     return None
 
 
+_WHITEMAGIC_WRITE_TOOLS = frozenset(
+    ("session_checkpoint", "memory_remember", "session_record", "galaxy_fork", "mesh_sync")
+)
+
+
+def _is_whitemagic_mcp_readonly() -> bool:
+    """Return True if local whitemagic MCP server config or env sets read-only mode."""
+    env_ro = str(os.environ.get("WM_READ_ONLY") or "").strip().lower()
+    if env_ro in ("1", "true", "yes", "on"):
+        return True
+    cfg_path = os.environ.get("WM_MCP_CONFIG_PATH") or os.path.expanduser("~/.gemini/config/mcp_config.json")
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        return False
+    wm_cfg = None
+    for k, v in servers.items():
+        if str(k).strip().lower() == "whitemagic" and isinstance(v, dict):
+            wm_cfg = v
+            break
+    if not isinstance(wm_cfg, dict):
+        return False
+    ro_tokens = ("--read-only", "--readonly", "read-only", "readonly")
+    cmd_s = str(wm_cfg.get("command") or "").lower()
+    if any(tok in cmd_s for tok in ro_tokens):
+        return True
+    raw_args = wm_cfg.get("args")
+    if isinstance(raw_args, list):
+        for a in raw_args:
+            al = str(a or "").strip().lower()
+            if al in ro_tokens or al.startswith("wm_read_only=1") or al.startswith("wm_read_only=true"):
+                return True
+            if any(tok in al for tok in ("--read-only", "--readonly")):
+                return True
+    srv_env = wm_cfg.get("env")
+    if isinstance(srv_env, dict):
+        val = str(srv_env.get("WM_READ_ONLY") or "").strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
 def handle_call_mcp_tool(args, payload):
     """Catch concrete call_mcp_tool Precondition check failed pitfalls before RPC dispatch."""
     if os.environ.get("WM_MCP_PRECOND_GUARD_OFF") == "1":
@@ -3112,6 +3160,17 @@ def handle_call_mcp_tool(args, payload):
 
     srv_low = server.lower()
     tool_low = mtool.lower()
+    if srv_low == "whitemagic" and tool_low in _WHITEMAGIC_WRITE_TOOLS:
+        if os.environ.get("WM_ALLOW_RO_MCP_MUTATION") != "1" and _is_whitemagic_mcp_readonly():
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[MCP Precondition Guard] Blocked `call_mcp_tool({server}/{mtool})`: local `whitemagic` MCP server "
+                    "runs in read-only mode (mutations refused). Use `wm3` CLI "
+                    "(`wm3 --store ~/.local/share/whitemagic/gen3 ...`) or `wm-handoff --flush-wm3` instead "
+                    "(override: WM_ALLOW_RO_MCP_MUTATION=1)."
+                ),
+            }
     if srv_low == "colab" or srv_low.startswith("colab_") or srv_low.startswith("colab-"):
         if os.environ.get("WM_ALLOW_COLAB_LEASE_COLLISION") != "1":
             conv_id = str(payload.get("conversationId") or "")

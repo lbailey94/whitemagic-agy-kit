@@ -796,7 +796,12 @@ def attest_confinement_receipt(
     http_status: int | None = None
     agent_verified: str | None = None
     try:
-        with urllib.request.urlopen(req, timeout=max(1, int(timeout_sec))) as resp:
+        if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            ctx_mgr = opener.open(req, timeout=max(1, int(timeout_sec)))
+        else:
+            ctx_mgr = urllib.request.urlopen(req, timeout=max(1, int(timeout_sec)))
+        with ctx_mgr as resp:
             http_status = int(getattr(resp, "status", None) or resp.getcode())
             agent_verified = resp.headers.get("X-WM-Agent-Verified")
             raw_resp = resp.read().decode("utf-8", errors="replace")

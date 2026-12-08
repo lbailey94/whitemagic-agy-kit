@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -933,22 +933,40 @@ pub struct ExecResult {
     pub error: Option<String>,
 }
 
-fn read_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if out.len() < cap {
-                    let take = (cap - out.len()).min(n);
-                    out.extend_from_slice(&buf[..take]);
-                }
-            }
-            Err(_) => break,
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    cap: usize,
+    dst: Arc<Mutex<Vec<u8>>>,
+    done: Arc<(Mutex<usize>, Condvar)>,
+) {
+    let Some(mut reader) = pipe else {
+        if let Ok(mut cnt) = done.0.lock() {
+            *cnt += 1;
+            done.1.notify_all();
         }
-    }
-    out
+        return;
+    };
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Ok(mut out) = dst.lock() {
+                        if out.len() < cap {
+                            let take = (cap - out.len()).min(n);
+                            out.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if let Ok(mut cnt) = done.0.lock() {
+            *cnt += 1;
+            done.1.notify_all();
+        }
+    });
 }
 
 pub fn exec_binary(
@@ -989,8 +1007,12 @@ pub fn exec_binary(
     let stderr_pipe = child.stderr.take();
     let cap = max_output_bytes.max(1024);
 
-    let t_out = thread::spawn(move || stdout_pipe.map(|r| read_capped(r, cap)).unwrap_or_default());
-    let t_err = thread::spawn(move || stderr_pipe.map(|r| read_capped(r, cap)).unwrap_or_default());
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+    spawn_pipe_reader(stdout_pipe, cap, Arc::clone(&out_buf), Arc::clone(&done));
+    spawn_pipe_reader(stderr_pipe, cap, Arc::clone(&err_buf), Arc::clone(&done));
 
     let eff_timeout = Duration::from_millis(timeout_ms.max(100));
     let mut timed_out = false;
@@ -1016,8 +1038,16 @@ pub fn exec_binary(
         }
     }
 
-    let out_bytes = t_out.join().unwrap_or_default();
-    let err_bytes = t_err.join().unwrap_or_default();
+    // Drain stdio briefly (300ms) after child exit/kill; do not block forever if a
+    // detached grandchild (setsid, nohup, &) inherited stdout/stderr pipes.
+    if let Ok(guard) = done.0.lock() {
+        let _ = done
+            .1
+            .wait_timeout_while(guard, Duration::from_millis(300), |cnt| *cnt < 2);
+    }
+
+    let out_bytes = out_buf.lock().map(|g| g.clone()).unwrap_or_default();
+    let err_bytes = err_buf.lock().map(|g| g.clone()).unwrap_or_default();
 
     ExecResult {
         stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
@@ -1720,5 +1750,20 @@ mod tests {
         deleter.join().unwrap();
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_run_shell_command_does_not_hang_on_detached_stdio_grandchild() {
+        let cwd = env::temp_dir();
+        let t0 = Instant::now();
+        let res = run_shell_command("sh -c '(sleep 5) & echo done'", &cwd, 5000);
+        let elapsed = t0.elapsed();
+        assert!(!res.timed_out, "should not time out: {elapsed:?}");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(res.stdout.contains("done"), "stdout={:?}", res.stdout);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "expected <2s drain settle, got {elapsed:?}"
+        );
     }
 }

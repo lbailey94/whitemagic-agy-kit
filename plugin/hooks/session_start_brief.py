@@ -114,6 +114,119 @@ def _probe_local_gen3_records(store_path):
     return None
 
 
+def _parse_int_env(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(float(raw))
+        return val if val > 0 else default
+    except ValueError:
+        return default
+
+
+def _probe_shared_ls_rss() -> tuple[float, float, int]:
+    """Fast (<15ms, fail-open) /proc scan for Antigravity LS / agy server RSS in MiB."""
+    proc_root = (os.environ.get("WM_PROC_ROOT") or "").strip() or "/proc"
+    if not os.path.isdir(proc_root):
+        return 0.0, 0.0, 0
+    try:
+        page_size = os.sysconf("SC_PAGESIZE")
+    except (AttributeError, ValueError, OSError):
+        page_size = 4096
+
+    self_pid = os.getpid()
+    total_mb = 0.0
+    max_mb = 0.0
+    count = 0
+    try:
+        for entry in os.scandir(proc_root):
+            name = entry.name
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid == self_pid:
+                continue
+            pid_dir = f"{proc_root}/{name}"
+            try:
+                fd = os.open(f"{pid_dir}/comm", os.O_RDONLY)
+                try:
+                    comm = os.read(fd, 128).decode("utf-8", "replace").strip().lower()
+                finally:
+                    os.close(fd)
+                if not (comm.startswith("language_server") or comm in ("agy", "agy-server", "antigravity-server", "agy_server")):
+                    continue
+
+                fd_c = os.open(f"{pid_dir}/cmdline", os.O_RDONLY)
+                try:
+                    raw_cmd = os.read(fd_c, 4096)
+                finally:
+                    os.close(fd_c)
+                if not raw_cmd:
+                    continue
+                parts = [p.decode("utf-8", "replace") for p in raw_cmd.split(b"\x00") if p]
+                if not parts:
+                    continue
+                cmd_l = " ".join(parts).lower()
+                if "wm-shared-server" in cmd_l or "pytest" in cmd_l:
+                    continue
+                exe_base = Path(parts[0]).name.lower()
+
+                matched = False
+                if comm.startswith("language_server") or exe_base.startswith("language_server"):
+                    matched = any(tok in cmd_l for tok in ("antigravity", "agy", "--app_data_dir", "--cloud_code_endpoint"))
+                elif comm in ("agy-server", "antigravity-server", "agy_server") or exe_base.startswith(
+                    ("agy-server", "antigravity-server", "agy_server")
+                ):
+                    matched = True
+                elif comm == "agy" or exe_base == "agy":
+                    args_l = [a.lower() for a in parts[1:]]
+                    if not any(a in ("help", "--help", "-h", "--version", "-v", "changelog") for a in args_l):
+                        matched = any(
+                            a in ("server", "--server", "shared-server", "--shared-server", "acp", "remote-control")
+                            or a.startswith("--shared-server")
+                            for a in args_l
+                        )
+                if not matched:
+                    continue
+
+                rss_mb = None
+                try:
+                    fd_s = os.open(f"{pid_dir}/statm", os.O_RDONLY)
+                    try:
+                        s_parts = os.read(fd_s, 128).decode("utf-8", "replace").split()
+                    finally:
+                        os.close(fd_s)
+                    if len(s_parts) >= 2:
+                        rss_mb = (int(s_parts[1]) * page_size) / (1024.0 * 1024.0)
+                except (OSError, ValueError):
+                    pass
+                if rss_mb is None:
+                    try:
+                        fd_st = os.open(f"{pid_dir}/status", os.O_RDONLY)
+                        try:
+                            st_txt = os.read(fd_st, 4096).decode("utf-8", "replace")
+                        finally:
+                            os.close(fd_st)
+                        for ln in st_txt.splitlines():
+                            if ln.startswith("VmRSS:"):
+                                rss_mb = int(ln.split()[1]) / 1024.0
+                                break
+                    except (OSError, ValueError, IndexError):
+                        pass
+                if rss_mb is None:
+                    continue
+                total_mb += rss_mb
+                if rss_mb > max_mb:
+                    max_mb = rss_mb
+                count += 1
+            except OSError:
+                continue
+    except Exception:
+        return 0.0, 0.0, 0
+    return round(total_mb, 1), round(max_mb, 1), count
+
+
 def _local_host_telemetry():
     """Fast (<50ms) local disk & Gen3 store line rounded for Turn-0 prefix stability."""
     if os.environ.get("WM_LOCAL_TELEMETRY_OFF") == "1":
@@ -136,7 +249,22 @@ def _local_host_telemetry():
         gen3_part = f"Gen3: {gen3_cnt:,} records ({store})"
     elif store is not None:
         gen3_part = f"Gen3: {store}"
-    parts = [p for p in (host, disk_part, gen3_part) if p]
+
+    ls_part = ""
+    shared_on = os.environ.get("AGY_ENABLE_SHARED_SERVER", "").strip() == "1"
+    warn_mb = _parse_int_env("WM_AGY_RSS_WARN_MB", 2048)
+    ls_total_mb, ls_max_mb, _ = _probe_shared_ls_rss()
+    ls_high = max(ls_total_mb, ls_max_mb) >= warn_mb
+    if ls_high or shared_on:
+        rss_i = int(round(ls_total_mb))
+        if shared_on and ls_high:
+            ls_part = f"SharedLS: on | SharedLS RSS WARN: {rss_i} MiB"
+        elif ls_high:
+            ls_part = f"SharedLS RSS WARN: {rss_i} MiB"
+        else:
+            ls_part = f"SharedLS: on (RSS {rss_i} MiB)"
+
+    parts = [p for p in (host, disk_part, gen3_part, ls_part) if p]
     return (f"[Local Host | {' | '.join(parts)}]" if parts else ""), free_gb, gen3_cnt
 
 

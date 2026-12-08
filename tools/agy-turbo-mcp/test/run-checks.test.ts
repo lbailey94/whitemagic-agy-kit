@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { runChecks } from "../src/tools/run-checks.js";
+import {
+  RUN_CHECKS_MAX_BUDGET_MS,
+  isUnredirectedSetsidLaunch,
+  runChecks,
+} from "../src/tools/run-checks.js";
 import {
   buildPowerShellUtf8Command,
   decodeProcessOutput,
@@ -319,6 +323,42 @@ describe("run_checks", () => {
     // GBK bytes for "'x' 不是"
     const gbk = Buffer.from("27782720b2bbcac7", "hex");
     assert.equal(decodeProcessOutput(gbk, false, "gb18030"), "'x' 不是");
+  });
+
+  it("finishes promptly when a background subshell holds stdout open and blocks unredirected setsid", async () => {
+    const start = Date.now();
+    const res = await runChecks({
+      timeoutSec: 5,
+      outputMode: "full",
+      commands: [
+        {
+          name: "bg-stdout-hold",
+          command: "sh -c '(sleep 5) & echo done'",
+        },
+      ],
+    });
+    const elapsed = Date.now() - start;
+
+    assert.equal(res.isError, false);
+    assert.ok(elapsed < 2000, `Expected <2000ms when detached grandchild holds stdout, got ${elapsed}ms`);
+    assert.match(res.text, /Checks: 1\/1 passed/);
+    assert.match(res.text, /done/);
+
+    assert.equal(isUnredirectedSetsidLaunch("setsid sleep 5"), true);
+    assert.equal(isUnredirectedSetsidLaunch("setsid sleep 5 >/dev/null 2>&1"), false);
+    assert.equal(isUnredirectedSetsidLaunch('rg "setsid " src/'), false);
+    assert.ok(RUN_CHECKS_MAX_BUDGET_MS < 165_000);
+
+    const setsidStart = Date.now();
+    const setsidRes = await runChecks({
+      timeoutSec: 5,
+      commands: [{ name: "setsid-unredirected", command: "setsid sleep 5" }],
+    });
+    const setsidElapsed = Date.now() - setsidStart;
+    assert.equal(setsidRes.isError, false);
+    assert.ok(setsidElapsed < 1000, `Expected <1000ms for blocked setsid, got ${setsidElapsed}ms`);
+    assert.match(setsidRes.text, /FAIL/);
+    assert.match(setsidRes.text, /unredirected `setsid`/i);
   });
 
   if (process.platform === "win32") {

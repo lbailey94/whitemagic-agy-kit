@@ -1,12 +1,147 @@
 #!/usr/bin/env python3
 """
-Portable (macOS + Linux) AGY PostToolUse SIM negative-knowledge capture hook.
-Lazy-imports on error only for ~20ms fast-path on successful commands.
+Portable (macOS + Linux) AGY PostToolUse SIM negative-knowledge capture & serial-call detector hook.
+Lazy-imports on error/spill only for fast-path on successful commands.
 """
 
 import json
 import os
 import sys
+import time
+
+SERIAL_TOOLS = frozenset({"read_file", "run_command", "find_by_name", "grep_search", "list_dir"})
+BATCH_TOOLS = frozenset({"batch_search", "read_slices", "apply_edits", "run_checks", "code_graph"})
+SERIAL_NUDGE_MSG = (
+    "[Work Efficiently] 3+ serial calls detected: batch independent reads/searches/edits in parallel "
+    "(or batch_search/read_slices/apply_edits), chain shell cmds with &&, avoid unchanged re-reads."
+)
+
+
+def _san_conv(conv_id: str) -> str:
+    return "".join(c for c in conv_id if c.isascii() and (c.isalnum() or c in "_-"))[:20]
+
+
+def _serial_state_dir() -> str:
+    override = os.environ.get("WM_SERIAL_STATE_DIR", "").strip()
+    if override:
+        return override
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = xdg if xdg else os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "whitemagic")
+
+
+def _serial_now_ts() -> float:
+    raw = os.environ.get("WM_SERIAL_NOW_TS", "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v > 0.0:
+                return v
+        except Exception:
+            pass
+    return time.time()
+
+
+def _serial_cooldown_sec() -> float:
+    raw = os.environ.get("WM_SERIAL_COOLDOWN_SEC", "").strip()
+    if raw:
+        try:
+            v = float(raw)
+            if v >= 0.0:
+                return v
+        except Exception:
+            pass
+    return 120.0
+
+
+def _is_batch_tool(tool_name: str, mcp_tool_name: str) -> bool:
+    if tool_name in BATCH_TOOLS or any(tool_name.endswith("_" + b) for b in BATCH_TOOLS):
+        return True
+    if tool_name == "call_mcp_tool" and (
+        mcp_tool_name in BATCH_TOOLS or any(mcp_tool_name.endswith("_" + b) for b in BATCH_TOOLS)
+    ):
+        return True
+    return False
+
+
+def _update_serial_streak(conv_id: str, tool_name: str, mcp_tool_name: str) -> None:
+    if not conv_id:
+        return
+    if os.environ.get("WM_SERIAL_GUARD_OFF") == "1" or os.environ.get("WM_AGY_BENCH_VANILLA") == "1":
+        return
+    is_batch = _is_batch_tool(tool_name, mcp_tool_name)
+    is_serial = (not is_batch) and (tool_name in SERIAL_TOOLS)
+    if not is_batch and not is_serial:
+        return
+    san = _san_conv(conv_id)
+    if not san:
+        return
+
+    state_dir = _serial_state_dir()
+    state_path = os.path.join(state_dir, f"serial_streak_{san}.json")
+    st = {
+        "streak": 0,
+        "last_ts": 0.0,
+        "last_tool": "",
+        "last_nudge_ts": 0.0,
+        "calls_since_nudge": 0,
+        "pending_nudge": "",
+    }
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            st["streak"] = int(loaded.get("streak") or 0)
+            st["last_ts"] = float(loaded.get("last_ts") or 0.0)
+            st["last_tool"] = str(loaded.get("last_tool") or "")
+            st["last_nudge_ts"] = float(loaded.get("last_nudge_ts") or 0.0)
+            st["calls_since_nudge"] = int(loaded.get("calls_since_nudge") or 0)
+            st["pending_nudge"] = str(loaded.get("pending_nudge") or "")
+    except Exception:
+        pass
+
+    now_ts = _serial_now_ts()
+    if st["last_nudge_ts"] > 0.0:
+        st["calls_since_nudge"] += 1
+
+    if is_batch:
+        st["streak"] = 0
+        st["pending_nudge"] = ""
+        st["last_ts"] = now_ts
+        st["last_tool"] = mcp_tool_name if (tool_name == "call_mcp_tool" and mcp_tool_name) else tool_name
+    else:
+        last_ts = st["last_ts"]
+        if last_ts <= 0.0:
+            st["streak"] = 1
+        else:
+            delta = now_ts - last_ts
+            if delta <= 0.5:
+                st["streak"] = 0
+                st["pending_nudge"] = ""
+            elif delta >= 0.8:
+                st["streak"] += 1
+        st["last_ts"] = now_ts
+        st["last_tool"] = tool_name
+        if st["streak"] >= 3:
+            cooldown_sec = _serial_cooldown_sec()
+            in_cooldown = (
+                st["last_nudge_ts"] > 0.0
+                and st["calls_since_nudge"] < 5
+                and (now_ts - st["last_nudge_ts"]) < cooldown_sec
+            )
+            if not in_cooldown:
+                st["pending_nudge"] = SERIAL_NUDGE_MSG
+                st["last_nudge_ts"] = now_ts
+                st["calls_since_nudge"] = 0
+
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        tmp_path = os.path.join(state_dir, f".serial_streak_{san}.tmp.{os.getpid()}")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(tmp_path, state_path)
+    except Exception:
+        pass
 
 
 def main():
@@ -32,6 +167,11 @@ def main():
             args = {}
     if not isinstance(args, dict):
         args = {}
+    conv_id = str(
+        payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or ""
+    )
+    mcp_tool_name = str(args.get("ToolName") or "")
+    _update_serial_streak(conv_id, tool_name, mcp_tool_name)
     raw_out = (
         payload.get("result")
         or payload.get("output")

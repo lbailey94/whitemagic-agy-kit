@@ -20,6 +20,13 @@ from types import ModuleType
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _isolate_braid_oracle_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep host WM_BRAID_ORACLE_ENABLE=1 from hijacking Phase-A distiller tests."""
+    monkeypatch.delenv("WM_BRAID_ORACLE_ENABLE", raising=False)
+    monkeypatch.delenv("WM_BRAID_ORACLE_BACKEND", raising=False)
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DISTILLER_BIN = REPO_ROOT / "bin" / "wm_distiller.py"
 WATERFALL_BIN = REPO_ROOT / "bin" / "wm-waterfall"

@@ -72,9 +72,19 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+export const RUN_CHECKS_MAX_BUDGET_SEC = 160;
+export const RUN_CHECKS_MAX_BUDGET_MS = RUN_CHECKS_MAX_BUDGET_SEC * 1000;
+
+export function isUnredirectedSetsidLaunch(command: string): boolean {
+  const hasSetsidCmd = /(?:^|(?:&&|\|\||[;|(])\s*)setsid\s+/.test(command);
+  if (!hasSetsidCmd) return false;
+  const hasOutputRedirect = /(?:>|>>|&>)\s*\S+/.test(command);
+  return !hasOutputRedirect;
+}
+
 export async function runChecks(
   input: RunChecksInput,
-  budgetMs = MCP_CALL_BUDGET_SEC * 1000,
+  budgetMs = Math.min(MCP_CALL_BUDGET_SEC * 1000, RUN_CHECKS_MAX_BUDGET_MS),
 ): Promise<{ text: string; isError: boolean }> {
   const parsedCommands = parseMaybeJsonArray(input?.commands);
   if (!parsedCommands.ok) {
@@ -153,7 +163,8 @@ export async function runChecks(
   }
 
   const concurrency = clampInt(input.concurrency, 1, 8, 4);
-  const defaultTimeoutSec = clampInt(input.timeoutSec, 1, MCP_CALL_BUDGET_SEC, 60);
+  const maxCmdTimeoutSec = Math.min(MCP_CALL_BUDGET_SEC, RUN_CHECKS_MAX_BUDGET_SEC);
+  const defaultTimeoutSec = clampInt(input.timeoutSec, 1, maxCmdTimeoutSec, 60);
   const outputMode = input.outputMode === "full" ? "full" : "compact";
   const maxChars = clampInt(input.maxChars, 500, DEFAULT_INLINE_MAX_BYTES, 8_000);
   const maxBytes = DEFAULT_INLINE_MAX_BYTES;
@@ -196,7 +207,7 @@ export async function runChecks(
     const cmdTimeoutSec = clampInt(
       spec.timeoutSec,
       1,
-      MCP_CALL_BUDGET_SEC,
+      maxCmdTimeoutSec,
       defaultTimeoutSec,
     );
     normalized.push({
@@ -208,16 +219,34 @@ export async function runChecks(
     });
   }
 
-  const safeBudgetMs =
+  const rawBudgetMs =
     Number.isFinite(budgetMs) && budgetMs > 0
-      ? Math.max(100, Math.trunc(budgetMs))
-      : MCP_CALL_BUDGET_SEC * 1000;
+      ? Math.trunc(budgetMs)
+      : RUN_CHECKS_MAX_BUDGET_MS;
+  const safeBudgetMs = Math.max(100, Math.min(RUN_CHECKS_MAX_BUDGET_MS, rawBudgetMs));
   const wallStart = performance.now();
   const deadline = wallStart + safeBudgetMs;
   const outcomes = await mapWithConcurrency<NormalizedCommand, CheckRunOutcome>(
     normalized,
     concurrency,
     async (spec) => {
+      if (isUnredirectedSetsidLaunch(spec.command)) {
+        return {
+          spec,
+          result: {
+            exitCode: 1,
+            signal: null,
+            timedOut: false,
+            durationMs: 0,
+            stdout: "",
+            stderr:
+              "Blocked unredirected `setsid` launch in run_checks (would hold MCP stdio pipes open). Redirect stdio (`</dev/null >/dev/null 2>&1 &`) or use `run_command` with `IsDaemon: true`.",
+            truncated: false,
+          },
+          passed: false,
+          squeezed: false,
+        };
+      }
       const remainingMs = deadline - performance.now();
       // exec-utils clamps timeouts to >=100ms plus kill grace; avoid starting doomed commands
       if (remainingMs < 100) return { spec, result: null, passed: false };

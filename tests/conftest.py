@@ -25,6 +25,13 @@ def pytest_configure(config: pytest.Config) -> None:
     for k in ("WM_WATERFALL_ROOT", "WM_WATERFALL_DIR"):
         _ORIG_ENV[k] = os.environ.get(k)
         os.environ[k] = str(wf_dir)
+    for pk in ("NO_PROXY", "no_proxy"):
+        _ORIG_ENV[pk] = os.environ.get(pk)
+        cur = [x.strip() for x in (os.environ.get(pk) or "").split(",") if x.strip()]
+        for host in ("127.0.0.1", "localhost", "::1"):
+            if host not in cur:
+                cur.append(host)
+        os.environ[pk] = ",".join(cur)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
