@@ -151,6 +151,60 @@ def test_post_cpr_gate_allows_when_only_ambient_non_cpr_message(st, env, monkeyp
     assert any("self-rollover" in c["cmd"] for c in spawns)
 
 
+def test_post_cpr_gate_blocks_markdown_bold_and_heading_cpr_headers(st, env, monkeypatch, spawns):
+    _setup_bins(env, monkeypatch)
+    monkeypatch.setenv("WM_VALVE_TRACK", "agy_efficiency_dec8")
+    for idx, text in enumerate(
+        (
+            "**CPR (`agy_efficiency_dec8` · Pool #1 → COMPLETE · `main@c3f669d`)**\nAll gaps closed.",
+            "### CPR — COMPLETE\nVerified.",
+            "CPR: shipped and verified.",
+        )
+    ):
+        tp = _write_transcript(env / f"tp_cpr_fmt_{idx}.jsonl", [{"type": "PLANNER_RESPONSE", "content": text}])
+        res = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 176_000, "model": "gemini-4-neon-high"}, time.time())
+        assert res["stage"] == "orange_blocked"
+        assert res["reason"] == "post_cpr_complete"
+    assert not any("self-rollover" in c["cmd"] for c in spawns)
+
+    # Genuine rollover checkpoint prose must NOT be falsely blocked.
+    tp_yield = _write_transcript(
+        env / "tp_yield.jsonl",
+        [{"type": "PLANNER_RESPONSE", "content": "**Wave F Pool #2 Checkpoint (Lakshmi Hard-Yield for Pool #3 Rollover)**"}],
+    )
+    res_yield = st.evaluate_lakshmi_valve(
+        _payload(env, tp_yield), {"last_ctx": 176_000, "model": "gemini-4-hydrogen-high"}, time.time()
+    )
+    assert res_yield["stage"] == "orange_rollover"
+
+
+def test_subagent_session_blocked_from_auto_rollover_and_autobind(st, env, monkeypatch, spawns):
+    _setup_bins(env, monkeypatch)
+    tp = _write_transcript(
+        env / "tp_subagent.jsonl",
+        [
+            {"type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "content": "SessionStart hook brief"},
+            {
+                "type": "SYSTEM_MESSAGE",
+                "source": "SYSTEM",
+                "content": "[Message] timestamp=2026-12-08T19:29:42Z sender=6af9074f-9a51-4df0-b634-a197b330d046 priority=MESSAGE_PRIORITY_HIGH content=Run Track 3.",
+            },
+            {"type": "PLANNER_RESPONSE", "content": "Track 3 complete. Results sent to parent via send_message."},
+        ],
+    )
+    res = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 176_000, "model": "gemini-4-hydrogen-high"}, time.time())
+    assert res["stage"] == "orange_blocked"
+    assert res["reason"] == "subagent_session"
+    assert res["track"] == ""
+    assert not any("self-rollover" in c["cmd"] for c in spawns)
+    assert not (env / "wf" / "auto_ws_project" / "active_binding.json").exists()
+
+    # Opt-in override allows subagent rollover if explicitly requested.
+    monkeypatch.setenv("WM_VALVE_ALLOW_SUBAGENT", "1")
+    res_opt = st.evaluate_lakshmi_valve(_payload(env, tp), {"last_ctx": 176_000, "model": "gemini-4-hydrogen-high"}, time.time())
+    assert res_opt["stage"] == "orange_rollover"
+
+
 # ── 2. Zero-Diff Consecutive Rollover Breaker ──────────────────────────────────
 
 

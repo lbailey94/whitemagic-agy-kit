@@ -582,6 +582,8 @@ _PENDING_QUESTION_PHRASES_RE = re.compile(
     r"(?:\bready to roll\b|\bshould i\b|\bwould you like\b|\bplease confirm\b)",
     re.IGNORECASE,
 )
+_CPR_HEADER_RE = re.compile(r"(?im)^\s*(?:#{1,4}\s*|\*{1,2}|_{1,2})?\s*\[?cpr\b")
+_SUBAGENT_MSG_RE = re.compile(r"\[Message\]\s+timestamp=.*?\bsender=[0-9a-f-]{8,}", re.IGNORECASE)
 
 
 def _valve_int_env(name: str, default: int, *, minimum: int = 1) -> int:
@@ -726,7 +728,7 @@ def _valve_resolve_track(
         return _valve_sanitize_track(f"rollover_{cid[:8]}")
     is_neon = "neon" in str((stats or {}).get("model") or "").lower()
     hydrogen_auto = os.environ.get("WM_VALVE_HYDROGEN_AUTO", "1").strip() != "0"
-    if not is_neon and hydrogen_auto:
+    if not is_neon and hydrogen_auto and not _valve_is_subagent_session(payload, str((payload or {}).get("transcriptPath") or "")):
         ws_list = (payload or {}).get("workspacePaths")
         ws = str((ws_list[0] if isinstance(ws_list, list) and ws_list else "") or (payload or {}).get("cwd") or "").strip()
         ws_name = Path(ws).name.strip() if ws else ""
@@ -748,6 +750,45 @@ def _valve_resolve_track(
                 pass
         return track
     return ""
+
+
+def _valve_is_subagent_session(payload: dict | None, transcript_path: str) -> bool:
+    """Return True if the session is an invoked subagent/swarm worker rather than a root track."""
+    if os.environ.get("WM_VALVE_ALLOW_SUBAGENT", "").strip() == "1":
+        return False
+    if isinstance(payload, dict):
+        if payload.get("isSubagent") or payload.get("parentConversationId") or payload.get("parent_conversation_id"):
+            return True
+    p = Path(transcript_path) if transcript_path else None
+    if not p or not p.is_file():
+        return False
+    try:
+        saw_user = False
+        saw_parent_msg = False
+        read_bytes = 0
+        with open(p, "rb") as fh:
+            for _ in range(6):
+                raw = fh.readline(65536)
+                if not raw:
+                    break
+                read_bytes += len(raw)
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line.startswith("{"):
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        obj = None
+                    if isinstance(obj, dict):
+                        t = obj.get("type")
+                        if t == "USER_INPUT":
+                            saw_user = True
+                        elif t == "SYSTEM_MESSAGE" and _SUBAGENT_MSG_RE.search(str(obj.get("content") or "")):
+                            saw_parent_msg = True
+                if read_bytes >= 65536:
+                    break
+        return saw_parent_msg and not saw_user
+    except OSError:
+        return False
 
 
 def _valve_read_tail_events(transcript_path: str, max_bytes: int = 131072) -> list[dict]:
@@ -837,7 +878,9 @@ def _valve_has_post_cpr_complete(cid: str, transcript_path: str) -> bool:
                 tgt_low = str(target or "").lower()
                 kind_low = str(kind or "").strip().lower()
                 body_low = str(body or "").lower()
-                if "coordination" in tgt_low and (kind_low == "handoff" or "[cpr" in body_low):
+                if "coordination" in tgt_low and (
+                    kind_low == "handoff" or "[cpr" in body_low or bool(_CPR_HEADER_RE.search(str(body or "")))
+                ):
                     return True
         except Exception:
             pass
@@ -846,7 +889,7 @@ def _valve_has_post_cpr_complete(cid: str, transcript_path: str) -> bool:
         if obj.get("type") != "PLANNER_RESPONSE":
             continue
         content = str(obj.get("content") or "")
-        if "[cpr" in content.lower():
+        if "[cpr" in content.lower() or _CPR_HEADER_RE.search(content):
             return True
         return False
     return False
@@ -1234,6 +1277,8 @@ def evaluate_lakshmi_valve(payload: dict, stats: dict, now: float) -> dict:
                 block = "active_tasks"
             elif workspace and _valve_git_index_locked(workspace):
                 block = "git_index_lock"
+            elif _valve_is_subagent_session(payload, str(payload.get("transcriptPath") or "")):
+                block = "subagent_session"
             elif not track:
                 block = "untracked_session"
             elif _valve_has_post_cpr_complete(cid, str(payload.get("transcriptPath") or "")):
@@ -1399,7 +1444,7 @@ def main():
             pre200k_thresh = 190_000 if is_neon else 195_000
             is_untracked = isinstance(valve, dict) and (
                 valve.get("reason") == "untracked_session"
-                or (not valve.get("track") and valve.get("reason") != "disabled")
+                or (not valve.get("track") and valve.get("reason") not in ("disabled", "subagent_session"))
             )
             if is_untracked and last_ctx >= pre200k_thresh:
                 model_tag = "Neon" if is_neon else "Hydrogen"
