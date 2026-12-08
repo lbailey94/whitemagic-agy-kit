@@ -3213,7 +3213,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             sp = subprocess.run([cursor_bin, "status"], capture_output=True, text=True, timeout=10)
             lines = [ln.strip() for ln in (sp.stdout or sp.stderr).splitlines() if ln.strip()]
             auth_msg = lines[-1] if lines else f"exit {sp.returncode}"
-            auth_ok = sp.returncode == 0
+            low_msg = " ".join(lines).lower()
+            unauth_markers = ("not logged in", "unauthenticated", "logged out", "login required", "sign in")
+            auth_ok = (sp.returncode == 0) and not any(m in low_msg for m in unauth_markers)
             if not auth_ok:
                 hints.append("Run `cursor-agent login` (or set CURSOR_API_KEY) to authenticate Cursor CLI.")
         except Exception as exc:

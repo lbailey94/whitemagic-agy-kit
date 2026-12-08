@@ -1392,6 +1392,7 @@ struct HudState {
     epoch: u64,
     warned_120k: bool,
     warned_200k: bool,
+    warned_pre200k: bool,
     warned_budget: bool,
     warned_rollover: bool,
     last_flip_step: String,
@@ -1401,6 +1402,7 @@ struct HudState {
     last_regime: String,
     pulsed_regimes: String,
     pulsed_rollover: bool,
+    pulsed_pre200k: bool,
 }
 
 fn load_hud_state(sf: &Path) -> HudState {
@@ -1419,6 +1421,7 @@ fn load_hud_state(sf: &Path) -> HudState {
             "epoch",
             "warned_120k",
             "warned_200k",
+            "warned_pre200k",
             "warned_budget",
             "warned_rollover",
             "last_flip_step",
@@ -1428,6 +1431,7 @@ fn load_hud_state(sf: &Path) -> HudState {
             "last_regime",
             "pulsed_regimes",
             "pulsed_rollover",
+            "pulsed_pre200k",
         ],
     );
     if let Some(v) = fields.get("path") { st.path = v.clone(); }
@@ -1436,6 +1440,7 @@ fn load_hud_state(sf: &Path) -> HudState {
     if let Some(v) = fields.get("epoch") { st.epoch = v.parse().unwrap_or(0); }
     if let Some(v) = fields.get("warned_120k") { st.warned_120k = v == "true"; }
     if let Some(v) = fields.get("warned_200k") { st.warned_200k = v == "true"; }
+    if let Some(v) = fields.get("warned_pre200k") { st.warned_pre200k = v == "true"; }
     if let Some(v) = fields.get("warned_budget") { st.warned_budget = v == "true"; }
     if let Some(v) = fields.get("warned_rollover") { st.warned_rollover = v == "true"; }
     if let Some(v) = fields.get("last_flip_step") { st.last_flip_step = v.clone(); }
@@ -1449,6 +1454,7 @@ fn load_hud_state(sf: &Path) -> HudState {
     }
     if let Some(v) = fields.get("pulsed_regimes") { st.pulsed_regimes = v.clone(); }
     if let Some(v) = fields.get("pulsed_rollover") { st.pulsed_rollover = v == "true"; }
+    if let Some(v) = fields.get("pulsed_pre200k") { st.pulsed_pre200k = v == "true"; }
     st
 }
 
@@ -1598,13 +1604,14 @@ fn maybe_gc_stale_vitals_stamped(
 
 fn save_hud_state(sf: &Path, st: &HudState) {
     let body = format!(
-        "{{\"path\":\"{}\",\"sz\":{},\"mtime_ns\":{},\"epoch\":{},\"warned_120k\":{},\"warned_200k\":{},\"warned_budget\":{},\"warned_rollover\":{},\"last_flip_step\":\"{}\",\"last_cold_inv\":{},\"flip_count\":{},\"flip_unc_total\":{},\"last_regime\":\"{}\",\"pulsed_regimes\":\"{}\",\"pulsed_rollover\":{}}}",
+        "{{\"path\":\"{}\",\"sz\":{},\"mtime_ns\":{},\"epoch\":{},\"warned_120k\":{},\"warned_200k\":{},\"warned_pre200k\":{},\"warned_budget\":{},\"warned_rollover\":{},\"last_flip_step\":\"{}\",\"last_cold_inv\":{},\"flip_count\":{},\"flip_unc_total\":{},\"last_regime\":\"{}\",\"pulsed_regimes\":\"{}\",\"pulsed_rollover\":{},\"pulsed_pre200k\":{}}}",
         json_escape(&st.path),
         st.sz,
         st.mtime_ns,
         st.epoch,
         if st.warned_120k { "true" } else { "false" },
         if st.warned_200k { "true" } else { "false" },
+        if st.warned_pre200k { "true" } else { "false" },
         if st.warned_budget { "true" } else { "false" },
         if st.warned_rollover { "true" } else { "false" },
         json_escape(&st.last_flip_step),
@@ -1613,9 +1620,55 @@ fn save_hud_state(sf: &Path, st: &HudState) {
         st.flip_unc_total,
         json_escape(&st.last_regime),
         json_escape(&st.pulsed_regimes),
-        if st.pulsed_rollover { "true" } else { "false" }
+        if st.pulsed_rollover { "true" } else { "false" },
+        if st.pulsed_pre200k { "true" } else { "false" }
     );
     write_atomic_str(sf, &body);
+}
+
+fn is_session_tracked_in(wf_root: &Path, conv_id: &str) -> bool {
+    if env::var("WM_VALVE_TRACK").ok().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return true;
+    }
+    let cid = conv_id.trim().to_ascii_lowercase();
+    if cid.is_empty() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(wf_root) else { return false; };
+    for entry in entries.flatten() {
+        let ab = entry.path().join("active_binding.json");
+        if !ab.is_file() {
+            continue;
+        }
+        let Ok(txt) = fs::read_to_string(&ab) else { continue; };
+        let f = extract_top_level_fields(&txt, &["active_conv", "conv_id"]);
+        for k in ["active_conv", "conv_id"] {
+            if let Some(v) = f.get(k) {
+                let val = v.trim().to_ascii_lowercase();
+                if !val.is_empty()
+                    && (val == cid
+                        || (val.len() >= 8 && cid.starts_with(&val))
+                        || (cid.len() >= 8 && val.starts_with(&cid)))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_session_tracked(conv_id: &str) -> bool {
+    let wf_root = env::var("WM_WATERFALL_ROOT")
+        .or_else(|_| env::var("WM_WATERFALL_DIR"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+                .join(".local/share/whitemagic/waterfall")
+        });
+    is_session_tracked_in(&wf_root, conv_id)
 }
 
 fn classify_regime(
@@ -1930,6 +1983,7 @@ fn run_hud() {
     if checkpoints > state.epoch {
         state.warned_120k = false;
         state.warned_200k = false;
+        state.warned_pre200k = false;
         state.warned_budget = false;
         state.warned_rollover = false;
         state.flip_count = 0;
@@ -1937,12 +1991,15 @@ fn run_hud() {
         state.last_regime = "nominal".to_string();
         state.pulsed_regimes.clear();
         state.pulsed_rollover = false;
+        state.pulsed_pre200k = false;
     } else if cur_ctx < reset_thresh {
         state.warned_120k = false;
         state.warned_200k = false;
+        state.warned_pre200k = false;
         state.warned_rollover = false;
         state.pulsed_regimes.clear();
         state.pulsed_rollover = false;
+        state.pulsed_pre200k = false;
     }
     state.epoch = state.epoch.max(checkpoints);
 
@@ -1997,7 +2054,7 @@ fn run_hud() {
         if cur_ctx >= cliff_thresh && !state.warned_200k {
             if is_neon {
                 alerts.push(format!(
-                    "🔴 **Neon Rollover Target (~{:.0}k tok · {:.0}% cache hit):** Neon KV TTL decays fast past 120k. Run `/compact` or `wm-handoff` → fresh chat now.{}",
+                    "🔴 **Neon Rollover Target (~{:.0}k tok · {:.0}% cache hit):** Neon KV TTL decays fast past 135k. Run `/compact` or `wm-handoff` → fresh chat now.{}",
                     (cur_ctx as f64) / 1000.0,
                     hit_pct,
                     crystal_short
@@ -2015,7 +2072,7 @@ fn run_hud() {
         } else if cur_ctx >= warn_thresh && !state.warned_120k {
             if is_neon {
                 alerts.push(format!(
-                    "🟡 **Neon Context Watch (~{:.0}k tok · {:.0}% cache hit):** Approaching 120k Neon rollover target. Keep turns <30s TTL or prepare `wm-handoff`.{}",
+                    "🟡 **Neon Context Watch (~{:.0}k tok · {:.0}% cache hit):** Approaching 135k Neon rollover target. Keep turns <60s TTL or prepare `wm-handoff`.{}",
                     (cur_ctx as f64) / 1000.0,
                     hit_pct,
                     crystal_short
@@ -2024,6 +2081,31 @@ fn run_hud() {
                 alerts.push(non_neon_context_watch(cur_ctx, hit_pct, crystal_short));
             }
             state.warned_120k = true;
+        }
+
+        let pre200k_thresh: u64 = if is_neon { 190_000 } else { 195_000 };
+        if cur_ctx >= pre200k_thresh && !state.warned_pre200k {
+            let tracked = is_session_tracked(conv_id);
+            let model_tag = if is_neon { "Neon" } else { "Hydrogen" };
+            let stage_tag = if cur_ctx >= 200_000 { "CROSSED 200K" } else { "PRE-200K" };
+            if !tracked {
+                alerts.push(format!(
+                    "🚨 **Pre-200k 2× Billing Cliff ({} ~{:.0}k/200k · {} · UNTRACKED):** Auto-rollover is inactive on untracked sessions — run `/compact` or `wm-handoff` → fresh chat NOW before 2× billing!{}",
+                    stage_tag,
+                    (cur_ctx as f64) / 1000.0,
+                    model_tag,
+                    crystal_short
+                ));
+            } else {
+                alerts.push(format!(
+                    "🚨 **Pre-200k 2× Billing Cliff ({} ~{:.0}k/200k · {}):** Finish current step and stop cleanly before crossing 200k 2× billing.{}",
+                    stage_tag,
+                    (cur_ctx as f64) / 1000.0,
+                    model_tag,
+                    crystal_short
+                ));
+            }
+            state.warned_pre200k = true;
         }
 
         if !flipped && cur_ctx >= 80_000 && hit_pct < 50.0 && unc >= 50_000 && (cur_inv - state.last_cold_inv) >= 5 {
@@ -2161,14 +2243,25 @@ fn run_hud() {
         pulse_eligible && regime != prev_regime && !pulsed_list.iter().any(|r| r == regime);
     let need_rollover_pulse = rollover_needed && !state.pulsed_rollover;
 
+    let pre200k_thresh_pulse: u64 = if is_neon { 190_000 } else { 195_000 };
+    let need_pre200k_pulse =
+        cur_ctx >= pre200k_thresh_pulse && !state.pulsed_pre200k && !is_session_tracked(conv_id);
+
     let mut ai_pulse = String::new();
-    if !pulse_disabled && (need_regime_pulse || need_rollover_pulse) {
+    if !pulse_disabled && (need_regime_pulse || need_rollover_pulse || need_pre200k_pulse) {
         let ctx_k = (cur_ctx + 500) / 1000;
         let hit_i = (hit_pct + 0.5).floor() as u64;
         ai_pulse = format!(
             "[lakshmi:{} ctx={}k hit={}% ttl={}s action={}]",
             regime, ctx_k, hit_i, ttl_rem, recommended_action
         );
+        if need_pre200k_pulse {
+            ai_pulse.push_str(&format!(
+                " [PRE-200K UNTRACKED {}k/200k: auto-rollover inactive; run /compact or open fresh chat before 2x billing]",
+                ctx_k
+            ));
+            state.pulsed_pre200k = true;
+        }
         if rollover_needed && !rollover_full_cmd.is_empty() {
             ai_pulse.push_str(&format!(" self-rollover: {}", rollover_full_cmd));
             state.pulsed_rollover = true;
@@ -4499,6 +4592,99 @@ fn handle_manage_task_rs(args: &HashMap<String, String>, conv_id: &str, step_idx
     }
 }
 
+fn evaluate_schedule_guard_in(
+    state_dir: &Path,
+    args: &HashMap<String, String>,
+    conv_id: &str,
+    step_idx: i64,
+    cur_ctx: u64,
+    now_ts: i64,
+) -> Option<String> {
+    if env::var("WM_SCHEDULE_POLL_GUARD_OFF").ok().as_deref() == Some("1")
+        || env::var("WM_POLL_GUARD_OFF").ok().as_deref() == Some("1")
+    {
+        return None;
+    }
+    let dur_secs = args
+        .get("DurationSeconds")
+        .and_then(|s| s.trim().trim_matches('"').parse::<i64>().ok())
+        .unwrap_or(0);
+    let cron_expr = args
+        .get("CronExpression")
+        .map(|s| s.trim().trim_matches('"'))
+        .unwrap_or("");
+    let is_daemon = args
+        .get("IsDaemon")
+        .map(|s| s.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if is_daemon && !cron_expr.is_empty() {
+        return None;
+    }
+
+    let mut cnt = 1i64;
+    if !conv_id.is_empty() {
+        let san = pretool_san_id(conv_id);
+        let sf = state_dir.join(format!("schedule_poll_{}.json", san));
+        let mut prev_cnt = 0i64;
+        let mut prev_step = -999i64;
+        let mut prev_ts = 0i64;
+        if let Ok(txt) = fs::read_to_string(&sf) {
+            let f = extract_top_level_fields(&txt, &["count", "last_step", "last_ts"]);
+            prev_cnt = f.get("count").and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            prev_step = f.get("last_step").and_then(|x| x.parse::<i64>().ok()).unwrap_or(-999);
+            prev_ts = f.get("last_ts").and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+        }
+        let step_near = step_idx > 0 && step_idx > prev_step && (step_idx - prev_step) <= 40;
+        let wall_near = prev_ts > 0 && (now_ts - prev_ts) <= 1800 && (step_idx == 0 || step_idx != prev_step);
+        if prev_cnt > 0 && (step_near || wall_near) {
+            cnt = prev_cnt + 1;
+        }
+        let body = format!("{{\"count\":{},\"last_step\":{},\"last_ts\":{}}}", cnt, step_idx, now_ts);
+        write_bytes_atomic(&sf, body.as_bytes());
+    }
+
+    let is_long_or_cron = dur_secs >= 120 || (!cron_expr.is_empty() && !is_daemon);
+    let spec = if dur_secs > 0 {
+        format!("DurationSeconds={}s", dur_secs)
+    } else if !cron_expr.is_empty() {
+        format!("CronExpression={}", cron_expr)
+    } else {
+        "schedule()".to_string()
+    };
+    let ctx_k = cur_ctx / 1000;
+    let waiter_hint = "Replace timer polling with a bash background completion waiter: `run_command(\"while kill -0 <PID> 2>/dev/null; do sleep 15; done; tail -n 40 <log>\", WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)` so you wake ONCE on completion with 0 polling turns. (Opt-out: WM_SCHEDULE_POLL_GUARD_OFF=1)";
+    if cur_ctx >= 50_000 && is_long_or_cron {
+        return Some(format!(
+            "[Schedule Anti-Poll Guard] Blocked schedule({}) at {}k ctx (>=120s timers / non-daemon crons evict the 180s KV cache and force full uncached re-prefill). {}",
+            spec, ctx_k, waiter_hint
+        ));
+    }
+    if cur_ctx >= 50_000 && cnt >= 2 {
+        return Some(format!(
+            "[Schedule Anti-Poll Guard] Blocked repeated schedule() poll #{} ({}) at {}k ctx. {}",
+            cnt, spec, ctx_k, waiter_hint
+        ));
+    }
+    if cnt >= 3 && is_long_or_cron {
+        return Some(format!(
+            "[Schedule Anti-Poll Guard] Blocked repeated schedule() poll #{} ({} >= 120s). {}",
+            cnt, spec, waiter_hint
+        ));
+    }
+    None
+}
+
+fn handle_schedule_rs(args: &HashMap<String, String>, conv_id: &str, step_idx: i64, cur_ctx: u64) {
+    let sdir = pretool_state_dir();
+    let _ = fs::create_dir_all(&sdir);
+    let now_ts = now_secs() as i64;
+    if let Some(reason) = evaluate_schedule_guard_in(&sdir, args, conv_id, step_idx, cur_ctx, now_ts) {
+        pretool_decision("deny", &reason);
+    } else {
+        pretool_allow();
+    }
+}
+
 #[allow(dead_code)]
 fn handle_swarm_and_subagent_rs(tool_name: &str, args: &HashMap<String, String>, transcript: &str) {
     if env::var("WM_SWARM_GUARD_OFF").ok().as_deref() == Some("1") {
@@ -5815,6 +6001,7 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
                 "edits", "Action", "TaskId", "token_budget", "limit",
                 "max_content_bytes", "markdown_only", "format",
                 "action", "fork", "model", "brief", "message", "Content", "content", "body", "TypeName", "Model",
+                "DurationSeconds", "CronExpression", "IsDaemon",
             ],
         )
     } else if !args_raw.is_empty() {
@@ -6014,6 +6201,10 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
     }
     if tool_name == "manage_task" {
         handle_manage_task_rs(&args, conv_id, step_idx);
+        return;
+    }
+    if tool_name == "schedule" {
+        handle_schedule_rs(&args, conv_id, step_idx, cur_ctx);
         return;
     }
     if matches!(
@@ -6582,6 +6773,51 @@ mod tests {
         assert_eq!(load_serial_streak_at(&path).streak, 2);
         update_serial_streak_in(&dir, conv, "mcp_whitemagic-agy-kit_fast_batch_search", "", 1014.0, 120.0);
         assert_eq!(load_serial_streak_at(&path).streak, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_schedule_anti_poll_guard_and_tracking() {
+        let dir = env::temp_dir().join(format!("wm_squeeze_sched_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut a_long = HashMap::new();
+        a_long.insert("DurationSeconds".to_string(), "300".to_string());
+        // >=120s at >=50k ctx -> blocked immediately
+        let r1 = evaluate_schedule_guard_in(&dir, &a_long, "sched-conv-1", 10, 52_000, 1000);
+        assert!(r1.as_deref().unwrap_or("").contains("[Schedule Anti-Poll Guard]"));
+
+        // Short <120s at >=50k ctx: 1st allowed, 2nd blocked
+        let mut a_short = HashMap::new();
+        a_short.insert("DurationSeconds".to_string(), "60".to_string());
+        assert!(evaluate_schedule_guard_in(&dir, &a_short, "sched-conv-2", 10, 60_000, 1000).is_none());
+        let r2 = evaluate_schedule_guard_in(&dir, &a_short, "sched-conv-2", 15, 62_000, 1060);
+        assert!(r2.as_deref().unwrap_or("").contains("repeated schedule() poll #2"));
+
+        // Standing IsDaemon=true cron job always allowed even at >=50k ctx
+        let mut a_daemon = HashMap::new();
+        a_daemon.insert("CronExpression".to_string(), "0 9 * * *".to_string());
+        a_daemon.insert("IsDaemon".to_string(), "true".to_string());
+        assert!(evaluate_schedule_guard_in(&dir, &a_daemon, "sched-conv-3", 20, 90_000, 1000).is_none());
+
+        // Non-daemon cron at >=50k ctx -> blocked
+        let mut a_cron = HashMap::new();
+        a_cron.insert("CronExpression".to_string(), "*/5 * * * *".to_string());
+        let r3 = evaluate_schedule_guard_in(&dir, &a_cron, "sched-conv-4", 20, 55_000, 1000);
+        assert!(r3.as_deref().unwrap_or("").contains("[Schedule Anti-Poll Guard]"));
+
+        // Tracked session detection via active_binding.json
+        let wf = dir.join("wf");
+        fs::create_dir_all(wf.join("my_track")).unwrap();
+        fs::write(
+            wf.join("my_track/active_binding.json"),
+            r#"{"track":"my_track","active_conv":"d5c8075a-1111-2222-3333-444444444444"}"#,
+        )
+        .unwrap();
+        assert!(is_session_tracked_in(&wf, "d5c8075a-1111-2222-3333-444444444444"));
+        assert!(!is_session_tracked_in(&wf, "untracked-9999"));
 
         let _ = fs::remove_dir_all(&dir);
     }

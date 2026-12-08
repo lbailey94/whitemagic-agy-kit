@@ -66,6 +66,40 @@ def _resolve_active_track() -> str:
     return best_track or "sangha_army_firecracker"
 
 
+def _is_session_tracked(conv_id: str) -> bool:
+    """Return True if conv_id is bound to an active waterfall track (auto-rollover eligible)."""
+    if os.environ.get("WM_VALVE_TRACK", "").strip():
+        return True
+    cid = str(conv_id or "").strip().lower()
+    if not cid:
+        return False
+    wf_root = Path(
+        os.environ.get("WM_WATERFALL_ROOT")
+        or os.environ.get("WM_WATERFALL_DIR")
+        or str(Path.home() / ".local" / "share" / "whitemagic" / "waterfall")
+    )
+    try:
+        if wf_root.is_dir():
+            for d in wf_root.iterdir():
+                if not d.is_dir():
+                    continue
+                ab = d / "active_binding.json"
+                if not ab.is_file():
+                    continue
+                try:
+                    abd = json.loads(ab.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(abd, dict):
+                        for k in ("active_conv", "conv_id"):
+                            val = str(abd.get(k) or "").strip().lower()
+                            if val and (val == cid or (len(val) >= 8 and cid.startswith(val)) or (len(cid) >= 8 and val.startswith(cid))):
+                                return True
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return False
+
+
 def _extract_cwd(payload: dict) -> str:
     cwd = str(payload.get("cwd") or "").strip()
     if cwd:
@@ -377,6 +411,7 @@ def main():
         if checkpoints > prev_epoch:
             state["warned_120k"] = False
             state["warned_200k"] = False
+            state["warned_pre200k"] = False
             state["warned_budget"] = False
             state["warned_rollover"] = False
             state["flip_count"] = 0
@@ -384,12 +419,15 @@ def main():
             state["last_regime"] = "nominal"
             state["pulsed_regimes"] = ""
             state["pulsed_rollover"] = False
+            state["pulsed_pre200k"] = False
         elif cur_ctx < reset_thresh:
             state["warned_120k"] = False
             state["warned_200k"] = False
+            state["warned_pre200k"] = False
             state["warned_rollover"] = False
             state["pulsed_regimes"] = ""
             state["pulsed_rollover"] = False
+            state["pulsed_pre200k"] = False
         state["epoch"] = max(prev_epoch, checkpoints)
 
         is_cli = "antigravity-cli" in tp
@@ -429,7 +467,7 @@ def main():
                 if is_neon:
                     alerts.append(
                         f"🔴 **Neon Rollover Target (~{cur_ctx / 1000:.0f}k tok · {hit_pct:.0f}% cache hit):** "
-                        f"Neon KV TTL decays fast past 120k. Run `/compact` or `wm-handoff` → fresh chat now.{crystal_short}"
+                        f"Neon KV TTL decays fast past 135k. Run `/compact` or `wm-handoff` → fresh chat now.{crystal_short}"
                     )
                 else:
                     alerts.append(
@@ -442,14 +480,31 @@ def main():
                 if is_neon:
                     alerts.append(
                         f"🟡 **Neon Context Watch (~{cur_ctx / 1000:.0f}k tok · {hit_pct:.0f}% cache hit):** "
-                        f"Approaching 120k Neon rollover target. Keep turns <30s TTL or prepare `wm-handoff`.{crystal_short}"
+                        f"Approaching 135k Neon rollover target. Keep turns <60s TTL or prepare `wm-handoff`.{crystal_short}"
                     )
                 else:
                     alerts.append(
                         f"🟡 **Context Watch (~{cur_ctx / 1000:.0f}k tok · {hit_pct:.0f}% cache hit):** "
-                        f"Hydrogen 105k ceiling — hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.{crystal_short}"
+                        f"Hydrogen 170k ceiling — hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.{crystal_short}"
                     )
                 state["warned_120k"] = True
+
+            pre200k_thresh = 190_000 if is_neon else 195_000
+            if cur_ctx >= pre200k_thresh and not state.get("warned_pre200k"):
+                tracked = _is_session_tracked(conv_id)
+                model_tag = "Neon" if is_neon else "Hydrogen"
+                stage_tag = "CROSSED 200K" if cur_ctx >= 200_000 else "PRE-200K"
+                if not tracked:
+                    alerts.append(
+                        f"🚨 **Pre-200k 2× Billing Cliff ({stage_tag} ~{cur_ctx / 1000:.0f}k/200k · {model_tag} · UNTRACKED):** "
+                        f"Auto-rollover is inactive on untracked sessions — run `/compact` or `wm-handoff` → fresh chat NOW before 2× billing!{crystal_short}"
+                    )
+                else:
+                    alerts.append(
+                        f"🚨 **Pre-200k 2× Billing Cliff ({stage_tag} ~{cur_ctx / 1000:.0f}k/200k · {model_tag}):** "
+                        f"Finish current step and stop cleanly before crossing 200k 2× billing.{crystal_short}"
+                    )
+                state["warned_pre200k"] = True
 
             last_cold_inv = int(state.get("last_cold_inv", -99))
             if (
@@ -566,12 +621,21 @@ def main():
         ai_pulse = ""
         need_regime_pulse = pulse_eligible and regime != prev_regime and regime not in pulsed_set
         need_rollover_pulse = rollover_ready and not state.get("pulsed_rollover")
-        if pulse_env != "0" and (need_regime_pulse or need_rollover_pulse):
+        pre200k_thresh = 190_000 if is_neon else 195_000
+        need_pre200k_pulse = (
+            cur_ctx >= pre200k_thresh
+            and not state.get("pulsed_pre200k")
+            and not _is_session_tracked(conv_id)
+        )
+        if pulse_env != "0" and (need_regime_pulse or need_rollover_pulse or need_pre200k_pulse):
             ctx_k = (cur_ctx + 500) // 1000
             hit_i = int(hit_pct + 0.5)
             ai_pulse = (
                 f"[lakshmi:{regime} ctx={ctx_k}k hit={hit_i}% ttl={ttl_rem}s action={recommended_action}]"
             )
+            if need_pre200k_pulse:
+                ai_pulse += f" [PRE-200K UNTRACKED {ctx_k}k/200k: auto-rollover inactive; run /compact or open fresh chat before 2x billing]"
+                state["pulsed_pre200k"] = True
             if rollover_ready and rollover_cmd:
                 ai_pulse += f" self-rollover: {rollover_cmd}"
                 state["pulsed_rollover"] = True

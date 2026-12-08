@@ -1955,6 +1955,88 @@ def handle_manage_task(args, payload):
     return {"decision": "allow"}
 
 
+def handle_schedule(args, payload):
+    """Anti-poll guard for schedule(): block cache-evicting timers (>=120s) or repeated polls at >=50k ctx."""
+    if os.environ.get("WM_SCHEDULE_POLL_GUARD_OFF") == "1" or os.environ.get("WM_POLL_GUARD_OFF") == "1":
+        return {"decision": "allow"}
+    dur_secs = _to_int(args.get("DurationSeconds")) or 0
+    cron_expr = str(args.get("CronExpression") or "").strip()
+    raw_daemon = args.get("IsDaemon")
+    is_daemon = (raw_daemon is True) or (str(raw_daemon or "").strip().lower() == "true")
+    # Legitimate standing user automations (IsDaemon=true cron jobs) are never polling loops.
+    if is_daemon and cron_expr:
+        return {"decision": "allow"}
+
+    conv_id = str(payload.get("conversationId") or payload.get("session_id") or "")
+    step_idx = int(payload.get("stepIdx") or 0)
+    _, cur_ctx, _, _ = _resolve_lakshmi_context(payload)
+    if cur_ctx == 0:
+        cur_ctx = latest_ctx_tokens(str(payload.get("transcriptPath") or ""))
+
+    import time
+
+    cnt = 1
+    now_ts = int(time.time())
+    if conv_id:
+        try:
+            state_dir = _state_dir()
+            os.makedirs(state_dir, exist_ok=True)
+            sf = os.path.join(state_dir, f"schedule_poll_{_san_conv_id(conv_id)}.json")
+            st = {}
+            if os.path.isfile(sf):
+                try:
+                    with open(sf, "r", encoding="utf-8") as fh:
+                        st = json.loads(fh.read() or "{}")
+                except Exception:
+                    st = {}
+            prev_cnt = int(st.get("count") or 0)
+            prev_step = int(st.get("last_step", -999))
+            prev_ts = int(st.get("last_ts") or 0)
+            step_near = step_idx > 0 and step_idx > prev_step and (step_idx - prev_step) <= 40
+            wall_near = prev_ts > 0 and (now_ts - prev_ts) <= 1800 and (step_idx == 0 or step_idx != prev_step)
+            if prev_cnt > 0 and (step_near or wall_near):
+                cnt = prev_cnt + 1
+            _write_json_atomic(sf, {"count": cnt, "last_step": step_idx, "last_ts": now_ts})
+        except Exception:
+            pass
+
+    is_long_or_cron = (dur_secs >= 120) or (bool(cron_expr) and not is_daemon)
+    spec = f"DurationSeconds={dur_secs}s" if dur_secs > 0 else (f"CronExpression={cron_expr}" if cron_expr else "schedule()")
+    ctx_k = cur_ctx // 1000
+    waiter_hint = (
+        'Replace timer polling with a bash background completion waiter: '
+        '`run_command("while kill -0 <PID> 2>/dev/null; do sleep 15; done; tail -n 40 <log>", '
+        'WaitMsBeforeAsync=500, NotificationTimeoutSeconds=1800)` so you wake ONCE on completion '
+        'with 0 polling turns. (Opt-out: WM_SCHEDULE_POLL_GUARD_OFF=1)'
+    )
+    if cur_ctx >= 50_000 and is_long_or_cron:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[Schedule Anti-Poll Guard] Blocked schedule({spec}) at {ctx_k}k ctx "
+                f"(>=120s timers / non-daemon crons evict the 180s KV cache and force full uncached re-prefill). "
+                f"{waiter_hint}"
+            ),
+        }
+    if cur_ctx >= 50_000 and cnt >= 2:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[Schedule Anti-Poll Guard] Blocked repeated schedule() poll #{cnt} ({spec}) at {ctx_k}k ctx. "
+                f"{waiter_hint}"
+            ),
+        }
+    if cnt >= 3 and is_long_or_cron:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[Schedule Anti-Poll Guard] Blocked repeated schedule() poll #{cnt} ({spec} >= 120s). "
+                f"{waiter_hint}"
+            ),
+        }
+    return {"decision": "allow"}
+
+
 SAFE_ENV_SUFFIXES = {"example", "sample", "template", "dist", "schema"}
 
 
@@ -3337,9 +3419,12 @@ def main():
         emit(handle_read_file(args, payload))
         return
 
-    # 3b. manage_task(status) anti-poll loop breaker
+    # 3b. manage_task(status) & schedule() anti-poll loop breakers
     if tool_name == "manage_task":
         emit(handle_manage_task(args, payload))
+        return
+    if tool_name == "schedule":
+        emit(handle_schedule(args, payload))
         return
 
     # 3c. Orchestrator & /swarm guardrails

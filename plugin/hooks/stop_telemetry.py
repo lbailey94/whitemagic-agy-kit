@@ -1396,6 +1396,30 @@ def main():
                 _emit_swarm_stop_beacon(payload, stats, now)
             except Exception:
                 pass
+            pre200k_thresh = 190_000 if is_neon else 195_000
+            is_untracked = isinstance(valve, dict) and (
+                valve.get("reason") == "untracked_session"
+                or (not valve.get("track") and valve.get("reason") != "disabled")
+            )
+            if is_untracked and last_ctx >= pre200k_thresh:
+                model_tag = "Neon" if is_neon else "Hydrogen"
+                stage_tag = "CROSSED 200K" if last_ctx >= 200_000 else "PRE-200K"
+                cid8 = str(payload.get("conversationId") or "")[:8]
+                _valve_log(f"UNTRACKED_PRE200K_ALERT ctx={last_ctx} cid8={cid8} model={model_tag.lower()}")
+                sys.stdout.write(
+                    json.dumps(
+                        {
+                            "decision": "allow",
+                            "systemMessage": (
+                                f"🚨 Pre-200k 2× Billing Cliff ({stage_tag} ~{last_ctx / 1000:.0f}k/200k · {model_tag} · UNTRACKED): "
+                                "Auto-rollover is inactive on untracked sessions — run `/compact` or `wm-handoff` → fresh chat NOW before 2× billing!"
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                sys.stdout.flush()
+                return
     except Exception:
         pass
     sys.stdout.write(json.dumps({"decision": "allow"}))

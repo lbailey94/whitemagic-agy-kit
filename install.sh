@@ -254,7 +254,7 @@ hooks = {
         "enabled": True,
         "PreToolUse": [
             {
-                "matcher": "run_command|read_file|write_file|edit_file|manage_task|swarm|post_message|invoke_subagent|mcp_whitemagic-agy-kit_fast_run_checks|mcp_whitemagic-agy-kit_fast_apply_edits|mcp_agy-fast_fast_run_checks|mcp_agy-fast_fast_apply_edits|mcp_whitemagic_session_continuity|mcp_whitemagic_memory_recall|mcp_whitemagic_whitemagic_gen3_session_continuity|mcp_whitemagic_whitemagic_gen3_memory_recall|mcp_wm-research-engine_research_hunt|mcp_firecrawl_firecrawl_scrape",
+                "matcher": "run_command|read_file|write_file|edit_file|manage_task|schedule|swarm|post_message|invoke_subagent|mcp_whitemagic-agy-kit_fast_run_checks|mcp_whitemagic-agy-kit_fast_apply_edits|mcp_agy-fast_fast_run_checks|mcp_agy-fast_fast_apply_edits|mcp_whitemagic_session_continuity|mcp_whitemagic_memory_recall|mcp_whitemagic_whitemagic_gen3_session_continuity|mcp_whitemagic_whitemagic_gen3_memory_recall|mcp_wm-research-engine_research_hunt|mcp_firecrawl_firecrawl_scrape",
                 "hooks": [
                     {
                         "type": "command",
@@ -670,10 +670,10 @@ if wm3:
 grok_mcp = shutil.which("wm-grok-mcp") or (str(home / ".local" / "bin" / "wm-grok-mcp") if (home / ".local" / "bin" / "wm-grok-mcp").exists() else None)
 ca_bin = shutil.which("cursor-agent") or (str(home / ".local" / "bin" / "cursor-agent") if (home / ".local" / "bin" / "cursor-agent").exists() else None)
 if grok_mcp and ca_bin:
+    # Turn-0 trim (Dec 8): keep grok_dispatch lazy-loaded (~709 tok saved per Turn-1; CLI wm-grok-fleet preferred)
     servers["grok"] = {
         "command": str(grok_mcp),
         "args": [],
-        "tools": {"grok_dispatch": {"eager": True}},
     }
     changed = True
 
