@@ -1,6 +1,6 @@
 ---
 name: browser-cua-routing
-description: CUA-first 3-tier browser routing hierarchy (Firecrawl/extract -> CUA delta+batch/@e1 -> fresh-subagent vision/webview) to avoid +7-12k tok/step screenshot bloat and ~50x browser turn latency.
+description: CUA-first 3-tier browser routing & Interactive-Auth IDE Browser Fast-Path for Cloudflare/2FA domains, single-pass DOM editability checks, and UI Crystals.
 ---
 
 # Browser CUA-First Routing (`browser-cua-routing`)
@@ -17,7 +17,7 @@ Route every web/browser task to the **lowest tier that solves it**. Serial scree
   - `wm-page-to-spec <url|file> [--edict]` -> generates `specs/<slug>.md` (+ optional `edict.yaml` stub) at **0 LLM tokens**.
 
 ### Tier 1 — Adaptive Delta + Batched DOM (~50x faster than screenshots)
-- **Use for:** interactive web apps, forms, dashboards, tables, SPA navigation, and authenticated flows.
+- **Use for:** interactive web apps, forms, dashboards, tables, SPA navigation, and non-Cloudflare authenticated flows.
 - **Tools:**
   - Observe compactly: `cua_dispatch(action="observe", mode="delta")` (`<1.5 KB` diff) instead of full DOM dumps or screenshots.
   - Batch DOM actions in one call via Shadow-DOM `@e1` refs:
@@ -29,6 +29,22 @@ Route every web/browser task to the **lowest tier that solves it**. Serial scree
 - **Use for:** Canvas, WebGL, pixel-layout QA, charts, or non-DOM visual verification only.
 - **Tools:** `cua_dispatch(action="vision", op="analyze"|"ocr")` or `webview_browser`.
 - **Hard Guardrail:** **NEVER** invoke `webview_browser` inside a `>120k` Neon parent, `>=180k` context, or Lakshmi `stressed`/`critical` regime (`PreToolUse` Lakshmi Browser Guard denies it). Delegate Tier-2 visual inspection to a fresh `<60k` subagent returning text-only findings + coordinates.
+
+## Interactive-Auth IDE Browser Fast-Path (Cloudflare / 2FA / Passkey Domains)
+- **Step-1 Fast-Path Domains:** `hackerone.com`, `zerodayinitiative.com` (`zdi`), `npmjs.com`, `mzl.la` (and any Cloudflare Turnstile / WebAuthn / passkey / 2FA portal).
+  - In **interactive IDE sessions**, route these domains **straight to `invoke_subagent(TypeName="browser", Model="flash")` on Step 1** instead of burning Tier-0/Tier-1 CUA turns hitting Cloudflare or login walls (still never bypass auth, 2FA, or CAPTCHAs — pause cleanly for operator sign-in whenever unauthenticated).
+  - In **headless / CLI / `wm-sangha-dispatch` sessions**, `HUB_WINDOW_REQUIRED` still applies: do not invoke `browser`/`webview_browser`; hand off interactively to the IDE session or use read-only API clients (e.g., `h1_api_client.py`).
+- **Single-Pass DOM Extraction + Field-Editability Pre-Check (Before Drafting Replies):**
+  - Before drafting any portal reply or NMI clearance, inspect the target page in a **single DOM pass** to extract:
+    1. Current ticket/report state (`New`, `Needs more info`, `Triaged`, etc.) and latest activity/comment IDs.
+    2. Every structured/sidebar field's **actual editability** (`disabled`, `readonly`, missing edit trigger, or reporter-locked `Custom data` notice such as HackerOne `Affected URL` / `Affected Version(s)` locking post-submission).
+  - Tailor the staged draft immediately to what is editable (e.g., inline comment fallback when sidebar `Custom data` is locked post-submission, or updating editable fields first before posting).
+
+## Publishing & 2FA Resilience Checklist (Zero Secrets Stored)
+- **npm `whitemagic-mcp` Trusted Publishing Target:** Track migration to **npm OIDC Trusted Publishing** (GitHub Actions `id-token: write` + `npm publish --provenance`) as soon as npm Support resolves the passkey softlock.
+- **Zero-Secret Rule:** Store **zero** tokens, passwords, recovery codes, or passkey artifacts in repos, skills, ledgers, or logs.
+- **2FA Factor Redundancy (Operator Action):** Maintain at least two independent 2FA factors per critical registry/portal (primary hardware/platform passkey + separate backup FIDO2 key or TOTP/recovery codes in the operator's password manager) before removing legacy factors.
+- **Pre-Publish Preflight:** Before triggering any release or portal submission, confirm active 2FA/passkey health, verify `presubmit_validator.py` (for disclosures), and keep all red-lane external publishes gated on explicit operator approval.
 
 ## High-Context Discipline
 - Never burn a solo `update_steps` turn at `>=100k` context; always batch `update_steps` in parallel with work tools (`read_file`, `apply_edits`, `run_checks`, `cua_dispatch`).
