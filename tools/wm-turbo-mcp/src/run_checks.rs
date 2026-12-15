@@ -1,10 +1,10 @@
 use crate::squeeze::try_run_with_wm_squeeze;
 use crate::util::{
     CorruptedItem, DEFAULT_INLINE_MAX_BYTES, ExecResult, MCP_CALL_BUDGET_SEC, ParsedArray,
-    append_lakshmi_trailer, clamp_int, describe_value_type, fit_sections_to_byte_budget,
-    format_compact_command_output, format_corrupted_array_error, normalize_terminal_output,
-    parse_maybe_json_array, resolve_path, run_shell_command, truncate_with_byte_notice,
-    truncate_with_notice,
+    SandboxKind, append_lakshmi_trailer, clamp_int, describe_value_type, find_sandbox_runner,
+    fit_sections_to_byte_budget, format_compact_command_output, format_corrupted_array_error,
+    normalize_terminal_output, parse_maybe_json_array, resolve_path, run_shell_command,
+    run_shell_command_confined, truncate_with_byte_notice, truncate_with_notice,
 };
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -144,6 +144,27 @@ pub fn run_checks(args: &Map<String, Value>) -> (String, bool) {
         "compact"
     };
     let no_squeeze = args.get("noSqueeze").and_then(|v| v.as_bool()).unwrap_or(false);
+    let confined = match args.get("confined") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(other) => {
+            return (
+                format!(
+                    "Error: 'confined' must be a boolean (received {}).",
+                    describe_value_type(Some(other))
+                ),
+                true,
+            );
+        }
+    };
+    let sandbox_cfg: Option<(PathBuf, SandboxKind)> = if confined {
+        match find_sandbox_runner() {
+            Ok(cfg) => Some(cfg),
+            Err(err_msg) => return (err_msg, true),
+        }
+    } else {
+        None
+    };
     let max_chars = clamp_int(
         args.get("maxChars"),
         500,
@@ -269,6 +290,14 @@ pub fn run_checks(args: &Map<String, Value>) -> (String, bool) {
                             duration_ms: 0,
                             error: None,
                         }
+                    } else if let Some((ref sb_bin, sb_kind)) = sandbox_cfg {
+                        run_shell_command_confined(
+                            &spec.command,
+                            &spec.cwd,
+                            eff_to,
+                            sb_bin,
+                            sb_kind,
+                        )
                     } else if output_mode == "compact" && !no_squeeze {
                         if let Some(sq) =
                             try_run_with_wm_squeeze(&spec.command, &spec.cwd, eff_to, max_chars.min(4000))
@@ -478,5 +507,44 @@ mod tests {
         assert!(text.contains("1/2 passed, 1 failed"), "text={text}");
         assert!(text.contains("done"), "text={text}");
         assert!(text.contains("unredirected `setsid`"), "text={text}");
+    }
+
+    #[test]
+    fn test_run_checks_confined_invalid_type_and_fail_closed_missing_binary() {
+        let mut bad_type = Map::new();
+        bad_type.insert("confined".into(), json!("yes"));
+        bad_type.insert("commands".into(), json!(["echo ok"]));
+        let (msg, is_err) = run_checks(&bad_type);
+        assert!(is_err, "msg={msg}");
+        assert!(msg.contains("boolean"), "msg={msg}");
+
+        // Fail closed when WM_SANDBOX_BIN points to a missing binary.
+        let prev = env::var_os("WM_SANDBOX_BIN");
+        unsafe {
+            env::set_var("WM_SANDBOX_BIN", "/nonexistent/wm-sandbox-missing-bin");
+        }
+        let mut args = Map::new();
+        args.insert("confined".into(), json!(true));
+        args.insert("commands".into(), json!(["echo should_not_run"]));
+        let (err_text, is_err2) = run_checks(&args);
+        unsafe {
+            match prev {
+                Some(v) => env::set_var("WM_SANDBOX_BIN", v),
+                None => env::remove_var("WM_SANDBOX_BIN"),
+            }
+        }
+        assert!(is_err2, "err_text={err_text}");
+        assert!(err_text.contains("fail-closed"), "err_text={err_text}");
+    }
+
+    #[test]
+    fn test_confined_schema_exposed() {
+        let defs = crate::protocol::tool_definitions("array");
+        let rc = defs
+            .into_iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("run_checks"))
+            .expect("run_checks tool def");
+        let confined_prop = rc["inputSchema"]["properties"]["confined"].clone();
+        assert_eq!(confined_prop["type"], json!("boolean"));
     }
 }

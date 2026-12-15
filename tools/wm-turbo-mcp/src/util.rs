@@ -1059,20 +1059,113 @@ pub fn exec_binary(
     }
 }
 
-pub fn run_shell_command(command: &str, cwd: &Path, timeout_ms: u64) -> ExecResult {
-    let shell = env::var("SHELL")
-        .ok()
-        .filter(|s| Path::new(s).is_file())
-        .unwrap_or_else(|| "/bin/sh".to_string());
-    // Prefer /bin/sh or bash -c for clean non-interactive execution
-    let bin = if Path::new("/bin/bash").is_file() {
-        "/bin/bash"
+pub fn shell_binary() -> String {
+    if Path::new("/bin/bash").is_file() {
+        "/bin/bash".to_string()
     } else {
-        &shell
+        env::var("SHELL")
+            .ok()
+            .filter(|s| Path::new(s).is_file())
+            .unwrap_or_else(|| "/bin/sh".to_string())
+    }
+}
+
+pub fn run_shell_command(command: &str, cwd: &Path, timeout_ms: u64) -> ExecResult {
+    let bin = shell_binary();
+    exec_binary(
+        &bin,
+        &["-c".to_string(), command.to_string()],
+        cwd,
+        timeout_ms,
+        512 * 1024,
+        None,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxKind {
+    WmSandbox,
+    MandalaSandbox,
+}
+
+pub fn find_sandbox_runner() -> Result<(PathBuf, SandboxKind), String> {
+    if let Ok(explicit) = env::var("WM_SANDBOX_BIN") {
+        let trimmed = explicit.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "Error: confined=true requires a valid sandbox binary, but WM_SANDBOX_BIN is empty (fail-closed)."
+                    .into(),
+            );
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_file() {
+            if let Ok(m) = fs::metadata(&p) {
+                if m.permissions().mode() & 0o111 != 0 {
+                    let is_mandala = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.contains("mandala"))
+                        .unwrap_or(false);
+                    let kind = if is_mandala {
+                        SandboxKind::MandalaSandbox
+                    } else {
+                        SandboxKind::WmSandbox
+                    };
+                    return Ok((p, kind));
+                }
+            }
+        }
+        return Err(format!(
+            "Error: confined=true requires an executable sandbox binary, but WM_SANDBOX_BIN='{}' is missing or not executable (fail-closed).",
+            p.display()
+        ));
+    }
+    if let Some(p) = find_executable("wm-sandbox", None) {
+        return Ok((p, SandboxKind::WmSandbox));
+    }
+    if let Some(p) = find_executable("mandala-sandbox", None) {
+        return Ok((p, SandboxKind::MandalaSandbox));
+    }
+    Err(
+        "Error: confined=true requested, but neither 'wm-sandbox' nor 'mandala-sandbox' executable was found (fail-closed)."
+            .into(),
+    )
+}
+
+pub fn run_shell_command_confined(
+    command: &str,
+    cwd: &Path,
+    timeout_ms: u64,
+    sandbox_bin: &Path,
+    kind: SandboxKind,
+) -> ExecResult {
+    let sh = shell_binary();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let args = match kind {
+        SandboxKind::WmSandbox => vec![
+            "--rw".to_string(),
+            cwd_str,
+            "--".to_string(),
+            sh,
+            "-c".to_string(),
+            command.to_string(),
+        ],
+        SandboxKind::MandalaSandbox => {
+            let wrapped_cmd = format!("cd /workspace && {command}");
+            let envelope = serde_json::json!({
+                "schema": "wm-sandbox-exec-v1",
+                "program": sh,
+                "args": ["-c", wrapped_cmd],
+                "net": false,
+                "workspace": cwd_str,
+                "rw": true,
+            });
+            vec!["--exec".to_string(), envelope.to_string()]
+        }
     };
     exec_binary(
-        bin,
-        &["-c".to_string(), command.to_string()],
+        &sandbox_bin.to_string_lossy(),
+        &args,
         cwd,
         timeout_ms,
         512 * 1024,
