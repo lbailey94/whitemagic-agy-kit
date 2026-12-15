@@ -192,12 +192,20 @@ fn emit_ganying_best_effort(topic: &str, sutra: &str, msg: &str, cpr: &str) {
     if !cpr.is_empty() {
         cmd.args(["--cpr", cpr]);
     }
-    // Fire-and-forget non-blocking spawn so Gan Ying v2 never adds latency to army ticks.
-    let _ = cmd
+    // Reap child in a detached thread so Gan Ying v2 never blocks army ticks
+    // and never leaks [wm-ganying-emit] <defunct> zombie processes.
+    if let Ok(mut child) = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+    {
+        let _ = std::thread::Builder::new()
+            .name("ganying-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 fn emit_army_beacon(mission_id: &str, state: &str, tier: &str, wall_ms: u64, detail: &str) {
@@ -623,24 +631,65 @@ fn pool_remaining(quota: &Value, pool: &str) -> Option<f64> {
         .as_f64()
 }
 
+pub(crate) fn no_grok_enabled() -> bool {
+    env::var("NO_GROK")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+fn is_grok_tier_token(tok: &str) -> bool {
+    matches!(
+        tok.trim().to_ascii_lowercase().as_str(),
+        "tier2-grok" | "grok" | "cursor"
+    )
+}
+
+fn strip_grok_from_csv(csv: &str, fallback: &str) -> String {
+    let kept: Vec<&str> = csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_grok_tier_token(s))
+        .collect();
+    if kept.is_empty() {
+        fallback.to_string()
+    } else {
+        kept.join(",")
+    }
+}
+
 /// Pure arbitrage policy: given the tier chosen by merit routing, decide whether to shift away
-/// from gemini-4-hydrogen-* when gemini-4 is under the floor. Never selects grok-4.7-high.
+/// from gemini-4-hydrogen-* when gemini-4 is under the floor. Never selects grok-4.7-high or Claude.
 /// Returns (record, shifted_tier_override).
 fn quota_arbitrage_decision(
     primary_tier: &str,
     quota: Option<&Value>,
     floor: f64,
 ) -> (Value, Option<&'static str>) {
+    quota_arbitrage_decision_with_no_grok(primary_tier, quota, floor, no_grok_enabled())
+}
+
+fn quota_arbitrage_decision_with_no_grok(
+    primary_tier: &str,
+    quota: Option<&Value>,
+    floor: f64,
+    no_grok: bool,
+) -> (Value, Option<&'static str>) {
     let Some(q) = quota else {
         return (Value::Null, None);
     };
     let gemini = pool_remaining(q, "gemini-4");
-    let sonnet = pool_remaining(q, "claude-sonnet-5-5");
     let grok = pool_remaining(q, "grok-4.7-medium");
     let low = gemini.map(|g| g < floor).unwrap_or(false);
     let applies = primary_tier == "tier2-hydrogen";
     let default_model = match primary_tier {
-        "tier2-grok" => "grok-4.7-medium",
+        "tier2-grok" => {
+            if no_grok {
+                "gemini-4-hydrogen-high"
+            } else {
+                "grok-4.7-medium"
+            }
+        }
         "tier1-local" => "local-shell",
         "tier0-tricameral" => "huginn-s0",
         "tier3-neon" => "gemini-4-neon-high",
@@ -648,25 +697,39 @@ fn quota_arbitrage_decision(
     };
     let (model, shift): (&str, Option<&'static str>) = if !(low && applies) {
         (default_model, None)
-    } else if sonnet.map(|s| s >= 20.0).unwrap_or(false) {
-        // wm-fleet has no native claude tier: route through tier2-grok slot, advisory model recorded.
-        ("claude-sonnet-5-5-high", Some("tier2-grok"))
-    } else if grok.map(|g| g > 0.0).unwrap_or(true) {
+    } else if !no_grok && grok.map(|g| g > 0.0).unwrap_or(true) {
         ("grok-4.7-medium", Some("tier2-grok"))
+    } else if no_grok {
+        ("local-shell", Some("tier1-local"))
     } else {
         ("gemini-4-hydrogen-medium", None)
+    };
+    let avoided = if no_grok {
+        json!(["grok-4.7-high", "grok-4.7-medium"])
+    } else {
+        json!(["grok-4.7-high"])
     };
     let rec = json!({
         "schema": "wm-quota-arbitrage/1.0",
         "gemini_remaining_pct": gemini,
-        "claude_sonnet_remaining_pct": sonnet,
-        "grok_medium_remaining_pct": grok,
+        "grok_medium_remaining_pct": if no_grok { Value::Null } else { json!(grok) },
+        "no_grok": no_grok,
         "gemini_floor_pct": floor,
         "from_tier": primary_tier,
         "shifted": shift.is_some(),
         "recommended_model": model,
-        "avoided_models": ["grok-4.7-high"],
-        "reason": if shift.is_some() { "gemini-4 below floor" } else if low { "gemini-4 below floor; no healthy alternative or tier not hydrogen" } else { "gemini-4 at/above floor" },
+        "avoided_models": avoided,
+        "reason": if shift.is_some() {
+            if no_grok {
+                "gemini-4 below floor; NO_GROK=1 shifted to tier1-local"
+            } else {
+                "gemini-4 below floor"
+            }
+        } else if low {
+            "gemini-4 below floor; no healthy alternative or tier not hydrogen"
+        } else {
+            "gemini-4 at/above floor"
+        },
     });
     (rec, shift)
 }
@@ -684,6 +747,14 @@ fn shift_escalate_csv(csv: &str, lead: &str) -> String {
 }
 
 fn choose_dispatch_plan(edict: &Value, vitals: &crate::VitalsSnapshot) -> DispatchPlan {
+    choose_dispatch_plan_with_no_grok(edict, vitals, no_grok_enabled())
+}
+
+fn choose_dispatch_plan_with_no_grok(
+    edict: &Value,
+    vitals: &crate::VitalsSnapshot,
+    no_grok: bool,
+) -> DispatchPlan {
     let mode = edict
         .get("mode")
         .and_then(|v| v.as_str())
@@ -705,6 +776,7 @@ fn choose_dispatch_plan(edict: &Value, vitals: &crate::VitalsSnapshot) -> Dispat
         .and_then(|v| v.as_str())
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    let strip_grok = no_grok || has_runner;
 
     let (tri_h, tri_m, _) = crate::probe_tricameral_socks();
     let tri_live = tri_h || tri_m;
@@ -727,10 +799,23 @@ fn choose_dispatch_plan(edict: &Value, vitals: &crate::VitalsSnapshot) -> Dispat
     )
     .ok();
 
-    let primary_tier = decision
+    let mut primary_tier = decision
         .as_ref()
         .map(|d| d.selected_tier.as_str().to_string())
-        .unwrap_or_else(|| "tier2-grok".into());
+        .unwrap_or_else(|| {
+            if has_runner {
+                "tier1-local".into()
+            } else if no_grok {
+                "tier2-hydrogen".into()
+            } else {
+                "tier2-grok".into()
+            }
+        });
+    if has_runner && (pref.eq_ignore_ascii_case("auto") || pref.trim().is_empty() || primary_tier == "tier2-grok") {
+        primary_tier = "tier1-local".into();
+    } else if no_grok && primary_tier == "tier2-grok" {
+        primary_tier = "tier2-hydrogen".into();
+    }
     let merit_note = decision
         .as_ref()
         .map(|d| format!("qin={}({:.3})", d.qin_rank, d.merit_score))
@@ -742,22 +827,53 @@ fn choose_dispatch_plan(edict: &Value, vitals: &crate::VitalsSnapshot) -> Dispat
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let has_explicit_escalate = explicit_escalate.is_some();
-    let escalate_csv = explicit_escalate.unwrap_or_else(|| {
+    let default_escalate = if strip_grok {
         if primary_tier == "tier1-local" {
-            "tier1-local,tier2-grok,tier2-hydrogen".into()
-        } else if primary_tier == "tier2-hydrogen" {
-            "tier2-hydrogen,tier2-grok".into()
+            "tier1-local,tier2-hydrogen"
         } else {
-            "tier2-grok,tier2-hydrogen".into()
+            "tier2-hydrogen,tier1-local"
         }
-    });
+    } else if primary_tier == "tier1-local" {
+        "tier1-local,tier2-grok,tier2-hydrogen"
+    } else if primary_tier == "tier2-hydrogen" {
+        "tier2-hydrogen,tier2-grok"
+    } else {
+        "tier2-grok,tier2-hydrogen"
+    };
+    let escalate_csv = match explicit_escalate {
+        Some(csv) if strip_grok => strip_grok_from_csv(&csv, default_escalate),
+        Some(csv) => csv,
+        None => default_escalate.to_string(),
+    };
 
+    let default_duel = if strip_grok {
+        "tier2-hydrogen,tier1-local"
+    } else {
+        "tier2-grok,tier2-hydrogen"
+    };
     let duel_clones_csv = edict
         .get("duel_clones")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "tier2-grok,tier2-hydrogen".into());
+        .map(|csv| {
+            if strip_grok {
+                let had_multi = csv.contains(',');
+                let stripped = strip_grok_from_csv(&csv, default_duel);
+                if had_multi && !stripped.contains(',') {
+                    if stripped == "tier1-local" {
+                        "tier1-local,tier2-hydrogen".into()
+                    } else {
+                        format!("{stripped},tier1-local")
+                    }
+                } else {
+                    stripped
+                }
+            } else {
+                csv
+            }
+        })
+        .unwrap_or_else(|| default_duel.to_string());
 
     let strategy = match mode.as_str() {
         "scouts" => "scouts".into(),
@@ -773,11 +889,14 @@ fn choose_dispatch_plan(edict: &Value, vitals: &crate::VitalsSnapshot) -> Dispat
     };
 
     let quota = read_quota_telemetry(&quota_telemetry_path());
-    let (mut quota_arbitrage, shift) =
-        quota_arbitrage_decision(&primary_tier, quota.as_ref(), gemini_quota_floor());
-    let mut primary_tier = primary_tier;
+    let (mut quota_arbitrage, shift) = quota_arbitrage_decision_with_no_grok(
+        &primary_tier,
+        quota.as_ref(),
+        gemini_quota_floor(),
+        no_grok,
+    );
     let mut escalate_csv = escalate_csv;
-    if strategy != "scouts" {
+    if strategy != "scouts" && !has_runner {
         if let Some(lead) = shift {
             primary_tier = lead.to_string();
             if !has_explicit_escalate {
@@ -1256,7 +1375,11 @@ fn execute_one_tick(
     // Step 1: Recon first (28ms $0 scouts!)
     let t0 = Instant::now();
     let recon_map = paths.state_dir.join(format!("army_recon_{eid}.md"));
-    let exe_bin = env::current_exe().unwrap_or_else(|_| PathBuf::from("wm-fleet"));
+    let exe_bin = env::current_exe()
+        .ok()
+        .filter(|p| p.is_file() && !p.to_string_lossy().ends_with(" (deleted)"))
+        .or_else(|| crate::find_exec("wm-fleet"))
+        .unwrap_or_else(|| PathBuf::from("wm-fleet"));
     let _ = Command::new(&exe_bin)
         .args([
             "scouts",
@@ -2498,30 +2621,117 @@ mod tests {
     }
 
     #[test]
-    fn test_quota_arbitrage_policy() {
-        let q = |g: f64, s: f64, gr: f64| {
-            json!({"pools": {"gemini-4": {"remaining_pct": g}, "claude-sonnet-5-5": {"remaining_pct": s}, "grok-4.7-medium": {"remaining_pct": gr}}})
+    fn test_quota_arbitrage_policy_zero_claude_and_no_grok() {
+        let q = |g: f64, gr: f64| {
+            json!({"pools": {"gemini-4": {"remaining_pct": g}, "grok-4.7-medium": {"remaining_pct": gr}}})
         };
-        let (rec, sh) = quota_arbitrage_decision("tier2-hydrogen", Some(&q(50.0, 100.0, 100.0)), 25.0);
+        let (rec, sh) = quota_arbitrage_decision_with_no_grok("tier2-hydrogen", Some(&q(50.0, 100.0)), 25.0, true);
         assert!(sh.is_none());
         assert_eq!(rec["recommended_model"], "gemini-4-hydrogen-high");
-        let (rec, sh) = quota_arbitrage_decision("tier2-hydrogen", Some(&q(20.0, 100.0, 100.0)), 25.0);
-        assert_eq!(sh, Some("tier2-grok"));
-        assert_eq!(rec["recommended_model"], "claude-sonnet-5-5-high");
-        let (rec, sh) = quota_arbitrage_decision("tier2-hydrogen", Some(&q(20.0, 5.0, 100.0)), 25.0);
+
+        // Under NO_GROK=1, low gemini-4 shifts strictly to tier1-local / local-shell (never Claude or Grok)
+        let (rec, sh) = quota_arbitrage_decision_with_no_grok("tier2-hydrogen", Some(&q(20.0, 100.0)), 25.0, true);
+        assert_eq!(sh, Some("tier1-local"));
+        assert_eq!(rec["recommended_model"], "local-shell");
+        assert!(!rec.to_string().to_ascii_lowercase().contains("claude"));
+
+        // When NO_GROK=0 and grok healthy, shifts to tier2-grok (never Claude)
+        let (rec, sh) = quota_arbitrage_decision_with_no_grok("tier2-hydrogen", Some(&q(20.0, 100.0)), 25.0, false);
         assert_eq!(sh, Some("tier2-grok"));
         assert_eq!(rec["recommended_model"], "grok-4.7-medium");
-        let (rec, _) = quota_arbitrage_decision("tier2-hydrogen", Some(&q(20.0, 5.0, 100.0)), 10.0);
-        assert_eq!(rec["recommended_model"], "gemini-4-hydrogen-high");
-        let (rec, sh) = quota_arbitrage_decision("tier2-hydrogen", None, 25.0);
+        assert!(!rec.to_string().to_ascii_lowercase().contains("claude"));
+
+        // When NO_GROK=0 and grok depleted, falls back to gemini-4-hydrogen-medium
+        let (rec, sh) = quota_arbitrage_decision_with_no_grok("tier2-hydrogen", Some(&q(20.0, 0.0)), 25.0, false);
+        assert!(sh.is_none());
+        assert_eq!(rec["recommended_model"], "gemini-4-hydrogen-medium");
+
+        let (rec, sh) = quota_arbitrage_decision_with_no_grok("tier2-hydrogen", None, 25.0, true);
         assert!(rec.is_null() && sh.is_none());
         assert_eq!(
-            shift_escalate_csv("tier2-hydrogen,tier2-grok", "tier2-grok"),
-            "tier2-grok,tier2-hydrogen"
+            shift_escalate_csv("tier2-hydrogen,tier1-local", "tier1-local"),
+            "tier1-local,tier2-hydrogen"
         );
         assert_eq!(
             shift_escalate_csv("tier1-local,tier2-grok,tier2-hydrogen", "tier2-grok"),
             "tier2-grok,tier1-local,tier2-hydrogen"
         );
+    }
+
+    #[test]
+    fn test_dispatch_plan_no_grok_and_runner_cmd_tier1_local() {
+        let vitals = crate::VitalsSnapshot::default();
+        let local_edict = make_edict(
+            Some("ed-gy-test".into()),
+            "[GanYing #999] verify.test".into(),
+            "Verify Gan Ying event".into(),
+            "true".into(),
+            ".".into(),
+            30,
+            "".into(),
+            "immortal".into(),
+            "code".into(),
+            "".into(),
+            "".into(),
+            false,
+            1,
+            30,
+            Some("true".into()),
+            "cli",
+        );
+        let plan_runner = choose_dispatch_plan_with_no_grok(&local_edict, &vitals, true);
+        assert_eq!(plan_runner.strategy, "immortal");
+        assert_eq!(plan_runner.selected_tier, "tier1-local");
+        assert!(!plan_runner.escalate_csv.contains("tier2-grok"));
+        assert_eq!(plan_runner.escalate_csv, "tier1-local,tier2-hydrogen");
+
+        let no_runner_edict = make_edict(
+            Some("ed-nogrok-test".into()),
+            "Code mission".into(),
+            "Implement feature".into(),
+            "cargo test".into(),
+            ".".into(),
+            50,
+            "".into(),
+            "auto".into(),
+            "code".into(),
+            "".into(),
+            "".into(),
+            true,
+            2,
+            60,
+            None,
+            "cli",
+        );
+        let plan_ng = choose_dispatch_plan_with_no_grok(&no_runner_edict, &vitals, true);
+        assert_ne!(plan_ng.selected_tier, "tier2-grok");
+        assert!(!plan_ng.escalate_csv.contains("tier2-grok"));
+        assert!(!plan_ng.duel_clones_csv.contains("tier2-grok"));
+        assert!(plan_ng.escalate_csv.contains("tier2-hydrogen"));
+        assert!(plan_ng.duel_clones_csv.contains("tier2-hydrogen"));
+    }
+
+    #[test]
+    fn test_immortal_runner_cmd_true_executes_on_tier1_local() {
+        let td = temp_army_dir("runner_true_tier1");
+        let _braid_guard = crate::BraidEnvGuard::isolate(Some(&td.join("no_ide_chat.db")), None, None);
+        let receipt_path = td.join("receipt.json");
+        let rc = crate::immortal::run_immortal(&[
+            "--repo".into(),
+            td.to_string_lossy().into_owned(),
+            "--task".into(),
+            "Verify local runner execution".into(),
+            "--verify-cmd".into(),
+            "true".into(),
+            "--runner-cmd".into(),
+            "true".into(),
+            "--max-attempts".into(),
+            "1".into(),
+            "--cpr-receipt".into(),
+            receipt_path.to_string_lossy().into_owned(),
+            "--json".into(),
+        ]);
+        assert_eq!(rc, 0, "immortal with --runner-cmd true must succeed on tier1-local");
+        let _ = fs::remove_dir_all(&td);
     }
 }

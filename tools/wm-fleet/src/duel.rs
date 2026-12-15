@@ -481,11 +481,40 @@ fn sign_and_print_receipt(mut core: Map<String, Value>, cpr_summary: &str, as_js
     }
 }
 
+fn resolve_clone_tiers(
+    clones_csv: &str,
+    no_grok: bool,
+    has_runner: bool,
+) -> Result<Vec<crate::Tier>, String> {
+    let mut clone_tiers: Vec<crate::Tier> = Vec::new();
+    for raw in clones_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let t = crate::Tier::parse(raw, "", false)?;
+        if (no_grok || has_runner) && t == crate::Tier::Tier2Grok {
+            continue;
+        }
+        clone_tiers.push(t);
+    }
+    if clone_tiers.is_empty() && (no_grok || has_runner) {
+        clone_tiers = if has_runner {
+            vec![crate::Tier::Tier1Local]
+        } else {
+            vec![crate::Tier::Tier2Hydrogen, crate::Tier::Tier1Local]
+        };
+    }
+    Ok(clone_tiers)
+}
+
 pub fn run_duel(args: &[String]) -> i32 {
+    let no_grok = crate::army::no_grok_enabled();
     let mut task: Option<String> = None;
     let mut verify_cmd: Option<String> = None;
     let mut repo_arg = ".".to_string();
-    let mut clones_csv = "tier2-grok,tier2-grok,tier2-hydrogen".to_string();
+    let mut clones_csv = if no_grok {
+        "tier2-hydrogen,tier1-local".to_string()
+    } else {
+        "tier2-grok,tier2-grok,tier2-hydrogen".to_string()
+    };
+    let mut explicit_clones = false;
     let mut timeout_sec: u64 = 120;
     let mut isolation = crate::containment::IsolationMode::None;
     let mut egress_allow: Vec<String> = Vec::new();
@@ -555,6 +584,7 @@ pub fn run_duel(args: &[String]) -> i32 {
             }
             "--clones" if i + 1 < args.len() => {
                 clones_csv = args[i + 1].clone();
+                explicit_clones = true;
                 i += 1;
             }
             "--timeout" if i + 1 < args.len() => {
@@ -595,16 +625,21 @@ pub fn run_duel(args: &[String]) -> i32 {
         }
     };
 
-    let mut clone_tiers: Vec<crate::Tier> = Vec::new();
-    for raw in clones_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        match crate::Tier::parse(raw, "", false) {
-            Ok(t) => clone_tiers.push(t),
-            Err(e) => {
-                eprintln!("[duel] Invalid tier in --clones: {e}");
-                return 1;
-            }
-        }
+    let has_runner = runner_cmd
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !explicit_clones && has_runner {
+        clones_csv = "tier1-local".to_string();
     }
+
+    let clone_tiers = match resolve_clone_tiers(&clones_csv, no_grok, has_runner) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[duel] Invalid tier in --clones: {e}");
+            return 1;
+        }
+    };
     if clone_tiers.is_empty() {
         eprintln!("[duel] --clones must specify at least one tier");
         return 1;
@@ -872,5 +907,22 @@ pub fn run_duel(args: &[String]) -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_duel_no_grok_and_runner_cmd_strips_tier2_grok() {
+        let t1 = resolve_clone_tiers("tier2-grok,tier2-hydrogen", true, false).unwrap();
+        assert_eq!(t1, vec![crate::Tier::Tier2Hydrogen]);
+
+        let t2 = resolve_clone_tiers("tier2-grok", true, false).unwrap();
+        assert_eq!(t2, vec![crate::Tier::Tier2Hydrogen, crate::Tier::Tier1Local]);
+
+        let t3 = resolve_clone_tiers("tier2-grok", false, true).unwrap();
+        assert_eq!(t3, vec![crate::Tier::Tier1Local]);
     }
 }

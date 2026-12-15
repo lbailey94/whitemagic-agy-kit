@@ -545,12 +545,41 @@ fn sign_and_print_receipt(mut core: Map<String, Value>, cpr_summary: &str, as_js
     }
 }
 
+fn resolve_escalate_tiers(
+    escalate_csv: &str,
+    no_grok: bool,
+    has_runner: bool,
+) -> Result<Vec<crate::Tier>, String> {
+    let mut escalate: Vec<crate::Tier> = Vec::new();
+    for raw in escalate_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let t = crate::Tier::parse(raw, "", false)?;
+        if (no_grok || has_runner) && t == crate::Tier::Tier2Grok {
+            continue;
+        }
+        escalate.push(t);
+    }
+    if escalate.is_empty() && (no_grok || has_runner) {
+        escalate = if has_runner {
+            vec![crate::Tier::Tier1Local]
+        } else {
+            vec![crate::Tier::Tier1Local, crate::Tier::Tier2Hydrogen]
+        };
+    }
+    Ok(escalate)
+}
+
 pub fn run_immortal(args: &[String]) -> i32 {
+    let no_grok = crate::army::no_grok_enabled();
     let mut task: Option<String> = None;
     let mut verify_cmd: Option<String> = None;
     let mut repo_arg = ".".to_string();
     let mut max_attempts: usize = 4;
-    let mut escalate_csv = "tier2-grok,tier2-grok,tier2-hydrogen".to_string();
+    let mut escalate_csv = if no_grok {
+        "tier1-local,tier2-hydrogen".to_string()
+    } else {
+        "tier2-grok,tier2-grok,tier2-hydrogen".to_string()
+    };
+    let mut explicit_escalate = false;
     let mut timeout_sec: u64 = 120;
     let mut confined = false;
     let mut isolation = crate::containment::IsolationMode::None;
@@ -634,6 +663,7 @@ pub fn run_immortal(args: &[String]) -> i32 {
             }
             "--escalate" if i + 1 < args.len() => {
                 escalate_csv = args[i + 1].clone();
+                explicit_escalate = true;
                 i += 1;
             }
             "--timeout" if i + 1 < args.len() => {
@@ -694,16 +724,21 @@ pub fn run_immortal(args: &[String]) -> i32 {
         }
     };
 
-    let mut escalate: Vec<crate::Tier> = Vec::new();
-    for raw in escalate_csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        match crate::Tier::parse(raw, "", false) {
-            Ok(t) => escalate.push(t),
-            Err(e) => {
-                eprintln!("[immortal] Invalid tier in --escalate: {e}");
-                return 1;
-            }
-        }
+    if !explicit_escalate && runner_cmd.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        escalate_csv = "tier1-local".to_string();
     }
+
+    let has_runner = runner_cmd
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let escalate = match resolve_escalate_tiers(&escalate_csv, no_grok, has_runner) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[immortal] Invalid tier in --escalate: {e}");
+            return 1;
+        }
+    };
     if escalate.is_empty() {
         eprintln!("[immortal] --escalate must specify at least one tier");
         return 1;
@@ -1231,5 +1266,22 @@ pub fn run_immortal(args: &[String]) -> i32 {
         EXIT_PREEMPTED
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_immortal_no_grok_and_runner_cmd_strips_tier2_grok() {
+        let t1 = resolve_escalate_tiers("tier2-grok,tier2-hydrogen", true, false).unwrap();
+        assert_eq!(t1, vec![crate::Tier::Tier2Hydrogen]);
+
+        let t2 = resolve_escalate_tiers("tier2-grok", true, false).unwrap();
+        assert_eq!(t2, vec![crate::Tier::Tier1Local, crate::Tier::Tier2Hydrogen]);
+
+        let t3 = resolve_escalate_tiers("tier2-grok", false, true).unwrap();
+        assert_eq!(t3, vec![crate::Tier::Tier1Local]);
     }
 }
