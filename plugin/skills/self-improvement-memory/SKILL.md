@@ -1,11 +1,9 @@
 ---
 name: self-improvement-memory
 description: >-
-  Structured Self-Improvement Memory (SIM) workflow for Antigravity CLI and WhiteMagic R&D,
-  grounded in arXiv:2611.18856 (SIM for Continual RSI), Harness2 (arXiv:2610.14224), and Model 801
-  (No Second Run). Use before modifying harnesses, prompts, benchmarks, or training recipes to query
-  past rationales and failure traces, after edits to record predicted vs observed outcomes, and
-  periodically to audit GEMINI.md / AGENTS.md rule budgets and context hygiene.
+  Self-Improvement Memory (SIM) workflow for AGY and WhiteMagic R&D: query past rationales/failures
+  via `wm-sim` before harness/prompt/benchmark edits, log observed outcomes after, and audit rule
+  budgets.
 ---
 
 # Self-Improvement Memory (`wm-sim`) & Harness Hygiene

@@ -1,6 +1,6 @@
 ---
 name: huginn-tricameral-router
-description: Use the local Safe-Rust WhiteMagic Tricameral CyberBrain micro-organs (Huginn-1 S0, Muninn-4 S1, Valkyrie-M3 S2) via `wm-huginn`, `wm-muninn`, `wm-tricameral`, or the eager `tricameral_dispatch` MCP tool to route tasks, filter & rerank memory recalls (~90% token savings), compile 12-token Sutra glyphs, compress logs/diffs via `[UPD_ERASE]`, persist `.hms` session holograms, and enforce `< 175 ms` Kekkai zero-trust gates.
+description: Use local Safe-Rust Tricameral organs (Huginn-1/Muninn-4/Valkyrie-M3) via `wm-tricameral` or `tricameral_dispatch` to route tasks, rerank memory (~90% savings), compile Sutra glyphs, and enforce Kekkai gates.
 ---
 
 # WhiteMagic Tricameral CyberBrain Skill (`wm-huginn` / `wm-muninn` / `wm-tricameral`)

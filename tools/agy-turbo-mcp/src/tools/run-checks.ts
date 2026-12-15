@@ -301,7 +301,8 @@ export async function runChecks(
   );
 
   const blocks = outcomes.map(({ spec, result, passed, squeezed }) => {
-    if (!result) return `## [NOT RUN] ${spec.name}\n$ ${spec.command}`;
+    const cmdEcho = formatCmdHeader(spec.command);
+    if (!result) return `## [NOT RUN] ${spec.name}\n$ ${cmdEcho}`;
     const badge = result.error
       ? "ERROR"
       : result.timedOut
@@ -320,7 +321,7 @@ export async function runChecks(
       const body = result.error
         ? `spawn error: ${result.error}`
         : truncateWithNotice(combined || "(no output)", fullPerCmdBudget);
-      return `## [${badge}] ${spec.name} (${result.durationMs}ms)\n$ ${spec.command}\n${body}`;
+      return `## [${badge}] ${spec.name} (${result.durationMs}ms)\n$ ${cmdEcho}\n${body}`;
     }
 
     if (squeezed) {
@@ -332,10 +333,10 @@ export async function runChecks(
         const oneLine = rawCombined
           ? truncateWithNotice(rawCombined.replace(/\s*\n\s*/g, " | "), 280)
           : "ok";
-        return `- [PASS ${result.durationMs}ms, ${sqTag}] ${spec.name} (\`${spec.command}\`): ${oneLine}`;
+        return `- [PASS ${result.durationMs}ms, ${sqTag}] ${spec.name} (\`${cmdEcho}\`): ${oneLine}`;
       }
       const failBody = truncateWithNotice(rawCombined || "(no output)", failedBudget);
-      return `## [${badge} ${result.durationMs}ms, ${sqTag}] ${spec.name}\n$ ${spec.command}\n${failBody}`;
+      return `## [${badge} ${result.durationMs}ms, ${sqTag}] ${spec.name}\n$ ${cmdEcho}\n${failBody}`;
     }
 
     const body = formatCompactCommandOutput({
@@ -348,9 +349,9 @@ export async function runChecks(
     });
 
     if (passed) {
-      return `- [PASS ${result.durationMs}ms] ${spec.name} (\`${spec.command}\`): ${body}`;
+      return `- [PASS ${result.durationMs}ms] ${spec.name} (\`${cmdEcho}\`): ${body}`;
     }
-    return `## [${badge} ${result.durationMs}ms] ${spec.name}\n$ ${spec.command}\n${body}`;
+    return `## [${badge} ${result.durationMs}ms] ${spec.name}\n$ ${cmdEcho}\n${body}`;
   });
 
   const bodyBudget = Math.max(0, maxChars - summaryHeader.length - 2);
@@ -372,6 +373,12 @@ export async function runChecks(
     text = truncateWithByteNotice(text, maxBytes);
   }
   return { text, isError: false };
+}
+
+function formatCmdHeader(cmd: string, maxLen = 120): string {
+  const singleLine = cmd.replace(/\s*\n\s*/g, " ; ").trim();
+  if (singleLine.length <= maxLen) return singleLine;
+  return `${singleLine.slice(0, maxLen - 3)}...`;
 }
 
 function clampInt(val: unknown, min: number, max: number, fallback: number): number {

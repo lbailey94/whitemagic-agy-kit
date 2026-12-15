@@ -1,6 +1,6 @@
 ---
 name: sovereign-workflow
-description: Portable 4-verb WhiteMagic sovereign workflow (`wm_boot` -> `wm_dispatch` -> `wm_verify` -> `wm_pour`) backed by Gan Ying v2 dampened resonance, Lakshmi homeostasis, and dual-verified Mandala CPR 0.5.3 receipts. Works identically across Antigravity, Claude Code, Codex, Cursor, and Opencode.
+description: Portable 4-verb WhiteMagic sovereign workflow (`wm_boot` -> `wm_dispatch` -> `wm_verify` -> `wm_pour`) with Gan Ying v2 resonance, Lakshmi homeostasis, and Mandala CPR receipts across all IDEs.
 ---
 
 # Sovereign Workflow — Unification Plane v1

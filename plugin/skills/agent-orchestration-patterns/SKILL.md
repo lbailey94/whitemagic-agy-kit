@@ -1,11 +1,9 @@
 ---
 name: agent-orchestration-patterns
 description: >-
-  Five research-backed multi-agent orchestration patterns for Antigravity CLI (`run_workflow` &
-  subagents) plus Gemini 4 implicit prefix-cache discipline. Use when deciding whether a task
-  benefits from a single thread vs parallel agents, running Builder+Verifier diffs, splitting work
-  into clean non-overlapping lanes, running Best-of-N worktree optimization, convening a blind
-  Council of Models, or dispatching specialized read-only reviewer teams.
+  Five multi-agent orchestration patterns (`run_workflow` & subagents) plus Gemini 4 prefix-cache
+  discipline: single-thread vs parallel, Builder+Verifier, lane split, Best-of-N worktrees, blind
+  Council, and reviewer teams.
 ---
 
 # Research-Backed Agent Orchestration Patterns (`run_workflow`)

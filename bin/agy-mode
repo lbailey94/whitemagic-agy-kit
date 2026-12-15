@@ -23,12 +23,16 @@ from pathlib import Path
 
 PROFILES = {
     "longevity": {
+        "model": "Gemini 4 Hydrogen (High)",
+        "desc": "Session-pinned high-cache builder (89-95% hit, ~10-13k unc/turn, universal Hydrogen default)",
+    },
+    "longevity-xhigh": {
         "model": "Gemini 4 Hydrogen (XHigh)",
-        "desc": "Session-pinned high-cache builder (94.7% hit, ~11k unc/turn, universal Hydrogen rollout)",
+        "desc": "Extended-thinking Hydrogen builder when deeper reasoning outweighs higher uncached/turn",
     },
     "orchestrator": {
         "model": "Orchestrator",
-        "desc": "agy 1.5.14 Planner + Executor split (configure Planner/Executor/Effort via /model)",
+        "desc": "agy 1.5.14+ Planner + Executor split (configure Planner/Executor/Effort via /model)",
     },
     "carbon": {
         "model": "Gemini 4 Carbon (High)",
@@ -39,15 +43,15 @@ PROFILES = {
         "desc": "Consolidated Gemini Pro bucket with 97.7% cache retention across 30-60s tool gaps",
     },
     "turbo": {
-        "model": "Gemini 4 Neon (XHigh)",
-        "desc": "Fast coding bursts in consolidated Pro bucket (keep turns <30s TTL; rollover <=120k)",
+        "model": "Gemini 4 Neon (High)",
+        "desc": "Fast coding bursts in consolidated Pro bucket (keep turns <60s TTL; rollover <=135k)",
     },
 }
 
 
 SURFACE_BRAINS = {
     "app": Path.home() / ".gemini" / "antigravity" / "brain",
-    "ide": Path.home() / ".gemini" / "antigravity-ide" / "brain",
+    "ide": Path.home() / ".gemini" / "antigravity" / "brain",
     "cli": Path.home() / ".gemini" / "antigravity-cli" / "brain",
 }
 
@@ -55,9 +59,14 @@ SURFACE_BRAINS = {
 def print_status(recent=30, surface="all"):
     surfaces = ("app", "ide", "cli") if surface == "all" else (surface,)
     all_logs = []
+    seen_dirs = set()
     for surf in surfaces:
         bdir = SURFACE_BRAINS.get(surf)
         if bdir and bdir.is_dir():
+            resolved = str(bdir.resolve())
+            if resolved in seen_dirs:
+                continue
+            seen_dirs.add(resolved)
             for lp in glob.glob(str(bdir / "*" / ".system_generated" / "logs" / "transcript.jsonl")):
                 all_logs.append((os.path.getmtime(lp), lp))
     all_logs.sort(key=lambda x: x[0], reverse=True)

@@ -301,7 +301,9 @@ def test_statusline_and_lifecycle():
 
     # agy-mode dry-run
     p = subprocess.run([str(LOCAL_BIN / "agy-mode"), "longevity", "--dry-run"], capture_output=True, text=True)
-    check("agy-mode longevity --dry-run", p.returncode == 0 and "Gemini 4 Hydrogen (XHigh)" in p.stdout)
+    check("agy-mode longevity --dry-run", p.returncode == 0 and "Gemini 4 Hydrogen (High)" in p.stdout)
+    p_ide = subprocess.run([str(LOCAL_BIN / "agy-mode"), "status", "--surface", "ide"], capture_output=True, text=True)
+    check("agy-mode status --surface ide succeeds", p_ide.returncode == 0 and "AGY Model Cache" in p_ide.stdout)
 
     # wm-dream dry-run
     p = subprocess.run([str(LOCAL_BIN / "wm-dream"), "--dry-run"], capture_output=True, text=True)

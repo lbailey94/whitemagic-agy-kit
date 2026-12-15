@@ -140,12 +140,20 @@ def _audit_turn0_tax(home: Path, repo: Path) -> dict[str, Any]:
                 sz = p.stat().st_size
                 repo_rules.append({"name": p.name, "path": str(p), "bytes": sz, "est_tokens": _est_tokens(sz)})
 
+    disabled_plugins: set[str] = set()
+    cfg_data = _load_json_dict(home / ".gemini" / "config" / "config.json")
+    plugins_cfg = cfg_data.get("plugins")
+    if isinstance(plugins_cfg, dict):
+        for pname, pcfg in plugins_cfg.items():
+            if isinstance(pcfg, dict) and pcfg.get("enabled") is False:
+                disabled_plugins.add(str(pname))
+
     installed_rules: list[dict[str, Any]] = []
     plugins_root = home / ".gemini" / "config" / "plugins"
     if plugins_root.is_dir():
         for pdir in sorted(plugins_root.iterdir()):
             rdir = pdir / "rules"
-            if not pdir.is_dir() or pdir.name.startswith(".") or not rdir.is_dir():
+            if not pdir.is_dir() or pdir.name.startswith(".") or pdir.name in disabled_plugins or not rdir.is_dir():
                 continue
             for rf in sorted(rdir.glob("*.md")):
                 if rf.is_file():
@@ -176,7 +184,7 @@ def _audit_turn0_tax(home: Path, repo: Path) -> dict[str, Any]:
     if plugins_root.is_dir():
         for pdir in sorted(plugins_root.iterdir()):
             sdir = pdir / "skills"
-            if not pdir.is_dir() or pdir.name.startswith(".") or not sdir.is_dir():
+            if not pdir.is_dir() or pdir.name.startswith(".") or pdir.name in disabled_plugins or not sdir.is_dir():
                 continue
             for sk in sorted(sdir.glob("*/SKILL.md")):
                 desc, total_sz = _extract_skill_description(sk)
@@ -371,13 +379,20 @@ def _audit_inventory(home: Path, repo: Path, turn0: dict[str, Any]) -> dict[str,
         s for s in turn0.get("repo_skills", []) if int(s.get("description_chars", 0)) > OVERSIZED_SKILL_DESC_CHARS
     ]
 
-    # Also check installed plugins' skills if present
+    # Also check installed enabled plugins' skills if present
+    disabled_plugins: set[str] = set()
+    cfg_data = _load_json_dict(home / ".gemini" / "config" / "config.json")
+    plugins_cfg = cfg_data.get("plugins")
+    if isinstance(plugins_cfg, dict):
+        for pname, pcfg in plugins_cfg.items():
+            if isinstance(pcfg, dict) and pcfg.get("enabled") is False:
+                disabled_plugins.add(str(pname))
     oversized_installed_count = 0
     plugins_root = home / ".gemini" / "config" / "plugins"
     if plugins_root.is_dir():
         for pdir in plugins_root.iterdir():
             sdir = pdir / "skills"
-            if not pdir.is_dir() or pdir.name.startswith(".") or not sdir.is_dir():
+            if not pdir.is_dir() or pdir.name.startswith(".") or pdir.name in disabled_plugins or not sdir.is_dir():
                 continue
             for sk in sdir.glob("*/SKILL.md"):
                 desc, _ = _extract_skill_description(sk)

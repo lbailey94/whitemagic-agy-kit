@@ -1,6 +1,6 @@
 ---
 name: grok-swarm-orchestrator
-description: Dispatch 1-6 parallel Grok 4.7 (500K) workers via `grok_dispatch` / `wm-grok-swarm` or unlimited batch fleets via `wm-grok-fleet` (`cursor-fleet`) inside the 4-Tier Sovereign Compute Pyramid (Local Tricameral -> Grok/Hydrogen -> Neon), with zero-tool synthesis presets, isolated git worktrees, and zero wm3 store contention.
+description: Dispatch 1-6 parallel Grok 4.7 workers (`grok_dispatch`/`wm-grok-swarm`) or batch fleets (`wm-grok-fleet`) with zero-tool presets and isolated git worktrees inside the 4-Tier Compute Pyramid.
 ---
 
 # Grok 4.7+ Fleet & Swarm Orchestrator (`cursor-fleet` / `wm-grok-fleet` / `grok_dispatch`)

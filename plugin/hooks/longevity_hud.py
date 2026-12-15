@@ -514,10 +514,10 @@ def main():
                 and unc >= 50_000
                 and (cur_inv - last_cold_inv) >= 5
             ):
-                if idle_secs >= 300:
+                if idle_secs >= 180:
                     alerts.append(
                         f"❄️ **Cold Resume After Idle (~{cur_ctx / 1000:.0f}k tok · {hit_pct:.0f}% hit · idle {idle_secs // 60}m):** "
-                        f"Re-prefilled ~{unc / 1000:.0f}k uncached tok. Use `wm-handoff` before resuming idle sessions.{crystal_short}"
+                        f"Exceeded 180s cache TTL and re-prefilled ~{unc / 1000:.0f}k uncached tok. Run `wm-handoff` / `/compact` before stepping away at >=100k.{crystal_short}"
                     )
                 else:
                     alerts.append(

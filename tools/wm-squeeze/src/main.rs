@@ -2109,10 +2109,10 @@ fn run_hud() {
         }
 
         if !flipped && cur_ctx >= 80_000 && hit_pct < 50.0 && unc >= 50_000 && (cur_inv - state.last_cold_inv) >= 5 {
-            if idle_secs >= 300 {
+            if idle_secs >= 180 {
                 let idle_mins = idle_secs / 60;
                 alerts.push(format!(
-                    "❄️ **Cold Resume After Idle (~{:.0}k tok · {:.0}% hit · idle {}m):** Re-prefilled ~{:.0}k uncached tok. Use `wm-handoff` before resuming idle sessions.{}",
+                    "❄️ **Cold Resume After Idle (~{:.0}k tok · {:.0}% hit · idle {}m):** Exceeded 180s cache TTL and re-prefilled ~{:.0}k uncached tok. Run `wm-handoff` / `/compact` before stepping away at >=100k.{}",
                     (cur_ctx as f64) / 1000.0,
                     hit_pct,
                     idle_mins,
