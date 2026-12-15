@@ -24,6 +24,26 @@ STATUSLINE = Path.home() / ".gemini" / "antigravity-cli" / "statusline.py"
 PASS = 0
 FAIL = 0
 
+try:
+    import pytest as _pytest
+except ImportError:
+    _pytest = None
+
+if _pytest is not None:
+    @_pytest.fixture(autouse=True)
+    def _isolate_hook_state_dir(tmp_path):
+        state_dir = tmp_path / "agy_hook_state"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        prev = os.environ.get("WM_HOOK_STATE_DIR")
+        os.environ["WM_HOOK_STATE_DIR"] = str(state_dir)
+        try:
+            yield state_dir
+        finally:
+            if prev is None:
+                os.environ.pop("WM_HOOK_STATE_DIR", None)
+            else:
+                os.environ["WM_HOOK_STATE_DIR"] = prev
+
 
 def check(name, cond, detail=""):
     global PASS, FAIL
@@ -32,7 +52,10 @@ def check(name, cond, detail=""):
         print(f"  [PASS] {name}" + (f" ({detail})" if detail else ""))
     else:
         FAIL += 1
-        print(f"  [FAIL] {name}" + (f" :: {detail}" if detail else ""))
+        msg = f"  [FAIL] {name}" + (f" :: {detail}" if detail else "")
+        print(msg)
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            raise AssertionError(msg.strip())
 
 
 def run_hook(script, payload, env_extra=None):
@@ -1446,18 +1469,18 @@ def test_v44_ide_longevity_shield():
         tr_app = app_brain / "transcript.jsonl"
         tr_app.write_text(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 80000, "model": "gemini-4-hydrogen-xhigh", "step_index": 1}) + "\n")
         rc, out, _, ms = run_hook(HUD_HOOK, {"conversationId": "v44-hud-app-1", "transcriptPath": str(tr_app), "invocationNum": 1})
-        check("HUD <120k -> silent {}", rc == 0 and json.loads(out) == {}, f"{ms:.1f}ms")
+        check("HUD <155k -> silent {}", rc == 0 and json.loads(out) == {}, f"{ms:.1f}ms")
 
-        tr_app.write_text(tr_app.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 115000, "model": "gemini-4-hydrogen-xhigh", "step_index": 2}) + "\n")
+        tr_app.write_text(tr_app.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 148000, "model": "gemini-4-hydrogen-xhigh", "step_index": 2}) + "\n")
         rc, out, _, _ = run_hook(HUD_HOOK, {"conversationId": "v44-hud-app-1", "transcriptPath": str(tr_app), "invocationNum": 2})
         d = json.loads(out)
         sm = d.get("injectSteps", [{}])[0].get("systemMessage", {})
-        check("HUD App 125k -> zero-token user_markdown Context Watch", rc == 0 and sm.get("systemMessage") == "" and "Context Watch" in sm.get("metadata", {}).get("user_markdown", ""))
+        check("HUD App 158k -> zero-token user_markdown Context Watch", rc == 0 and sm.get("systemMessage") == "" and "Context Watch" in sm.get("metadata", {}).get("user_markdown", ""))
 
-        # Repeat at 128k (without compaction) -> silent {}
-        tr_app.write_text(tr_app.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 3000, "cache_read_tokens": 125000, "model": "gemini-4-hydrogen-xhigh", "step_index": 3}) + "\n")
+        # Repeat at 159k (without compaction) -> silent {}
+        tr_app.write_text(tr_app.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 3000, "cache_read_tokens": 156000, "model": "gemini-4-hydrogen-xhigh", "step_index": 3}) + "\n")
         rc, out, _, _ = run_hook(HUD_HOOK, {"conversationId": "v44-hud-app-1", "transcriptPath": str(tr_app), "invocationNum": 3})
-        check("HUD 128k repeat -> silent {} (rate-limited)", rc == 0 and json.loads(out) == {})
+        check("HUD 159k repeat -> silent {} (rate-limited)", rc == 0 and json.loads(out) == {})
 
         # Cross 205k -> Context Cliff alert
         tr_app.write_text(tr_app.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 8000, "cache_read_tokens": 197000, "model": "gemini-4-hydrogen-xhigh", "step_index": 4}) + "\n")
@@ -1467,10 +1490,10 @@ def test_v44_ide_longevity_shield():
         check("HUD 205k -> Context Cliff alert", rc == 0 and "Context Cliff" in um)
 
         # Post-compaction CHECKPOINT resets threshold flags
-        tr_app.write_text(tr_app.read_text() + json.dumps({"type": "CHECKPOINT", "content": "compacted"}) + "\n" + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 120000, "model": "gemini-4-hydrogen-xhigh", "step_index": 5}) + "\n")
+        tr_app.write_text(tr_app.read_text() + json.dumps({"type": "CHECKPOINT", "content": "compacted"}) + "\n" + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 153000, "model": "gemini-4-hydrogen-xhigh", "step_index": 5}) + "\n")
         rc, out, _, _ = run_hook(HUD_HOOK, {"conversationId": "v44-hud-app-1", "transcriptPath": str(tr_app), "invocationNum": 5})
         um = json.loads(out).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")
-        check("HUD post-CHECKPOINT epoch reset re-arms 120k watch", rc == 0 and "Context Watch" in um)
+        check("HUD post-CHECKPOINT epoch reset re-arms 155k watch", rc == 0 and "Context Watch" in um)
 
         # CLI Model flip >=50k uncached fires alert; VANILLA=1 stays silent
         cli_brain = td_path / ".gemini" / "antigravity-cli" / "brain" / "v44-hud-cli" / ".system_generated" / "logs"
@@ -1597,24 +1620,24 @@ def test_v441_spill_cap_and_rust_hud():
         tr_r = app_dir / "transcript.jsonl"
         tr_r.write_text(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 80000, "model": "gemini-4-hydrogen-xhigh", "step_index": 1}) + "\n")
         rc, out_r, _ = run_rust_hud({"conversationId": "rust-hud-1", "transcriptPath": str(tr_r), "invocationNum": 1})
-        check("Rust HUD <120k -> {}", rc == 0 and json.loads(out_r) == {})
+        check("Rust HUD <155k -> {}", rc == 0 and json.loads(out_r) == {})
 
-        tr_r.write_text(tr_r.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 115000, "model": "gemini-4-hydrogen-xhigh", "step_index": 2}) + "\n")
+        tr_r.write_text(tr_r.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 148000, "model": "gemini-4-hydrogen-xhigh", "step_index": 2}) + "\n")
         rc, out_r, _ = run_rust_hud({"conversationId": "rust-hud-1", "transcriptPath": str(tr_r), "invocationNum": 2})
         sm_r = json.loads(out_r).get("injectSteps", [{}])[0].get("systemMessage", {})
-        check("Rust HUD App 125k -> zero-token Context Watch", rc == 0 and sm_r.get("systemMessage") == "" and "Context Watch" in sm_r.get("metadata", {}).get("user_markdown", ""))
+        check("Rust HUD App 158k -> zero-token Context Watch", rc == 0 and sm_r.get("systemMessage") == "" and "Context Watch" in sm_r.get("metadata", {}).get("user_markdown", ""))
 
-        tr_r.write_text(tr_r.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 3000, "cache_read_tokens": 125000, "model": "gemini-4-hydrogen-xhigh", "step_index": 3}) + "\n")
+        tr_r.write_text(tr_r.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 3000, "cache_read_tokens": 156000, "model": "gemini-4-hydrogen-xhigh", "step_index": 3}) + "\n")
         rc, out_r, _ = run_rust_hud({"conversationId": "rust-hud-1", "transcriptPath": str(tr_r), "invocationNum": 3})
-        check("Rust HUD 128k repeat -> {}", rc == 0 and json.loads(out_r) == {})
+        check("Rust HUD 159k repeat -> {}", rc == 0 and json.loads(out_r) == {})
 
         tr_r.write_text(tr_r.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 8000, "cache_read_tokens": 197000, "model": "gemini-4-hydrogen-xhigh", "step_index": 4}) + "\n")
         rc, out_r, _ = run_rust_hud({"conversationId": "rust-hud-1", "transcriptPath": str(tr_r), "invocationNum": 4})
         check("Rust HUD 205k -> Context Cliff", rc == 0 and "Context Cliff" in json.loads(out_r).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", ""))
 
-        tr_r.write_text(tr_r.read_text() + json.dumps({"type": "CHECKPOINT", "content": "ok"}) + "\n" + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 120000, "model": "gemini-4-hydrogen-xhigh", "step_index": 5}) + "\n")
+        tr_r.write_text(tr_r.read_text() + json.dumps({"type": "CHECKPOINT", "content": "ok"}) + "\n" + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 153000, "model": "gemini-4-hydrogen-xhigh", "step_index": 5}) + "\n")
         rc, out_r, _ = run_rust_hud({"conversationId": "rust-hud-1", "transcriptPath": str(tr_r), "invocationNum": 5})
-        check("Rust HUD post-CHECKPOINT re-arms 120k watch", rc == 0 and "Context Watch" in json.loads(out_r).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", ""))
+        check("Rust HUD post-CHECKPOINT re-arms 155k watch", rc == 0 and "Context Watch" in json.loads(out_r).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", ""))
 
         cli_dir = td_path / ".gemini" / "antigravity-cli" / "brain" / "r-cli" / ".system_generated" / "logs"
         cli_dir.mkdir(parents=True)
@@ -2669,7 +2692,7 @@ def test_c2_grimoire_profiles_mandala_exec_and_sidecar_telemetry():
 
 
 def test_v470_ultra_efficiency_cockpit_neon_and_spool():
-    print("\n16. v4.7.0 Live Cockpit, --breakdown, Neon 100k/120k Rollover & Crystal Spool:")
+    print("\n16. v4.7.0 Live Cockpit, --breakdown, Neon 115k/135k Rollover & Crystal Spool:")
     import signal
     import urllib.request
 
@@ -2733,7 +2756,7 @@ def test_v470_ultra_efficiency_cockpit_neon_and_spool():
             r_bd_txt.returncode == 0 and all(lbl in r_bd_txt.stdout for lbl in ("Flips", "TTL Expiries", "Warm Work", "Partial/Compactions", "Turn-0")),
         )
 
-        # 16b) Neon 100k warn / 120k rollover parity (Python longevity_hud.py == Rust wm-squeeze --hud)
+        # 16b) Neon 115k warn / 135k rollover parity (Python longevity_hud.py == Rust wm-squeeze --hud)
         neon_tp = td_path / ".gemini" / "antigravity" / "brain" / "neon-hud" / ".system_generated" / "logs" / "transcript.jsonl"
         neon_tp.parent.mkdir(parents=True)
         neon_state_py = td_path / "hud_py"
@@ -2743,21 +2766,21 @@ def test_v470_ultra_efficiency_cockpit_neon_and_spool():
         p_rs_95 = subprocess.run([str(WM_SQUEEZE), "--hud"], input=json.dumps({"conversationId": "neon-1", "transcriptPath": str(neon_tp), "invocationNum": 1}), capture_output=True, text=True, env={**os.environ, "WM_HOOK_STATE_DIR": str(neon_state_rs)}, timeout=5)
         check("Neon HUD 95k -> silent {} (Py & Rust)", json.loads(out_py_95) == {} and json.loads(p_rs_95.stdout) == {})
 
-        neon_tp.write_text(neon_tp.read_text(encoding="utf-8") + json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 100000, "step_index": 2}) + "\n", encoding="utf-8")
-        _, out_py_105, _, _ = run_hook(hud_py, {"conversationId": "neon-1", "transcriptPath": str(neon_tp), "invocationNum": 2}, env_extra={"WM_HOOK_STATE_DIR": str(neon_state_py)})
-        p_rs_105 = subprocess.run([str(WM_SQUEEZE), "--hud"], input=json.dumps({"conversationId": "neon-1", "transcriptPath": str(neon_tp), "invocationNum": 2}), capture_output=True, text=True, env={**os.environ, "WM_HOOK_STATE_DIR": str(neon_state_rs)}, timeout=5)
-        um_py_105 = json.loads(out_py_105).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")
-        um_rs_105 = json.loads(p_rs_105.stdout).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")
-        check("Neon HUD 105k -> Neon Context Watch (exact Py/Rust parity)", "Neon Context Watch" in um_py_105 and um_py_105 == um_rs_105, f"py={um_py_105!r} rs={um_rs_105!r}")
+        neon_tp.write_text(neon_tp.read_text(encoding="utf-8") + json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 115000, "step_index": 2}) + "\n", encoding="utf-8")
+        _, out_py_120, _, _ = run_hook(hud_py, {"conversationId": "neon-1", "transcriptPath": str(neon_tp), "invocationNum": 2}, env_extra={"WM_HOOK_STATE_DIR": str(neon_state_py)})
+        p_rs_120 = subprocess.run([str(WM_SQUEEZE), "--hud"], input=json.dumps({"conversationId": "neon-1", "transcriptPath": str(neon_tp), "invocationNum": 2}), capture_output=True, text=True, env={**os.environ, "WM_HOOK_STATE_DIR": str(neon_state_rs)}, timeout=5)
+        um_py_120 = json.loads(out_py_120).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")
+        um_rs_120 = json.loads(p_rs_120.stdout).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")
+        check("Neon HUD 120k -> Neon Context Watch (exact Py/Rust parity)", "Neon Context Watch" in um_py_120 and um_py_120 == um_rs_120, f"py={um_py_120!r} rs={um_rs_120!r}")
 
-        neon_tp.write_text(neon_tp.read_text(encoding="utf-8") + json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 120000, "step_index": 3}) + "\n", encoding="utf-8")
-        _, out_py_125, _, _ = run_hook(hud_py, {"conversationId": "neon-1", "transcriptPath": str(neon_tp), "invocationNum": 3}, env_extra={"WM_HOOK_STATE_DIR": str(neon_state_py)})
-        p_rs_125 = subprocess.run([str(WM_SQUEEZE), "--hud"], input=json.dumps({"conversationId": "neon-1", "transcriptPath": str(neon_tp), "invocationNum": 3}), capture_output=True, text=True, env={**os.environ, "WM_HOOK_STATE_DIR": str(neon_state_rs)}, timeout=5)
-        um_py_125 = json.loads(out_py_125).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")
-        um_rs_125 = json.loads(p_rs_125.stdout).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")
-        check("Neon HUD 125k -> Neon Rollover Target (exact Py/Rust parity)", "Neon Rollover Target" in um_py_125 and um_py_125 == um_rs_125, f"py={um_py_125!r} rs={um_rs_125!r}")
+        neon_tp.write_text(neon_tp.read_text(encoding="utf-8") + json.dumps({"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-xhigh", "input_tokens": 5000, "cache_read_tokens": 135000, "step_index": 3}) + "\n", encoding="utf-8")
+        _, out_py_140, _, _ = run_hook(hud_py, {"conversationId": "neon-1", "transcriptPath": str(neon_tp), "invocationNum": 3}, env_extra={"WM_HOOK_STATE_DIR": str(neon_state_py)})
+        p_rs_140 = subprocess.run([str(WM_SQUEEZE), "--hud"], input=json.dumps({"conversationId": "neon-1", "transcriptPath": str(neon_tp), "invocationNum": 3}), capture_output=True, text=True, env={**os.environ, "WM_HOOK_STATE_DIR": str(neon_state_rs)}, timeout=5)
+        um_py_140 = json.loads(out_py_140).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")
+        um_rs_140 = json.loads(p_rs_140.stdout).get("injectSteps", [{}])[0].get("systemMessage", {}).get("metadata", {}).get("user_markdown", "")
+        check("Neon HUD 140k -> Neon Rollover Target (exact Py/Rust parity)", "Neon Rollover Target" in um_py_140 and um_py_140 == um_rs_140, f"py={um_py_140!r} rs={um_rs_140!r}")
 
-        # 16c) stop_telemetry Neon 125k auto-crystal + pending_crystals.jsonl spool + --flush-wm3 dedup/fail-preserve
+        # 16c) stop_telemetry Neon 140k auto-crystal + pending_crystals.jsonl spool + --flush-wm3 dedup/fail-preserve
         spool_file = td_path / "pending_crystals.jsonl"
         cache_dir = td_path / "cache"
         cache_dir.mkdir()
@@ -2777,7 +2800,7 @@ def test_v470_ultra_efficiency_cockpit_neon_and_spool():
         tel_rec = json.loads(tel_file.read_text(encoding="utf-8").splitlines()[-1]) if tel_file.is_file() else {}
         spool_rows = [json.loads(l) for l in spool_file.read_text(encoding="utf-8").splitlines() if l.strip()] if spool_file.is_file() else []
         check(
-            "stop_telemetry Neon 125k marks rollover, auto-crystallizes & spools to pending_crystals.jsonl",
+            "stop_telemetry Neon 140k marks rollover, auto-crystallizes & spools to pending_crystals.jsonl",
             tel_rec.get("neon_rollover_recommended") is True
             and (cache_dir / "latest_neon-stop-1.md").is_file()
             and len(spool_rows) == 1

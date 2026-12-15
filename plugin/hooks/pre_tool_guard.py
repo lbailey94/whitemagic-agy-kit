@@ -161,6 +161,113 @@ def check_secret_preflight_cmd(cmd: str):
     return None
 
 
+_CITADEL_IOC_MEM_CACHE = None
+_CITADEL_TOKEN_RE_CACHE = None
+
+
+def _citadel_ioc_candidates() -> list[str]:
+    env_p = os.environ.get("WM_CITADEL_IOC_PATH", "").strip()
+    if env_p:
+        return [os.path.expanduser(p.strip()) for p in env_p.split(os.pathsep) if p.strip()]
+    home = os.path.expanduser("~")
+    return [
+        os.path.join(home, ".local", "state", "whitemagic", "threat_mesh", "active_blocklist.json"),
+        os.path.join(home, ".local", "state", "whitemagic", "citadel_ioc.json"),
+        os.path.join(home, ".local", "share", "whitemagic", "citadel_ioc.json"),
+        os.path.join(home, ".local", "state", "whitemagic", "citadel-ioc.json"),
+    ]
+
+
+def _load_citadel_ioc_index():
+    """Load mtime-cached Citadel IOC signatures (fail-open if absent)."""
+    global _CITADEL_IOC_MEM_CACHE
+    sig = []
+    for p in _citadel_ioc_candidates():
+        try:
+            st = os.stat(p)
+            if (st.st_mode & 0o170000) == 0o100000 and st.st_size > 0:
+                sig.append([p, st.st_mtime_ns, st.st_size])
+        except Exception:
+            continue
+    if not sig:
+        return None
+
+    if _CITADEL_IOC_MEM_CACHE is not None and _CITADEL_IOC_MEM_CACHE[0] == sig:
+        return _CITADEL_IOC_MEM_CACHE[1]
+
+    state_dir = _state_dir()
+    cf = os.path.join(state_dir, "citadel_ioc_cache.json")
+    try:
+        if os.path.isfile(cf):
+            with open(cf, "r", encoding="utf-8") as fh:
+                cached = json.load(fh)
+            if isinstance(cached, dict) and cached.get("sig") == sig and isinstance(cached.get("tokens"), list):
+                ioc_set = set(cached["tokens"])
+                _CITADEL_IOC_MEM_CACHE = (sig, ioc_set)
+                return ioc_set
+    except Exception:
+        pass
+
+    tokens = []
+    seen = set()
+    for p, _, _ in sig:
+        try:
+            with open(p, "r", encoding="utf-8", errors="replace") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                continue
+            for key in ("ips", "domains", "urls", "patterns", "iocs", "signatures", "indicators"):
+                items = data.get(key)
+                if not isinstance(items, list):
+                    continue
+                for item in items:
+                    if isinstance(item, dict):
+                        val = str(item.get("value") or item.get("indicator") or item.get("ip") or item.get("domain") or item.get("url") or "").strip().lower()
+                    else:
+                        val = str(item or "").strip().lower()
+                    if len(val) >= 4 and val not in seen:
+                        seen.add(val)
+                        tokens.append(val)
+                        if len(tokens) >= 5000:
+                            break
+                if len(tokens) >= 5000:
+                    break
+        except Exception:
+            continue
+
+    ioc_set = set(tokens)
+    _CITADEL_IOC_MEM_CACHE = (sig, ioc_set)
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        _write_json_atomic(cf, {"sig": sig, "tokens": tokens})
+    except Exception:
+        pass
+    return ioc_set
+
+
+def check_citadel_ioc_cmd(cmd: str):
+    """Check shell command / URL against mtime-cached Citadel IOC signatures."""
+    global _CITADEL_TOKEN_RE_CACHE
+    if os.environ.get("WM_CITADEL_IOC_OFF") == "1" or not cmd:
+        return None
+    iocs = _load_citadel_ioc_index()
+    if not iocs:
+        return None
+    if _CITADEL_TOKEN_RE_CACHE is None:
+        import re
+        _CITADEL_TOKEN_RE_CACHE = re.compile(r"(?:https?://[^\s'\"`<>]+|[A-Za-z0-9_.-]+\.[A-Za-z0-9.-]+)")
+    low_cmd = str(cmd).lower()
+    for m in _CITADEL_TOKEN_RE_CACHE.finditer(low_cmd):
+        tok = m.group(0).rstrip(".,;:)]}>'\"")
+        if tok in iocs:
+            return tok
+        if tok.startswith("http://") or tok.startswith("https://"):
+            host = tok.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0]
+            if host in iocs:
+                return host
+    return None
+
+
 def _ambient_timeout_s() -> float:
     """Return ambient tricameral socket timeout strictly <50ms (default 45ms)."""
     raw = os.environ.get("WM_AMBIENT_TIMEOUT_MS", "45").strip()
@@ -406,6 +513,9 @@ RETRY_OFFLOAD_REASON = (
 )
 _CLIFF_SHIELD_MSG = ""
 _V3C_ADVISORY = ""
+_SIM_PREWARN_MSG = ""
+_SIM_INDEX_MEM_CACHE = None
+_SIM_FILE_TOKEN_RE = None
 
 
 def _is_neon_model(model: str) -> bool:
@@ -559,8 +669,349 @@ def _arm_v3c_advisory(tool_name: str, args, payload) -> None:
         _V3C_ADVISORY = ""
 
 
+def _sim_ledger_path() -> str:
+    return os.environ.get("WM_SIM_LEDGER") or os.path.join(
+        os.path.expanduser("~"), ".local", "share", "whitemagic", "sim_ledger.jsonl"
+    )
+
+
+def _sim_prewarn_budget_s() -> float:
+    raw = os.environ.get("WM_SIM_PREWARN_BUDGET_MS", "12").strip()
+    try:
+        ms = float(raw)
+    except Exception:
+        ms = 12.0
+    return max(0.002, min(0.0145, ms / 1000.0))
+
+
+def _get_sim_file_token_re():
+    global _SIM_FILE_TOKEN_RE
+    if _SIM_FILE_TOKEN_RE is None:
+        import re
+        _SIM_FILE_TOKEN_RE = re.compile(
+            r"(?:[A-Za-z0-9_.\-]+/)*[A-Za-z0-9_.\-]+\.(?:py|rs|ts|tsx|js|mjs|cjs|sh|json|jsonl|toml|ya?ml|tex|md|sql|c|cc|cpp|h|hpp|go|tm7b)\b"
+        )
+    return _SIM_FILE_TOKEN_RE
+
+
+def _extract_sim_file_keys(text: str) -> list[str]:
+    if not text:
+        return []
+    keys = []
+    seen = set()
+    for m in _get_sim_file_token_re().finditer(str(text)):
+        tok = m.group(0).replace("\\", "/").strip().lstrip("./").lower()
+        if not tok or tok in ("/", ".", "..", "?") or len(tok) < 3:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            keys.append(tok)
+        base = os.path.basename(tok)
+        if base and len(base) >= 4 and base not in seen:
+            seen.add(base)
+            keys.append(base)
+    return keys
+
+
+def _record_sim_bucket(bucket: dict, key: str, tool_label: str, summary: str, ts: str, max_keys: int = 256) -> None:
+    if not key or key in ("/", ".", "..", "?"):
+        return
+    entry = bucket.get(key)
+    if entry is None:
+        if len(bucket) >= max_keys:
+            return
+        bucket[key] = {
+            "count": 1,
+            "ts": ts[:32],
+            "tool": tool_label[:48],
+            "summary": summary[:160],
+        }
+    else:
+        entry["count"] = int(entry.get("count") or 1) + 1
+
+
+def _load_sim_failure_index(deadline: float):
+    """Sub-15ms mtime-cached JSONL index of recent sim_ledger.jsonl failures; fails open."""
+    global _SIM_INDEX_MEM_CACHE
+    import time
+
+    ledger_path = _sim_ledger_path()
+    try:
+        st = os.stat(ledger_path)
+    except Exception:
+        return None
+    if (st.st_mode & 0o170000) != 0o100000 or st.st_size <= 0:
+        return None
+
+    sz = st.st_size
+    mtime_ns = st.st_mtime_ns
+    if (
+        _SIM_INDEX_MEM_CACHE is not None
+        and _SIM_INDEX_MEM_CACHE[0] == ledger_path
+        and _SIM_INDEX_MEM_CACHE[1] == mtime_ns
+        and _SIM_INDEX_MEM_CACHE[2] == sz
+    ):
+        return _SIM_INDEX_MEM_CACHE[3]
+
+    state_dir = _state_dir()
+    cf = os.path.join(state_dir, "sim_failure_index_cache.json")
+    try:
+        if os.path.isfile(cf):
+            with open(cf, "r", encoding="utf-8") as fh:
+                cached = json.loads(fh.read())
+            if (
+                isinstance(cached, dict)
+                and cached.get("path") == ledger_path
+                and cached.get("mtime_ns") == mtime_ns
+                and cached.get("sz") == sz
+                and isinstance(cached.get("index"), dict)
+            ):
+                idx = cached["index"]
+                _SIM_INDEX_MEM_CACHE = (ledger_path, mtime_ns, sz, idx)
+                return idx
+    except Exception:
+        pass
+
+    if time.monotonic() >= deadline:
+        return None
+
+    tail_bytes = 131072
+    try:
+        with open(ledger_path, "rb") as fh:
+            if sz > tail_bytes:
+                fh.seek(sz - tail_bytes)
+                raw = fh.read()
+                nl = raw.find(b"\n")
+                if nl >= 0:
+                    raw = raw[nl + 1 :]
+            else:
+                raw = fh.read()
+    except Exception:
+        return None
+
+    by_file = {}
+    by_domain = {}
+    by_cmd = {}
+    lines = raw.splitlines()
+    for i, bline in enumerate(reversed(lines)):
+        if (i & 15) == 0 and time.monotonic() >= deadline:
+            break
+        if b"tool_failure" not in bline and b"failed" not in bline and b"reverted" not in bline:
+            continue
+        try:
+            row = json.loads(bline.decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(row, dict):
+            continue
+
+        ev = str(row.get("event") or "").strip().lower()
+        status = str(row.get("status") or "").strip().lower()
+        ts = str(row.get("ts") or "")
+
+        if ev == "tool_failure":
+            tool_label = str(row.get("tool") or "tool")
+            preview = str(row.get("cmd_preview") or "")
+            err = str(row.get("error") or "")
+            summary = " ".join((err or preview).split())
+            if not summary:
+                summary = tool_label
+
+            # Extract explicit preview path prefixes (e.g. "edit_file: a.py", "apply_edits: a.py, b.py")
+            row_files = set()
+            preview_body = preview
+            for pfx in ("edit_file:", "apply_edits:", "write_file:", "write:", "edit:", "strreplace:"):
+                if preview.lower().startswith(pfx):
+                    preview_body = preview[len(pfx) :]
+                    for part in preview_body.split(","):
+                        tok = part.strip().replace("\\", "/").lstrip("./").lower()
+                        if tok and tok not in ("/", ".", "..", "?") and len(tok) >= 3:
+                            row_files.add(tok)
+                            base = os.path.basename(tok)
+                            if base and len(base) >= 4:
+                                row_files.add(base)
+                    break
+
+            for fk in _extract_sim_file_keys(preview_body + "\n" + err[:240]):
+                row_files.add(fk)
+            for fk in row_files:
+                _record_sim_bucket(by_file, fk, tool_label, summary, ts)
+
+            dom = str(row.get("domain") or "").strip().lower()
+            if len(dom) >= 3:
+                _record_sim_bucket(by_domain, dom, tool_label, summary, ts)
+
+            if tool_label in ("run_command", "Shell", "Bash") or tool_label.endswith("_run_checks"):
+                cmd_body = preview[11:] if preview.lower().startswith("run_checks:") else preview
+                cmd_norm = " ".join(cmd_body.split())[:120].lower()
+                if len(cmd_norm) >= 8 and cmd_norm not in ("/", ".", ".."):
+                    _record_sim_bucket(by_cmd, cmd_norm, tool_label, summary, ts)
+
+        elif ev == "experiment" and status in ("failed", "reverted"):
+            dom = str(row.get("domain") or "").strip().lower()
+            pg = str(row.get("problem_group") or "").strip().lower()
+            target = str(row.get("target") or "").strip()
+            outcome = str(row.get("observed_outcome") or row.get("rationale") or row.get("predicted_outcome") or status)
+            summary = " ".join(outcome.split())
+            label = f"sim:{status}"
+            if len(dom) >= 3:
+                _record_sim_bucket(by_domain, dom, label, summary, ts)
+            if len(pg) >= 3 and pg != dom:
+                _record_sim_bucket(by_domain, pg, label, summary, ts)
+            row_files = set(_extract_sim_file_keys(target + " " + str(row.get("eval_context") or "")))
+            if target and len(target) >= 4:
+                t_norm = target.replace("\\", "/").lstrip("./").lower()
+                if t_norm not in ("/", ".", ".."):
+                    row_files.add(t_norm)
+            for fk in row_files:
+                _record_sim_bucket(by_file, fk, label, summary, ts)
+
+    idx = {"by_file": by_file, "by_domain": by_domain, "by_cmd": by_cmd}
+    _SIM_INDEX_MEM_CACHE = (ledger_path, mtime_ns, sz, idx)
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        _write_json_atomic(
+            cf,
+            {"path": ledger_path, "mtime_ns": mtime_ns, "sz": sz, "index": idx},
+        )
+    except Exception:
+        pass
+    return idx
+
+
+def _build_sim_prewarn(tool_name: str, args: dict) -> str:
+    if os.environ.get("WM_SIM_PREWARN_OFF") == "1":
+        return ""
+    if not isinstance(args, dict):
+        return ""
+
+    effective_tool = str(tool_name or "")
+    effective_args = args
+    if effective_tool == "call_mcp_tool":
+        sub = _unquote_mcp_str(
+            args.get("ToolName") if "ToolName" in args else (args.get("toolName") or args.get("tool_name") or "")
+        )
+        if sub == "apply_edits" or sub.endswith("_apply_edits") or sub == "run_checks" or sub.endswith("_run_checks"):
+            raw_sub_args = args.get("Arguments") if "Arguments" in args else args.get("arguments")
+            if isinstance(raw_sub_args, str):
+                try:
+                    raw_sub_args = json.loads(raw_sub_args)
+                except Exception:
+                    raw_sub_args = {}
+            if isinstance(raw_sub_args, dict):
+                effective_tool = sub
+                effective_args = raw_sub_args
+
+    is_edit = effective_tool in (
+        "edit_file",
+        "Edit",
+        "StrReplace",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "apply_edits",
+    ) or effective_tool.endswith("_apply_edits")
+    is_cmd = effective_tool in ("run_command", "Shell", "Bash") or effective_tool.endswith("_run_checks")
+    if not is_edit and not is_cmd:
+        return ""
+
+    import time
+
+    deadline = time.monotonic() + _sim_prewarn_budget_s()
+    idx = _load_sim_failure_index(deadline)
+    if not isinstance(idx, dict):
+        return ""
+
+    by_file = idx.get("by_file") or {}
+    by_domain = idx.get("by_domain") or {}
+    by_cmd = idx.get("by_cmd") or {}
+
+    match_key = ""
+    hit = None
+
+    if is_edit:
+        paths = _collect_mutation_paths(effective_tool, effective_args)
+        for raw_p in paths:
+            norm = str(raw_p).replace("\\", "/").strip().lstrip("./").lower()
+            if not norm:
+                continue
+            base = os.path.basename(norm)
+            for cand in (norm, base):
+                if cand and cand in by_file:
+                    match_key = cand
+                    hit = by_file[cand]
+                    break
+            if hit:
+                break
+            # Check domain match against explicit domain or directory segments
+            dom_arg = str(effective_args.get("domain") or "").strip().lower()
+            if dom_arg and dom_arg in by_domain:
+                match_key = dom_arg
+                hit = by_domain[dom_arg]
+                break
+            for seg in norm.split("/")[:-1]:
+                if len(seg) >= 3 and seg in by_domain:
+                    match_key = seg
+                    hit = by_domain[seg]
+                    break
+            if hit:
+                break
+
+    if not hit and is_cmd:
+        cmds = extract_commands(effective_args)
+        for cmd in cmds:
+            cmd_norm = " ".join(str(cmd).split())[:120].lower()
+            if cmd_norm in by_cmd:
+                match_key = cmd_norm[:64]
+                hit = by_cmd[cmd_norm]
+                break
+            if len(cmd_norm) >= 12:
+                for k, v in by_cmd.items():
+                    if len(k) >= 12 and (cmd_norm.startswith(k) or k.startswith(cmd_norm)):
+                        match_key = k[:64]
+                        hit = v
+                        break
+                if hit:
+                    break
+            for fk in _extract_sim_file_keys(cmd):
+                if fk in by_file:
+                    match_key = fk
+                    hit = by_file[fk]
+                    break
+            if hit:
+                break
+            dom_arg = str(effective_args.get("domain") or "").strip().lower()
+            if dom_arg and dom_arg in by_domain:
+                match_key = dom_arg
+                hit = by_domain[dom_arg]
+                break
+            for tok in cmd_norm.replace("/", " ").replace("=", " ").split():
+                t = tok.strip("\"'`.,:;()")
+                if len(t) >= 4 and t in by_domain:
+                    match_key = t
+                    hit = by_domain[t]
+                    break
+            if hit:
+                break
+
+    if not isinstance(hit, dict):
+        return ""
+    cnt = int(hit.get("count") or 1)
+    src = str(hit.get("tool") or "sim")
+    summary_clean = " ".join(str(hit.get("summary") or "known failure").split())[:110]
+    return f"[SIM L2 Pre-Warn] {cnt}x recent failure on `{match_key}` ({src}): {summary_clean}"
+
+
+def _arm_sim_prewarn(tool_name: str, args, payload=None) -> None:
+    global _SIM_PREWARN_MSG
+    _SIM_PREWARN_MSG = ""
+    try:
+        _SIM_PREWARN_MSG = _build_sim_prewarn(tool_name, args)
+    except Exception:
+        _SIM_PREWARN_MSG = ""
+
+
 def _combined_soft_advisory() -> str:
-    parts = [p for p in (_CLIFF_SHIELD_MSG, _V3C_ADVISORY) if p]
+    parts = [p for p in (_CLIFF_SHIELD_MSG, _V3C_ADVISORY, _SIM_PREWARN_MSG) if p]
     return "\n".join(parts)
 
 
@@ -2255,6 +2706,21 @@ def check_env_write_guard(tool_name, args):
     return None
 
 
+_FENCED_WRITE_TOOLS = frozenset(
+    (
+        "write_file",
+        "edit_file",
+        "apply_edits",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "Write",
+        "Edit",
+        "StrReplace",
+    )
+)
+
+
 def _split_scope_entries(raw):
     entries = []
     for part in str(raw).replace(":", ",").split(","):
@@ -2264,24 +2730,74 @@ def _split_scope_entries(raw):
     return entries
 
 
-def _path_in_lease(path, entries):
+def _resolve_glob_pattern(ent: str, base_cwd: str) -> str:
+    import posixpath
+
+    norm_ent = posixpath.normpath(ent)
+    parts = norm_ent.split("/")
+    prefix_parts = []
+    rest_parts = []
+    hit_glob = False
+    for part in parts:
+        if not hit_glob and not any(ch in part for ch in ("*", "?", "[")):
+            prefix_parts.append(part)
+        else:
+            hit_glob = True
+            rest_parts.append(part)
+    prefix = "/".join(prefix_parts) or ("/" if norm_ent.startswith("/") else "")
+    if prefix:
+        resolved_prefix = os.path.realpath(prefix if os.path.isabs(prefix) else os.path.join(base_cwd, prefix))
+    else:
+        resolved_prefix = base_cwd
+    if not rest_parts:
+        return resolved_prefix
+    return os.path.join(resolved_prefix, *rest_parts).replace("\\", "/")
+
+
+def _path_in_lease(path, entries, cwd=None):
     import fnmatch
-    norm = str(path).replace("\\", "/").strip()
+    import posixpath
+
+    norm = str(path or "").replace("\\", "/").strip()
     if not norm:
-        return True
-    base = os.path.basename(norm.rstrip("/"))
+        return False
+    try:
+        base_cwd = os.path.realpath(str(cwd or "").strip() or os.getcwd())
+        abs_target = os.path.realpath(norm if os.path.isabs(norm) else os.path.join(base_cwd, norm))
+    except Exception:
+        return False
+
+    base_root = base_cwd.rstrip("/")
     for entry in entries:
         ent = str(entry).replace("\\", "/").strip()
         if not ent:
             continue
-        if ent in norm or norm.startswith(ent):
-            return True
-        ent_prefix = ent.rstrip("/")
-        if ent_prefix and (norm == ent_prefix or norm.startswith(ent_prefix + "/")):
-            return True
+        has_glob = any(ch in ent for ch in ("*", "?", "["))
         try:
-            if fnmatch.fnmatch(norm, ent) or fnmatch.fnmatch(base, ent):
-                return True
+            if has_glob:
+                norm_ent = posixpath.normpath(ent)
+                if os.path.isabs(norm_ent):
+                    abs_pat = _resolve_glob_pattern(norm_ent, base_cwd)
+                    if fnmatch.fnmatch(abs_target, abs_pat):
+                        return True
+                else:
+                    if not (abs_target == base_cwd or abs_target.startswith(base_root + "/")):
+                        continue
+                    rel_target = os.path.relpath(abs_target, base_cwd).replace("\\", "/")
+                    if "/" in norm_ent:
+                        if fnmatch.fnmatch(rel_target, norm_ent):
+                            return True
+                    elif fnmatch.fnmatch(os.path.basename(abs_target), norm_ent):
+                        return True
+            else:
+                norm_ent = posixpath.normpath(ent)
+                abs_ent = os.path.realpath(
+                    norm_ent if os.path.isabs(norm_ent) else os.path.join(base_cwd, norm_ent)
+                )
+                if abs_ent == "/":
+                    return True
+                if abs_target == abs_ent or abs_target.startswith(abs_ent + "/"):
+                    return True
         except Exception:
             continue
     return False
@@ -2289,21 +2805,34 @@ def _path_in_lease(path, entries):
 
 def _collect_mutation_paths(tool_name, args):
     paths = []
-    if tool_name in ("write_file", "edit_file"):
-        p = args.get("Path") or args.get("path") or ""
-        if p:
-            paths.append(str(p))
-    elif str(tool_name).endswith("_apply_edits"):
-        edits = args.get("edits")
-        if isinstance(edits, str):
-            try:
-                edits = json.loads(edits)
-            except Exception:
-                edits = []
-        if isinstance(edits, list):
-            for item in edits:
-                if isinstance(item, dict) and item.get("path"):
-                    paths.append(str(item["path"]))
+    if not isinstance(args, dict):
+        return paths
+    seen = set()
+
+    def _add(val):
+        s = str(val or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            paths.append(s)
+
+    for k in ("Path", "path", "TargetFile", "file_path", "target_file"):
+        if args.get(k):
+            _add(args.get(k))
+
+    if tool_name == "apply_edits" or str(tool_name).endswith("_apply_edits") or tool_name == "multi_replace_file_content":
+        for list_key in ("edits", "ReplacementChunks"):
+            edits = args.get(list_key)
+            if isinstance(edits, str):
+                try:
+                    edits = json.loads(edits)
+                except Exception:
+                    edits = []
+            if isinstance(edits, list):
+                for item in edits:
+                    if isinstance(item, dict):
+                        for k in ("path", "Path", "file_path", "TargetFile", "target_file"):
+                            if item.get(k):
+                                _add(item.get(k))
     return paths
 
 
@@ -2327,28 +2856,102 @@ def check_large_write_guard(tool_name, args):
     return None
 
 
-def check_edict_lease_guard(tool_name, args):
-    """Block write/edit targets outside WM_SWARM_ALLOWED_PATHS when that lease is set."""
+def check_edict_lease_guard(tool_name, args, payload=None):
+    """Fail-closed GAS path fencing when WM_SWARM_ALLOWED_PATHS and/or WM_SWARM_LANE is set."""
     allowed_raw = os.environ.get("WM_SWARM_ALLOWED_PATHS") or ""
-    if not str(allowed_raw).strip():
+    lane_raw = os.environ.get("WM_SWARM_LANE") or ""
+    if not str(allowed_raw).strip() and not str(lane_raw).strip():
         return None
-    if tool_name not in ("write_file", "edit_file") and not str(tool_name).endswith("_apply_edits"):
+
+    effective_tool = str(tool_name or "")
+    effective_args = args
+    if effective_tool == "call_mcp_tool" and isinstance(args, dict):
+        sub = _unquote_mcp_str(
+            args.get("ToolName") if "ToolName" in args else (args.get("toolName") or args.get("tool_name") or "")
+        )
+        if sub not in _FENCED_WRITE_TOOLS and not sub.endswith("_apply_edits"):
+            return None
+        raw_sub_args = args.get("Arguments") if "Arguments" in args else args.get("arguments")
+        if isinstance(raw_sub_args, str):
+            try:
+                raw_sub_args = json.loads(raw_sub_args)
+            except Exception:
+                return {
+                    "decision": "deny",
+                    "reason": "[Edict Lease Guard] Malformed `Arguments` on fenced write/edit tool call (fail-closed).",
+                }
+        effective_tool = sub
+        effective_args = raw_sub_args if isinstance(raw_sub_args, dict) else {}
+
+    if effective_tool not in _FENCED_WRITE_TOOLS and not effective_tool.endswith("_apply_edits"):
         return None
+
+    lane_tag = f"lane `{lane_raw.strip()}` " if str(lane_raw).strip() else "this lane's "
     try:
         entries = _split_scope_entries(allowed_raw)
         if not entries:
-            return None
-        for raw_p in _collect_mutation_paths(tool_name, args):
-            if not _path_in_lease(raw_p, entries):
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[Edict Lease Guard] Write/edit blocked (fail-closed): {lane_tag}has no WM_SWARM_ALLOWED_PATHS allowlist."
+                ),
+            }
+
+        if not isinstance(effective_args, dict):
+            return {
+                "decision": "deny",
+                "reason": f"[Edict Lease Guard] Missing arguments on {lane_tag}fenced write/edit call (fail-closed).",
+            }
+
+        if effective_tool == "apply_edits" or effective_tool.endswith("_apply_edits"):
+            raw_edits = effective_args.get("edits")
+            if isinstance(raw_edits, str):
+                try:
+                    raw_edits = json.loads(raw_edits)
+                except Exception:
+                    return {
+                        "decision": "deny",
+                        "reason": f"[Edict Lease Guard] Unparseable `edits` payload on {lane_tag}fenced apply_edits call (fail-closed).",
+                    }
+            if isinstance(raw_edits, list):
+                for item in raw_edits:
+                    if not isinstance(item, dict) or not any(
+                        str(item.get(k) or "").strip()
+                        for k in ("path", "Path", "file_path", "TargetFile", "target_file")
+                    ):
+                        return {
+                            "decision": "deny",
+                            "reason": f"[Edict Lease Guard] Missing target path in {lane_tag}apply_edits entry (fail-closed).",
+                        }
+
+        paths = _collect_mutation_paths(effective_tool, effective_args)
+        if not paths:
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[Edict Lease Guard] Missing target path on `{effective_tool}` under {lane_tag}path fence (fail-closed)."
+                ),
+            }
+
+        base_cwd = (
+            effective_args.get("cwd")
+            or (payload.get("cwd") if isinstance(payload, dict) else None)
+            or os.getcwd()
+        )
+        for raw_p in paths:
+            if not _path_in_lease(raw_p, entries, cwd=base_cwd):
                 p = str(raw_p).replace("\\", "/").strip()
                 return {
                     "decision": "deny",
                     "reason": (
-                        f"[Edict Lease Guard] Target `{p}` is outside this lane's claimed scope ({allowed_raw})."
+                        f"[Edict Lease Guard] Target `{p}` is outside {lane_tag}claimed scope ({allowed_raw})."
                     ),
                 }
     except Exception:
-        return None
+        return {
+            "decision": "deny",
+            "reason": "[Edict Lease Guard] Path-fencing evaluation error (fail-closed).",
+        }
     return None
 
 
@@ -3151,6 +3754,15 @@ def _emit_host_ask(host: str, reason: str):
         emit({"decision": "force_ask", "reason": reason})
 
 
+def _emit_host_deny(host: str, reason: str):
+    if host == "cursor":
+        emit({"permission": "deny", "user_message": reason, "agent_message": reason})
+    elif host == "codex":
+        emit({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}})
+    else:
+        emit({"decision": "deny", "reason": reason})
+
+
 def handle_non_agy_pretool(host: str, event: str, payload: dict):
     ev = event or str(payload.get("hook_event_name") or "")
     tool_name = str(payload.get("tool_name") or "")
@@ -3165,6 +3777,9 @@ def handle_non_agy_pretool(host: str, event: str, payload: dict):
                 ti_dict = parsed
         except Exception:
             ti_dict = None
+
+    if host == "codex":
+        _arm_sim_prewarn(tool_name, ti_dict or {}, payload)
 
     if host == "cursor" and ev == "beforeShellExecution":
         cmd = str(payload.get("command") or (ti_dict or {}).get("command") or "")
@@ -3182,6 +3797,14 @@ def handle_non_agy_pretool(host: str, event: str, payload: dict):
 
     if host == "cursor" and ev == "beforeMCPExecution":
         args_mcp = ti_dict or {}
+        lg = check_edict_lease_guard(
+            "mcp_whitemagic-agy-kit_fast_apply_edits" if tool_name == "apply_edits" else tool_name,
+            args_mcp,
+            payload,
+        )
+        if lg:
+            _emit_host_deny(host, str(lg.get("reason") or "[Edict Lease Guard] Path outside allowed scope."))
+            return
         eg = check_env_write_guard(
             "mcp_whitemagic-agy-kit_fast_apply_edits" if tool_name == "apply_edits" else tool_name,
             args_mcp,
@@ -3206,6 +3829,11 @@ def handle_non_agy_pretool(host: str, event: str, payload: dict):
                 _emit_host_ask(host, kekkai_reason)
                 return
         _emit_host_allow(host)
+        return
+
+    lg_non_agy = check_edict_lease_guard(tool_name, ti_dict or {}, payload)
+    if lg_non_agy:
+        _emit_host_deny(host, str(lg_non_agy.get("reason") or "[Edict Lease Guard] Path outside allowed scope."))
         return
 
     if tool_name in ("Shell", "Bash", "shell", "exec_command", "run_command"):
@@ -3479,9 +4107,10 @@ def handle_call_mcp_tool(args, payload):
 
 
 def main():
-    global _CLIFF_SHIELD_MSG, _V3C_ADVISORY
+    global _CLIFF_SHIELD_MSG, _V3C_ADVISORY, _SIM_PREWARN_MSG
     _CLIFF_SHIELD_MSG = ""
     _V3C_ADVISORY = ""
+    _SIM_PREWARN_MSG = ""
     host = "agy"
     event = ""
     cli_args = sys.argv[1:]
@@ -3524,6 +4153,7 @@ def main():
 
     _arm_cliff_shield(payload)
     _arm_v3c_advisory(tool_name, args, payload)
+    _arm_sim_prewarn(tool_name, args, payload)
 
     # 1. Data-loss guard + Huginn-1 Kekkai / Muninn sim-audit neural firewall (<50ms fail-open)
     env_guard = check_env_write_guard(tool_name, args)
@@ -3538,7 +4168,7 @@ def main():
     if large_guard:
         emit(large_guard)
         return
-    lease_guard = check_edict_lease_guard(tool_name, args)
+    lease_guard = check_edict_lease_guard(tool_name, args, payload)
     if lease_guard:
         emit(lease_guard)
         return
@@ -3566,6 +4196,16 @@ def main():
             kekkai_reason = check_huginn_kekkai_socket(cmd)
             if kekkai_reason:
                 emit({"decision": "force_ask", "reason": kekkai_reason})
+                return
+            ioc_hit = check_citadel_ioc_cmd(cmd)
+            if ioc_hit:
+                emit({
+                    "decision": "force_ask",
+                    "reason": (
+                        f"[Citadel IOC Guard] Matched synced IOC signature `{ioc_hit}` in shell command/URL. "
+                        "Confirm explicitly before proceeding."
+                    ),
+                })
                 return
 
     conv_id_main = str(payload.get("conversationId") or "")

@@ -1,10 +1,8 @@
 {
   "mcpServers": {
     "fast": {
-      "command": "node",
-      "args": [
-        "${PLUGIN_ROOT}/dist/mcp-server.mjs"
-      ],
+      "command": "wm-turbo-mcp",
+      "args": [],
       "tools": {
         "batch_search": {
           "eager": true
