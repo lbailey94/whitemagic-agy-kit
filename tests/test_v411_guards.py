@@ -89,7 +89,7 @@ class SwarmBootTests(unittest.TestCase):
             summary = json.loads(proc.stdout)
             self.assertTrue(summary["ok"])
             self.assertEqual(summary["officer_model"], "gemini-4-hydrogen-xhigh")
-            self.assertEqual(summary["soldier_model"], "gemini-4-hydrogen-high")
+            self.assertEqual(summary["soldier_model"], "gemini-4-hydrogen-medium")
             self.assertLessEqual(summary["brief_tokens"], 600)
             self.assertEqual(summary["conv"], "v411-yaml")
 

@@ -1,10 +1,6 @@
 {
-  "command": "python3",
-  "args": [
-    "-S",
-    "-B",
-    "server.py"
-  ],
+  "command": "wm-sidecar",
+  "args": [],
   "restart_policy": "always",
   "display_name": "WhiteMagic AGY Telemetry & Handoff",
   "description": "Zero-dependency local sidecar showing live AGY cache-hit/model-flip telemetry, ready CliffCompaction handoff crystals, wm-receipt/1.2 CPR ledger, and Sangha bridge status.",

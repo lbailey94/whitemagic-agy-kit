@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[1]
@@ -115,7 +116,7 @@ class CompressAuditAndFrictionTests(unittest.TestCase):
             # Synthetic Dream Digest telemetry
             wm_share = home / ".local" / "share" / "whitemagic"
             wm_share.mkdir(parents=True)
-            now_iso = "2026-12-08T00:00:00+00:00"
+            now_iso = datetime.now(timezone.utc).isoformat()
             (wm_share / "sim_ledger.jsonl").write_text(
                 json.dumps(
                     {

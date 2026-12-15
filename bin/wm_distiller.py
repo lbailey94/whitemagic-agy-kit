@@ -593,6 +593,109 @@ def format_crystal_markdown(
     return "\n".join(lines)
 
 
+def distill_braid_traces(
+    traces_dir: Path | None = None,
+    distilled_dir: Path | None = None,
+    *,
+    dry_run: bool = False,
+    max_per_run: int = 500,
+) -> dict[str, Any]:
+    """Idempotently and incrementally distill Braid Oracle v1 JSONL traces into distilled/."""
+    tdir = traces_dir or Path(
+        os.environ.get("WM_BRAID_TRACES_DIR")
+        or str(Path.home() / ".local" / "share" / "whitemagic" / "braid_oracle" / "traces" / "v1")
+    )
+    ddir = distilled_dir or Path(
+        os.environ.get("WM_BRAID_DISTILLED_DIR")
+        or str(Path.home() / ".local" / "share" / "whitemagic" / "braid_oracle" / "distilled")
+    )
+    if not tdir.is_dir():
+        return {"ok": True, "distilled_total": 0, "new_distilled": 0, "files_scanned": 0}
+
+    manifest_path = ddir / "manifest.json"
+    manifest: dict[str, Any] = {"version": 1, "files": {}, "seen_ids": [], "distilled_total": 0}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except Exception:
+            pass
+
+    files_meta = manifest.get("files") if isinstance(manifest.get("files"), dict) else {}
+    seen_list = manifest.get("seen_ids") if isinstance(manifest.get("seen_ids"), list) else []
+    seen_ids = set(str(x) for x in seen_list[-5000:])
+    distilled_total = int(manifest.get("distilled_total") or len(seen_ids))
+    new_distilled = 0
+    files_scanned = 0
+    out_rows: list[str] = []
+
+    for fpath in sorted(tdir.glob("*.jsonl")):
+        try:
+            st = fpath.stat()
+        except OSError:
+            continue
+        f_sig = {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
+        if files_meta.get(fpath.name) == f_sig:
+            continue
+        files_scanned += 1
+        try:
+            lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw in lines:
+            raw = raw.strip()
+            if not raw or not raw.startswith("{"):
+                continue
+            try:
+                rec = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            tid = str(rec.get("trace_id") or "").strip()
+            if not tid:
+                tid = f"{fpath.name}:{hash(raw)}"
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            seen_list.append(tid)
+            new_distilled += 1
+            distilled_total += 1
+            if not dry_run and len(out_rows) < max_per_run:
+                compact = {
+                    "trace_id": tid,
+                    "ts": str(rec.get("timestamp_utc") or ""),
+                    "op": str(rec.get("operation") or ""),
+                    "track": str(rec.get("track") or ""),
+                    "backend": str(rec.get("backend") or ""),
+                }
+                out_rows.append(json.dumps(compact, ensure_ascii=False))
+        files_meta[fpath.name] = f_sig
+
+    if not dry_run and (new_distilled > 0 or files_scanned > 0):
+        ddir.mkdir(parents=True, exist_ok=True)
+        if out_rows:
+            out_file = ddir / "distilled_traces.jsonl"
+            with out_file.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(out_rows) + "\n")
+        manifest["version"] = 1
+        manifest["files"] = files_meta
+        manifest["seen_ids"] = seen_list[-5000:]
+        manifest["distilled_total"] = distilled_total
+        manifest["updated_at"] = datetime.now(timezone.utc).isoformat()
+        tmp = manifest_path.with_name(f".{manifest_path.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, manifest_path)
+
+    return {
+        "ok": True,
+        "distilled_total": distilled_total,
+        "new_distilled": new_distilled,
+        "files_scanned": files_scanned,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         prog="wm_distiller",

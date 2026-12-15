@@ -158,8 +158,115 @@ def _write_json_atomic(path: Path, obj: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(obj, fh)
+        json.dump(obj, fh, indent=2)
     os.replace(tmp, path)
+
+
+def _resolve_bandit_context(model: str, contexts: dict, explicit_ctx: str = "") -> str | None:
+    if explicit_ctx and explicit_ctx in contexts:
+        return explicit_ctx
+    low = model.lower()
+    for ctx_name, arms in contexts.items():
+        if isinstance(arms, dict) and model in arms:
+            return ctx_name
+    if "neon" in low:
+        return "S4" if "S4" in contexts else None
+    if "hydrogen" in low:
+        if "high" in low and "S3-high" in contexts:
+            return "S3-high"
+        if "low" in low and "S3-low" in contexts:
+            return "S3-low"
+        if "S3-medium" in contexts:
+            return "S3-medium"
+    if "wm-judge" in low and "S2" in contexts:
+        return "S2"
+    if "gemma3:4b" in low and "S1" in contexts:
+        return "S1"
+    if "gemma3:1b" in low and "S0" in contexts:
+        return "S0"
+    return None
+
+
+def _update_router_bandit(payload: dict, stats: dict, regime: str, now: float) -> bool:
+    """Atomically update router_bandit.json arm stats from stop outcome, rejecting Claude/Grok."""
+    if os.environ.get("WM_ROUTER_BANDIT_OFF") == "1":
+        return False
+    bandit_path = Path(
+        os.environ.get("WM_ROUTER_BANDIT_PATH")
+        or str(Path.home() / ".local" / "share" / "whitemagic" / "router_bandit.json")
+    )
+    if not bandit_path.is_file():
+        return False
+    model = str(stats.get("model") or payload.get("model") or "").strip()
+    if not model:
+        return False
+    low_m = model.lower()
+    # Policy invariant: NO_CLAUDE=1 / NO_GROK=1
+    if any(banned in low_m for banned in ("claude", "anthropic", "grok", "xai")):
+        return False
+
+    try:
+        data = json.loads(bandit_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    contexts = data.get("contexts")
+    if not isinstance(contexts, dict) or not contexts:
+        return False
+
+    explicit_ctx = str(payload.get("bandit_context") or os.environ.get("WM_BANDIT_CONTEXT") or "").strip()
+    ctx_key = _resolve_bandit_context(model, contexts, explicit_ctx)
+    if not ctx_key or not isinstance(contexts.get(ctx_key), dict):
+        return False
+
+    reason = str(payload.get("terminationReason") or "").lower()
+    clean_exit = not any(bad in reason for bad in ("error", "abort", "fail", "crash", "timeout"))
+    reward = 0.6 if clean_exit else 0.1
+    regime_bonus = {"nominal": 0.3, "conserving": 0.2, "stressed": 0.1, "critical": 0.0}.get(regime, 0.1)
+    reward += regime_bonus
+
+    raw_lat = payload.get("latency_ms") if payload.get("latency_ms") is not None else stats.get("latency_ms")
+    try:
+        latency_ms = float(raw_lat) if raw_lat is not None else 0.0
+    except (TypeError, ValueError):
+        latency_ms = 0.0
+    if latency_ms > 0:
+        if latency_ms <= 5000:
+            reward += 0.1
+        elif latency_ms <= 20000:
+            reward += 0.05
+    else:
+        reward += 0.1
+    reward = max(0.0, min(1.0, reward))
+
+    arms = contexts[ctx_key]
+    arm = arms.get(model)
+    if not isinstance(arm, dict):
+        arm = {
+            "alpha": 1.0,
+            "beta": 1.0,
+            "pulls": 0,
+            "mean_reward": 0.0,
+            "avg_latency_ms": 0.0,
+            "cost_usd": 0.0,
+            "source": "live_stop",
+        }
+        arms[model] = arm
+
+    pulls = int(arm.get("pulls") or 0)
+    old_mean = float(arm.get("mean_reward") or 0.0)
+    new_pulls = pulls + 1
+    arm["pulls"] = new_pulls
+    arm["alpha"] = round(float(arm.get("alpha") or 1.0) + reward, 4)
+    arm["beta"] = round(float(arm.get("beta") or 1.0) + (1.0 - reward), 4)
+    arm["mean_reward"] = round((old_mean * pulls + reward) / new_pulls, 4)
+    if latency_ms > 0:
+        old_lat = float(arm.get("avg_latency_ms") or 0.0)
+        arm["avg_latency_ms"] = round((old_lat * pulls + latency_ms) / new_pulls, 2)
+    data["updated_at"] = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _write_json_atomic(bandit_path, data)
+    return True
 
 
 def _write_vitals(
@@ -1439,6 +1546,10 @@ def main():
                 pass
             try:
                 _emit_swarm_stop_beacon(payload, stats, now)
+            except Exception:
+                pass
+            try:
+                _update_router_bandit(payload, stats, regime, now)
             except Exception:
                 pass
             pre200k_thresh = 190_000 if is_neon else 195_000

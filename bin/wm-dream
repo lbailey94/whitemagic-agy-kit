@@ -12,10 +12,19 @@ for zero-latency Turn-0 SessionStart injection.
 import argparse
 import json
 import os
+import sys
 import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+
+_BIN_DIR = Path(__file__).resolve().parent
+if str(_BIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_BIN_DIR))
+try:
+    from wm_distiller import distill_braid_traces
+except Exception:
+    distill_braid_traces = None
 
 HOME = Path.home()
 DATA_DIR = HOME / ".local" / "share" / "whitemagic"
@@ -80,6 +89,31 @@ def load_jsonl(path, tail_lines=600):
         except Exception:
             continue
     return out
+
+
+def _audit_sim_contradictions(sim_rows: list[dict], cutoff: float) -> int:
+    """Lightweight WMv10 catuskoti / SIM contradiction summary check."""
+    kept_targets: set[str] = set()
+    failed_targets: set[str] = set()
+    explicit = 0
+    for r in sim_rows:
+        if not isinstance(r, dict):
+            continue
+        ts_epoch = _parse_iso_ts(r.get("ts"))
+        if ts_epoch is not None and ts_epoch < cutoff:
+            continue
+        if r.get("contradiction") or str(r.get("catuskoti") or "").lower() in ("both", "neither", "contradiction"):
+            explicit += 1
+        ev = str(r.get("event") or "").lower()
+        status = str(r.get("status") or "").lower()
+        target = str(r.get("target") or r.get("domain") or "").strip().lower()
+        if not target:
+            continue
+        if ev == "experiment" and status == "kept":
+            kept_targets.add(target)
+        elif (ev == "experiment" and status in ("failed", "reverted")) or ev == "tool_failure":
+            failed_targets.add(target)
+    return explicit + len(kept_targets & failed_targets)
 
 
 def main():
@@ -201,11 +235,21 @@ def main():
             f"  - wm-squeeze: {len(sq_rows)} cmds | saved {sq_saved/1024:.1f} KB ({pct:.0f}%, ~{sq_saved//4:,} tok)"
         )
     if fail_counts:
-        top_items = [f"({n}x) {_trunc_word(k, 68)}" for k, n in fail_counts.most_common(2)]
-        lines.append(f"  - Top failures: {_trunc_word('; '.join(top_items), 148)}")
+        top_items = [f"({n}x) {_trunc_word(k, 48)}" for k, n in fail_counts.most_common(2)]
+        lines.append(f"  - Top failures: {_trunc_word('; '.join(top_items), 100)}")
     if spill_counts:
         top_kind, top_cnt = spill_counts.most_common(1)[0]
         lines.append(f"  - Spills ({len(spill_rows)}): {top_cnt}x {top_kind} (prefer scripts >25KB)")
+    braid_res = {"distilled_total": 0, "new_distilled": 0}
+    if distill_braid_traces is not None:
+        try:
+            braid_res = distill_braid_traces(dry_run=args.dry_run)
+        except Exception:
+            braid_res = {"distilled_total": 0, "new_distilled": 0}
+    contradictions = _audit_sim_contradictions(sim_rows, cutoff)
+    lines.append(
+        f"  - Braid: {braid_res.get('distilled_total', 0)} dist | Catuskoti: {contradictions} contra"
+    )
     hms_h1 = DATA_DIR / "huginn1_estate.hms"
     hms_m4 = DATA_DIR / "muninn4_hippocampus.hms"
     if hms_h1.exists() or hms_m4.exists():

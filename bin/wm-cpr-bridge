@@ -41,6 +41,35 @@ def _redact_home(val: str) -> str:
     return val
 
 
+def _resolve_rust_cpr_verifier() -> str | None:
+    env_b = os.environ.get("WM_CPR_VERIFY_BIN", "").strip()
+    if env_b:
+        p = Path(env_b).expanduser()
+        return str(p) if (p.is_file() and os.access(p, os.X_OK)) else None
+    w = shutil.which("continuity-receipt-verify-rs")
+    if w:
+        return w
+    lb = Path.home() / ".local" / "bin" / "continuity-receipt-verify-rs"
+    return str(lb) if (lb.is_file() and os.access(lb, os.X_OK)) else None
+
+
+def _verify_with_rust_cpr(receipt_path: Path) -> dict:
+    vbin = _resolve_rust_cpr_verifier()
+    if not vbin:
+        return {"available": False, "verdict": "fallback_python"}
+    try:
+        proc = subprocess.run([vbin, str(receipt_path)], capture_output=True, text=True, timeout=3)
+        data = json.loads(proc.stdout or "{}") if (proc.stdout or "").strip().startswith("{") else {}
+        return {
+            "available": True,
+            "returncode": proc.returncode,
+            "verdict": str(data.get("verdict") or ("TRUSTED" if proc.returncode == 0 else "UNTRUSTED")),
+            "errors": data.get("errors") or [],
+        }
+    except Exception as exc:
+        return {"available": False, "verdict": "fallback_python", "error": str(exc)[:120]}
+
+
 def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
     if not receipt_path.is_file():
         return {"valid": False, "schema": "", "digest": "", "sig_status": "error", "error": f"Receipt not found: {receipt_path}", "receipt": {}}
@@ -84,7 +113,42 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
             return {"valid": False, "schema": schema, "digest": "", "sig_status": "error", "error": "Missing or empty receipts array", "receipt": rec}
         canon = json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         digest = "sha256:" + hashlib.sha256(canon).hexdigest()
-        return {"valid": True, "schema": schema, "digest": digest, "sig_status": "ed25519-bundle", "error": "", "receipt": rec}
+        rust_res = _verify_with_rust_cpr(receipt_path)
+        if rust_res.get("available"):
+            verdict = str(rust_res.get("verdict") or "").upper()
+            if verdict == "UNTRUSTED":
+                errs = rust_res.get("errors") or []
+                return {
+                    "valid": False,
+                    "schema": schema,
+                    "digest": digest,
+                    "sig_status": "rust-untrusted",
+                    "verified_status": "untrusted",
+                    "rust_cpr_verify": rust_res,
+                    "error": f"Rust CPR verifier returned UNTRUSTED: {errs[:2]}",
+                    "receipt": rec,
+                }
+            sig_status = f"rust-{verdict.lower()}" if verdict else "rust-verified"
+            return {
+                "valid": True,
+                "schema": schema,
+                "digest": digest,
+                "sig_status": sig_status,
+                "verified_status": sig_status,
+                "rust_cpr_verify": rust_res,
+                "error": "",
+                "receipt": rec,
+            }
+        return {
+            "valid": True,
+            "schema": schema,
+            "digest": digest,
+            "sig_status": "ed25519-bundle",
+            "verified_status": "fallback_python",
+            "rust_cpr_verify": rust_res,
+            "error": "",
+            "receipt": rec,
+        }
 
     digest = str(rec.get("crystal_sha256") or rec.get("receipt_sha256") or "")
     if not digest:
@@ -162,6 +226,7 @@ def translate_to_wm_receipt(rec: dict, res: dict) -> dict:
         "source_schema": src_schema,
         "crystal_sha256": res["digest"],
         "sig_status": res["sig_status"],
+        "verified_status": res.get("verified_status") or res["sig_status"],
         "task_id": task_id,
         "slot_id": slot_id,
         "sandbox_class": sandbox_class,

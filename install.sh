@@ -347,8 +347,9 @@ fast_tools_cfg = {
     "code_graph": {"eager": True},
 }
 if turbo_rs.is_file() and os.access(turbo_rs, os.X_OK):
+    cmd_turbo = "wm-turbo-mcp" if shutil.which("wm-turbo-mcp") == str(turbo_rs) else str(turbo_rs)
     servers["fast"] = {
-        "command": str(turbo_rs),
+        "command": cmd_turbo,
         "args": [],
         "tools": fast_tools_cfg,
     }
@@ -397,7 +398,8 @@ sc_json = target_plugin / "sidecars" / "wm-sidecar" / "sidecar.json"
 if rs_sidecar.is_file() and sc_json.is_file():
     try:
         sc_cfg = json.loads(sc_json.read_text(encoding="utf-8"))
-        sc_cfg["command"] = str(rs_sidecar)
+        cmd_sc = "wm-sidecar" if shutil.which("wm-sidecar") == str(rs_sidecar) else str(rs_sidecar)
+        sc_cfg["command"] = cmd_sc
         sc_cfg["args"] = []
         sc_json.write_text(json.dumps(sc_cfg, indent=2) + "\n", encoding="utf-8")
         print(f"Wired native Rust wm-sidecar in {sc_json}")

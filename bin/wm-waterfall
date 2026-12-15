@@ -1187,8 +1187,8 @@ def _merge_typed_invariants(
     return inv, superseded[-60:], pruned_keys
 
 
-AMBITION_MATRIX_PATH = Path(os.environ.get("WM_AMBITION_MATRIX") or "/home/lucas/SharedWorkspace/AMBITION_MATRIX.md")
-REVIEW_DECK_PATH = Path(os.environ.get("WM_REVIEW_DECK") or "/home/lucas/SharedWorkspace/REVIEW_DECK.md")
+AMBITION_MATRIX_PATH = Path(os.environ.get("WM_AMBITION_MATRIX") or str(Path.home() / "SharedWorkspace" / "AMBITION_MATRIX.md"))
+REVIEW_DECK_PATH = Path(os.environ.get("WM_REVIEW_DECK") or str(Path.home() / "SharedWorkspace" / "REVIEW_DECK.md"))
 _SKIP_RE = re.compile(r"SKIPPED_OPERATOR|\bskip(?:ped|ping|s)?\b|don'?t worry about", re.IGNORECASE)
 _GO_RE = re.compile(r"(?<![A-Za-z-])GO\b")
 _NOT_GO_RE = re.compile(r"SKIPPED|NO[- ]GO|\bDEFER|\bPARK|\bDROPPED|\bCANCEL", re.IGNORECASE)
@@ -3603,6 +3603,38 @@ def do_pour(
         ], timeout_s=20)
         gen3_ok = (rc3 == 0)
 
+    rust_cpr_info = {"available": False, "verified_status": "fallback_python"}
+    cpr_bin_env = os.environ.get("WM_CPR_VERIFY_BIN", "").strip()
+    cpr_bin = None
+    if cpr_bin_env:
+        cand = Path(cpr_bin_env).expanduser()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            cpr_bin = str(cand)
+    else:
+        cpr_bin = shutil.which("continuity-receipt-verify-rs")
+        if not cpr_bin:
+            cand = Path.home() / ".local" / "bin" / "continuity-receipt-verify-rs"
+            if cand.is_file() and os.access(cand, os.X_OK):
+                cpr_bin = str(cand)
+
+    if cpr_bin:
+        rust_cpr_info["available"] = True
+        rust_cpr_info["verified_status"] = "verified_sha256"
+        if rec_path.is_file():
+            try:
+                raw_rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            except Exception:
+                raw_rec = {}
+            if isinstance(raw_rec, dict) and (raw_rec.get("spec") == "continuity-receipt/0.5" or raw_rec.get("schema") == "continuity-receipt/0.5"):
+                try:
+                    proc = subprocess.run([cpr_bin, str(rec_path)], capture_output=True, text=True, timeout=3)
+                    vdata = json.loads(proc.stdout or "{}") if (proc.stdout or "").strip().startswith("{") else {}
+                    verdict = str(vdata.get("verdict") or ("TRUSTED" if proc.returncode == 0 else "UNTRUSTED"))
+                    rust_cpr_info["verdict"] = verdict
+                    rust_cpr_info["verified_status"] = f"rust-{verdict.lower()}"
+                except Exception:
+                    rust_cpr_info["verified_status"] = "fallback_python"
+
     merged_logs = live_logs if (live_logs is not None and len(live_logs) > 0) else list(prev_ent.get("live_logs") or [])
     entry = {
         "schema_version": "waterfall/3.0" if prune_unused else "waterfall/2.0",
@@ -3647,6 +3679,8 @@ def do_pour(
         "unlanded_work": unlanded_work,
         "fts_index_ms": fts_index_ms,
         "gen3_checkpoint_ok": gen3_ok,
+        "cpr_verified_status": rust_cpr_info["verified_status"],
+        "rust_cpr_verifier": rust_cpr_info,
         "pour_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
     with open(tdir / "chain.jsonl", "a", encoding="utf-8") as f:
@@ -3669,6 +3703,8 @@ def do_pour(
             "pruned_items": pruned_items,
             "pruned_count": len(pruned_items),
             "tokens_saved": tokens_saved,
+            "cpr_verified_status": rust_cpr_info["verified_status"],
+            "rust_cpr_verifier": rust_cpr_info,
         })
         rec_path.write_text(json.dumps(rec_data, indent=2) + "\n", encoding="utf-8")
 

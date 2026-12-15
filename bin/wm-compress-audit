@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-DEFAULT_REPOS_DIR = "/home/lucas/Desktop/front burner/repos"
+DEFAULT_REPOS_DIR = str(Path.home() / "Desktop" / "front burner" / "repos")
 OVERSIZED_SKILL_DESC_CHARS = 250
 BYTES_PER_TOKEN = 4
 SKIP_WALK_DIRS = frozenset(
