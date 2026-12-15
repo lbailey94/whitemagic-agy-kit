@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""wm-hologram-refresh — Daily non-destructive .hms backup & expanded Gen3 crystal ingestion.
+
+Keeps ~/.local/share/whitemagic/huginn1_estate.hms and muninn4_hippocampus.hms fresh
+beyond the 28-crystal pilot by folding Gen3 recall topics, dream_insights, vault
+skeletons, open_loops, and kept SIM experiments.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+WM_DIR = Path(os.environ.get("WM_SHARE_DIR", str(Path.home() / ".local" / "share" / "whitemagic")))
+GEN3_STORE = Path(os.environ.get("WM_GEN3_STORE", str(WM_DIR / "gen3")))
+SIM_LEDGER = Path(os.environ.get("WM_SIM_LEDGER", str(WM_DIR / "sim_ledger.jsonl")))
+HUGINN_HMS = Path(os.environ.get("WM_HUGINN_HMS", str(WM_DIR / "huginn1_estate.hms")))
+MUNINN_HMS = Path(os.environ.get("WM_MUNINN_HMS", str(WM_DIR / "muninn4_hippocampus.hms")))
+BACKUP_DIR = Path(os.environ.get("WM_HMS_BACKUP_DIR", str(WM_DIR / "hms_backups")))
+
+TOPIC_CRYSTALS: List[Tuple[str, str, str]] = [
+    ("ILLIUM", "illium_status", "phase3_4_complete_66.67pct_BF16_0_stale"),
+    ("Yin-Yang dual phase", "yinyang_dual_phase", "9stage_YinExtractor_composable_pipeline"),
+    ("Mozilla Track II", "mozilla_track_ii", "LOI_send_pack_Landlock_SCITT_CPR"),
+    ("W3C WD3 CPR", "w3c_wd3_cpr", "80_80_parity_21_21_receipts_308_hostile"),
+    ("fireworks-repro-bench", "fireworks_repro_bench", "reproducible_inference_ttft_quant_eval"),
+    ("whitemagic-agy-kit", "whitemagic_agy_kit", "v4.11.0_5_eager_fast_tools_wm_squeeze"),
+    ("Winget", "winget_package", "windows_cli_manifest_continuity_receipt"),
+    ("BABILong", "babilong_eval", "long_context_needle_neurips2026_eval"),
+    ("PLE", "ple_gate25", "v2.10_harbor_gate25_687_pytest_pass"),
+    ("Safe-Rust RLTT", "safe_rust_rltt", "forbid_unsafe_code_ternary_tm7b_v2_v6"),
+    ("Landlock", "landlock_policy", "linux_lsm_kernel_confinement_sandbox"),
+    ("Kekkai", "kekkai_firewall", "pretooluse_zero_trust_veto_neg0_50ms"),
+    ("Huginn", "huginn_organ", "system0_huginn3_school_v4_route_sutra"),
+    ("Muninn", "muninn_organ", "system1_muninn6_school_v4_hippocampal_hms"),
+    ("Valkyrie", "valkyrie_organ", "system2_valkyrie_m3_formal_prover_r4"),
+    ("Gan Ying", "gan_ying_bus", "v2_resonance_event_bus_telemetry"),
+    ("Lakshmi", "lakshmi_homeostasis", "vitals_json_context_clamp_anti_bloat"),
+    ("Mandala", "mandala_gate", "cpr_cryptographic_provenance_seal"),
+    ("Sutra", "sutra_compiler", "12token_thought_glyph_28gana_64hexagram"),
+    ("Sangha", "sangha_coord", "whiteboard_group_chat_leases_port_8787"),
+    ("Adaptive Router", "adaptive_router", "s0_s4_ladder_no_claude_no_grok"),
+    ("Hologram Refresh", "hologram_refresh", "daily_0430_hms_backup_gen3_crystal_ingest"),
+    ("Colab CLI", "colab_cli_auth", "google_colab_cli_oauth_use_cli_not_mcp"),
+    ("SCITT", "scitt_provenance", "ietf_scitt_signed_statement_receipts"),
+]
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _extract_gen3_summary(topic: str) -> str:
+    wm3_bin = shutil.which("wm3") or str(Path.home() / ".local" / "bin" / "wm3")
+    if not Path(wm3_bin).exists() or not GEN3_STORE.exists():
+        return "gen3_active"
+    try:
+        p = subprocess.run(
+            [wm3_bin, "--store", str(GEN3_STORE), "recall", topic, "--limit", "1"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        for ln in p.stdout.splitlines():
+            s = ln.strip()
+            if s.startswith("[1]"):
+                return s[:90]
+    except Exception:
+        pass
+    return "gen3_active"
+
+
+def _read_jsonl_tail(path: Path, max_lines: int = 200) -> List[Dict[str, Any]]:
+    if not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    out: List[Dict[str, Any]] = []
+    for raw in lines[-max_lines:]:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except Exception:
+            continue
+    return out
+
+
+def collect_expanded_crystals(max_crystals: int = 64) -> List[Dict[str, str]]:
+    """Collect >28 crystals from Gen3 recall, dream_insights, vault, open_loops, and SIM ledger."""
+    crystals: List[Dict[str, str]] = []
+
+    for idx, (topic, key, val) in enumerate(TOPIC_CRYSTALS, start=1):
+        rec_ref = _extract_gen3_summary(topic)
+        crystals.append({
+            "source": "gen3_topic",
+            "key": key,
+            "event": f"[T{idx}|UPDATE] Set {key} = {val} [ACTIVE:{val}] ({rec_ref}).",
+        })
+
+    # Dream insights (high-utility)
+    dreams = [
+        r for r in _read_jsonl_tail(GEN3_STORE / "dream_insights.jsonl", 200)
+        if float(r.get("utility_score") or 0.0) >= 0.85
+    ]
+    for d in dreams[-16:]:
+        idx = len(crystals) + 1
+        rel = str(d.get("relation_type") or "Insight")
+        src = str(d.get("source_concept") or "src")[:24]
+        tgt = str(d.get("target_concept") or "tgt")[:24]
+        rec = str(d.get("actionable_recommendation") or d.get("hypothesis") or "")[:96]
+        key = f"dream_{rel.lower()[:18]}_{idx}"
+        crystals.append({
+            "source": "dream_insights",
+            "key": key,
+            "event": f"[T{idx}|UPDATE] Set {key} = {src}->{tgt} [ACTIVE:{src}->{tgt}] ({rec}).",
+        })
+
+    # Vault action skeletons
+    vault_rows = [
+        r for r in _read_jsonl_tail(GEN3_STORE / "vault.jsonl", 120)
+        if not r.get("deprecated") and float(r.get("rolling_utility") or 0.0) >= 0.90
+    ]
+    for v in vault_rows[-12:]:
+        idx = len(crystals) + 1
+        name = str(v.get("name") or "skel")[:36]
+        tier = str(v.get("tier") or "Standard")
+        key = f"vault_{idx}"
+        crystals.append({
+            "source": "gen3_vault",
+            "key": key,
+            "event": f"[T{idx}|UPDATE] Set {key} = {name}:{tier} [ACTIVE:{name}].",
+        })
+
+    # Open loops
+    for ol in _read_jsonl_tail(GEN3_STORE / "open_loops.jsonl", 40)[-8:]:
+        idx = len(crystals) + 1
+        lid = str(ol.get("loop_id") or f"loop_{idx}")
+        dom = str(ol.get("curiosity_domain") or "void")[:32]
+        key = f"openloop_{lid.replace('-', '_')}"
+        crystals.append({
+            "source": "open_loops",
+            "key": key,
+            "event": f"[T{idx}|UPDATE] Set {key} = {dom} [ACTIVE:{lid}].",
+        })
+
+    # Kept SIM experiments
+    sim_kept = [
+        r for r in _read_jsonl_tail(SIM_LEDGER, 200)
+        if r.get("event") == "experiment" and r.get("status") == "kept"
+    ]
+    for s in sim_kept[-16:]:
+        idx = len(crystals) + 1
+        grp = str(s.get("problem_group") or "exp")[:24]
+        tgt = str(s.get("target") or "ok")[:48]
+        key = f"sim_{grp}"
+        crystals.append({
+            "source": "sim_ledger",
+            "key": key,
+            "event": f"[T{idx}|UPDATE] Set {key} = {tgt} [ACTIVE:{tgt}].",
+        })
+
+    return crystals[:max(1, max_crystals)]
+
+
+def backup_hms_files(stamp: str, keep_last: int = 7, dry_run: bool = False) -> List[Dict[str, Any]]:
+    """Non-destructive timestamped backup of existing .hms files before refresh."""
+    results: List[Dict[str, Any]] = []
+    if not dry_run:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    for src in (HUGINN_HMS, MUNINN_HMS):
+        if not src.is_file() or src.stat().st_size == 0:
+            results.append({"src": str(src), "status": "missing_or_empty"})
+            continue
+        dst = BACKUP_DIR / f"{src.name}.bak-{stamp}"
+        entry: Dict[str, Any] = {
+            "src": str(src),
+            "backup": str(dst),
+            "bytes": src.stat().st_size,
+            "sha256": _sha256_file(src),
+        }
+        if not dry_run:
+            shutil.copy2(src, dst)
+            # Prune only backups created by this tool in BACKUP_DIR beyond keep_last
+            existing = sorted(BACKUP_DIR.glob(f"{src.name}.bak-*"))
+            for old in existing[:-keep_last]:
+                old.unlink(missing_ok=True)
+            entry["status"] = "backed_up"
+        else:
+            entry["status"] = "dry_run_would_backup"
+        results.append(entry)
+    return results
+
+
+def _fold_crystals(crystals: List[Dict[str, str]], max_new: int = 16) -> Dict[str, Any]:
+    subprocess.run(["wm-huginn", "daemon-start"], check=True, capture_output=True, text=True, timeout=20)
+    subprocess.run(["wm-muninn", "daemon-start"], check=True, capture_output=True, text=True, timeout=20)
+
+    h_margins: List[float] = []
+    h_t0 = time.perf_counter()
+    for c in crystals:
+        p = subprocess.run(
+            ["wm-huginn", "hms-sync", c["event"], "--key", c["key"], "--hms-path", str(HUGINN_HMS), "--max-new", str(max_new)],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if p.returncode != 0:
+            raise RuntimeError(f"wm-huginn hms-sync failed: {p.stderr.strip()}")
+        try:
+            row = json.loads(p.stdout)
+            h_margins.append(float(row.get("conformal_pick_margin") or 0.0))
+        except Exception:
+            pass
+    h_wall = time.perf_counter() - h_t0
+
+    m_margins: List[float] = []
+    m_t0 = time.perf_counter()
+    for c in crystals:
+        p = subprocess.run(
+            ["wm-muninn", "handoff", c["event"], "--key", c["key"], "--hms-path", str(MUNINN_HMS), "--max-new", str(max_new)],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if p.returncode != 0:
+            raise RuntimeError(f"wm-muninn handoff failed: {p.stderr.strip()}")
+        try:
+            row = json.loads(p.stdout)
+            m_margins.append(float(row.get("conformal_pick_margin") or 0.0))
+        except Exception:
+            pass
+    m_wall = time.perf_counter() - m_t0
+
+    def _stats(vals: List[float]) -> Dict[str, Any]:
+        if not vals:
+            return {"count": 0, "mean": 0.0, "max": 0.0, "ge_5_0": 0}
+        return {
+            "count": len(vals),
+            "mean": round(sum(vals) / len(vals), 3),
+            "max": round(max(vals), 3),
+            "ge_5_0": sum(1 for v in vals if v >= 5.0),
+        }
+
+    return {
+        "huginn": {
+            "hms_path": str(HUGINN_HMS),
+            "bytes": HUGINN_HMS.stat().st_size if HUGINN_HMS.is_file() else 0,
+            "sha256": _sha256_file(HUGINN_HMS) if HUGINN_HMS.is_file() else "",
+            "wall_sec": round(h_wall, 2),
+            "pick_margin": _stats(h_margins),
+        },
+        "muninn": {
+            "hms_path": str(MUNINN_HMS),
+            "bytes": MUNINN_HMS.stat().st_size if MUNINN_HMS.is_file() else 0,
+            "sha256": _sha256_file(MUNINN_HMS) if MUNINN_HMS.is_file() else "",
+            "wall_sec": round(m_wall, 2),
+            "pick_margin": _stats(m_margins),
+        },
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Daily non-destructive .hms backup and expanded Gen3 crystal refresh")
+    ap.add_argument("--dry-run", action="store_true", help="Plan backups & crystal ingestion without modifying .hms files")
+    ap.add_argument("--max-crystals", type=int, default=64, help="Maximum crystals to ingest (default: 64, >28 pilot)")
+    ap.add_argument("--max-new", type=int, default=16, help="Max new tokens per hms-sync/handoff step")
+    args = ap.parse_args()
+
+    t_start = time.perf_counter()
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backups = backup_hms_files(stamp, dry_run=args.dry_run)
+    crystals = collect_expanded_crystals(max_crystals=args.max_crystals)
+
+    source_counts: Dict[str, int] = {}
+    for c in crystals:
+        src = c["source"]
+        source_counts[src] = source_counts.get(src, 0) + 1
+
+    out: Dict[str, Any] = {
+        "status": "dry_run_ok" if args.dry_run else "refreshed",
+        "timestamp_utc": stamp,
+        "crystals_planned": len(crystals),
+        "exceeds_28_pilot": len(crystals) > 28,
+        "source_counts": source_counts,
+        "backups": backups,
+    }
+    if not args.dry_run:
+        out["fold"] = _fold_crystals(crystals, max_new=args.max_new)
+    out["wall_sec"] = round(time.perf_counter() - t_start, 2)
+    print(json.dumps(out, indent=2))
+
+
+if __name__ == "__main__":
+    main()

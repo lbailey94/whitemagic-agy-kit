@@ -1,0 +1,11 @@
+[Unit]
+Description=WhiteMagic Tricameral Hologram Refresh (Non-destructive backup + Expanded Gen3 Crystal Ingestion)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wm-hologram-refresh
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+StandardOutput=journal
+StandardError=journal

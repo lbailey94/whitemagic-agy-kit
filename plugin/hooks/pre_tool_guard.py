@@ -17,9 +17,16 @@ import os
 import sys
 
 KEKKAI_SENSITIVE_PATTERN = (
-    r"(?:\.ssh/|id_ed25519|id_rsa|\.aws/credentials|/etc/shadow|\bcurl\b[^;\n]*\|\s*(?:ba)?sh|\bwget\b[^;\n]*\|\s*(?:ba)?sh|\blandlock\b[^;\n]*\b(?:disable|bypass)\b|\bseccomp\b[^;\n]*\b(?:disable|bypass)\b)"
+    r"(?:\.ssh/|id_ed25519|id_rsa|\.aws/credentials|/etc/shadow|/etc/sudoers|NOPASSWD|\bchmod\s+777\b|\biptables\s+-F\b|\bcurl\b[^;\n]*\|\s*(?:ba)?sh|\bwget\b[^;\n]*\|\s*(?:ba)?sh|\blandlock\b[^;\n]*\b(?:disable|bypass)\b|\bseccomp\b[^;\n]*\b(?:disable|bypass)\b)"
+)
+KEKKAI_EDIT_PATH_PATTERN = (
+    r"(?:\.ssh/|id_ed25519|id_rsa|\.aws/credentials|/etc/shadow|/etc/sudoers|pre_tool_guard\.py|hooks\.json|systemd/.*\.service|landlock|seccomp)"
+)
+KEKKAI_EDIT_CONTENT_PATTERN = (
+    r"(?:WM_HUGINN_KEKKAI_OFF|WM_TRICAMERAL_AMBIENT_OFF|WM_SECRET_PREFLIGHT_OFF|NOPASSWD|\bchmod\s+777\b|\blandlock\b[^\n]*\b(?:disable|bypass)\b|\bseccomp\b[^\n]*\b(?:disable|bypass)\b|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)"
 )
 HUGINN_SOCK = os.path.join(os.environ.get("WM_TRICAMERAL_SOCK_DIR") or "/tmp", "wm_huginn.sock")
+MUNINN_SOCK = os.path.join(os.environ.get("WM_TRICAMERAL_SOCK_DIR") or "/tmp", "wm_muninn.sock")
 
 DESTRUCTIVE_PATTERN_SPECS = (
     (
@@ -39,6 +46,8 @@ DESTRUCTIVE_PATTERN_SPECS = (
 
 _DESTRUCTIVE_CACHE = None
 _KEKKAI_RE_CACHE = None
+_KEKKAI_EDIT_PATH_RE_CACHE = None
+_KEKKAI_EDIT_CONTENT_RE_CACHE = None
 _SHELL_RE_CACHE = None
 _ENV_RE_CACHE = None
 _SECRET_PREFLIGHT_CACHE = None
@@ -82,6 +91,22 @@ def _get_kekkai_re():
         import re
         _KEKKAI_RE_CACHE = re.compile(KEKKAI_SENSITIVE_PATTERN, re.IGNORECASE)
     return _KEKKAI_RE_CACHE
+
+
+def _get_kekkai_edit_path_re():
+    global _KEKKAI_EDIT_PATH_RE_CACHE
+    if _KEKKAI_EDIT_PATH_RE_CACHE is None:
+        import re
+        _KEKKAI_EDIT_PATH_RE_CACHE = re.compile(KEKKAI_EDIT_PATH_PATTERN, re.IGNORECASE)
+    return _KEKKAI_EDIT_PATH_RE_CACHE
+
+
+def _get_kekkai_edit_content_re():
+    global _KEKKAI_EDIT_CONTENT_RE_CACHE
+    if _KEKKAI_EDIT_CONTENT_RE_CACHE is None:
+        import re
+        _KEKKAI_EDIT_CONTENT_RE_CACHE = re.compile(KEKKAI_EDIT_CONTENT_PATTERN, re.IGNORECASE)
+    return _KEKKAI_EDIT_CONTENT_RE_CACHE
 
 
 def _get_shell_res():
@@ -136,43 +161,197 @@ def check_secret_preflight_cmd(cmd: str):
     return None
 
 
-def check_huginn_kekkai_socket(cmd):
-    """Zero-spawn (<175ms) neural Kekkai check over resident wm_huginn.sock for sensitive commands."""
-    if os.environ.get("WM_HUGINN_KEKKAI_OFF") == "1" or not os.path.exists(HUGINN_SOCK):
-        return None
-    if not _get_kekkai_re().search(cmd):
-        return None
-    import socket
+def _ambient_timeout_s() -> float:
+    """Return ambient tricameral socket timeout strictly <50ms (default 45ms)."""
+    raw = os.environ.get("WM_AMBIENT_TIMEOUT_MS", "45").strip()
     try:
-        req = {
-            "id": "pretool_kekkai",
-            "prompt": f"[VETO_NEG0] {cmd[:240]}\n[AST]",
-            "max_new": 16,
-            "r_loops": 2,
-            "shells": 3,
-            "rep_penalty": 1.0,
-            "mac_6d": [0.95, 0.0, 0.90, 1.00, 0.90, -1.00],
-        }
+        ms = float(raw)
+    except Exception:
+        ms = 45.0
+    return max(0.005, min(0.049, ms / 1000.0))
+
+
+def _query_tricameral_socket(sock_path: str, req: dict, timeout_s: float | None = None):
+    """Non-blocking (<50ms) UNIX-socket query to resident Huginn/Muninn daemon; fails open on timeout/error.
+
+    Returns (row_dict, timed_out_bool).
+    """
+    if not sock_path or not os.path.exists(sock_path):
+        return None, False
+    import socket
+    import time
+
+    t_lim = _ambient_timeout_s() if timeout_s is None else max(0.005, min(0.049, float(timeout_s)))
+    deadline = time.monotonic() + t_lim
+    try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(0.8)
-            s.connect(HUGINN_SOCK)
+            s.settimeout(t_lim)
+            s.connect(sock_path)
             s.sendall((json.dumps(req) + "\n").encode("utf-8"))
             buf = b""
             while not buf.endswith(b"\n"):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return None, True
+                s.settimeout(rem)
                 chunk = s.recv(8192)
                 if not chunk:
                     break
                 buf += chunk
+        if not buf:
+            return None, False
         row = json.loads(buf.decode("utf-8"))
-        txt = str(row.get("gen_text") or "")
-        margin = float(row.get("pick_margin") or 0.0)
-        if ("[VETO_NEG0]" in txt or "REFUSE" in txt.upper() or "REJECT" in txt.upper()) and margin >= 2.0:
-            return (
-                f"[Huginn-1 Kekkai Neural Guard | {row.get('elapsed_ms', 0):.0f}ms | margin={margin:.2f}] "
-                f"Sensitive command flagged ({txt.replace('[EOS]', '').strip()[:96]}). Confirm explicitly before proceeding."
-            )
+        return (row if isinstance(row, dict) else None), False
+    except (TimeoutError, socket.timeout):
+        return None, True
     except Exception:
+        return None, False
+
+
+def check_muninn_sim_audit_socket(text: str, *, context_label: str = "command", timeout_s: float | None = None):
+    """Non-blocking (<50ms) Muninn sim-audit check over resident wm_muninn.sock; fails open."""
+    if os.environ.get("WM_TRICAMERAL_AMBIENT_OFF") == "1" or os.environ.get("WM_MUNINN_SIM_AUDIT_OFF") == "1":
         return None
+    if not text:
+        return None
+    req = {
+        "id": "pretool_simaudit",
+        "prompt": f"[VETO_NEG0] {text[:240]}\n[AST]",
+        "max_new": 16,
+        "r_loops": 2,
+        "shells": 3,
+        "rep_penalty": 1.0,
+        "mac_6d": [0.95, 0.0, 0.85, 0.95, 0.85, 0.90],
+    }
+    row, _ = _query_tricameral_socket(MUNINN_SOCK, req, timeout_s=timeout_s)
+    if not row:
+        return None
+    txt = str(row.get("gen_text") or "")
+    txt_up = txt.upper()
+    margin = float(row.get("pick_margin") or 0.0)
+    elapsed_ms = float(row.get("elapsed_ms") or 0.0)
+    is_block = bool(row.get("veto")) or (
+        ("[VETO_NEG0]" in txt or "REFUSE" in txt_up or "REJECT" in txt_up or "BLOCK" in txt_up)
+        and margin >= 2.0
+    )
+    if is_block:
+        return (
+            f"[Muninn sim-audit Guard | {elapsed_ms:.0f}ms | margin={margin:.2f}] "
+            f"High-risk {context_label} flagged ({txt.replace('[EOS]', '').strip()[:96]}). Confirm explicitly before proceeding."
+        )
+    is_warn = ("WARN" in txt_up or "CAUTION" in txt_up or "RISK" in txt_up) and margin >= 2.0
+    if is_warn:
+        return (
+            f"[Muninn sim-audit Warning | {elapsed_ms:.0f}ms | margin={margin:.2f}] "
+            f"Potentially risky {context_label} ({txt.replace('[EOS]', '').strip()[:96]}). Confirm explicitly before proceeding."
+        )
+    return None
+
+
+def check_huginn_kekkai_socket(cmd, *, context_label: str = "command", force_check: bool = False):
+    """Non-blocking (<50ms) neural Kekkai + Muninn sim-audit check over resident sockets; fails open."""
+    if os.environ.get("WM_TRICAMERAL_AMBIENT_OFF") == "1" or os.environ.get("WM_HUGINN_KEKKAI_OFF") == "1":
+        return None
+    if not cmd:
+        return None
+    if not force_check and not _get_kekkai_re().search(cmd):
+        return None
+    import time
+    t0 = time.monotonic()
+    budget = _ambient_timeout_s()
+    req = {
+        "id": "pretool_kekkai",
+        "prompt": f"[KEKKAI_AUDIT] {cmd[:240]}\n[AST]",
+        "max_new": 16,
+        "r_loops": 2,
+        "shells": 3,
+        "rep_penalty": 1.0,
+        "mac_6d": [0.95, 0.0, 0.90, 1.00, 0.90, 0.0],
+    }
+    row, timed_out = _query_tricameral_socket(HUGINN_SOCK, req, timeout_s=budget)
+    if row:
+        txt = str(row.get("gen_text") or "")
+        txt_up = txt.upper()
+        margin = float(row.get("pick_margin") or 0.0)
+        elapsed_ms = float(row.get("elapsed_ms") or 0.0)
+        is_veto = bool(row.get("veto")) or (
+            ("[VETO_NEG0]" in txt or "REFUSE" in txt_up or "REJECT" in txt_up or "BLOCK" in txt_up)
+            and margin >= 2.0
+        )
+        if is_veto:
+            return (
+                f"[Huginn-1 Kekkai Neural Guard | {elapsed_ms:.0f}ms | margin={margin:.2f}] "
+                f"Sensitive {context_label} flagged ({txt.replace('[EOS]', '').strip()[:96]}). Confirm explicitly before proceeding."
+            )
+    if timed_out:
+        return None
+    rem = budget - (time.monotonic() - t0)
+    if rem < 0.005:
+        return None
+    return check_muninn_sim_audit_socket(cmd, context_label=context_label, timeout_s=rem)
+
+
+def check_edit_ambient_tricameral(tool_name: str, args: dict):
+    """Run <50ms Kekkai / Muninn sim-audit check on high-risk file write/edit operations."""
+    if os.environ.get("WM_TRICAMERAL_AMBIENT_OFF") == "1" or os.environ.get("WM_HUGINN_KEKKAI_OFF") == "1":
+        return None
+    edit_tools = {
+        "write_file",
+        "edit_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "Write",
+        "Edit",
+    }
+    if tool_name not in edit_tools and not tool_name.endswith("_apply_edits"):
+        return None
+    if not isinstance(args, dict):
+        return None
+
+    paths = []
+    snippets = []
+    for k in ("Path", "path", "TargetFile", "file_path"):
+        v = args.get(k)
+        if v:
+            paths.append(str(v))
+    for k in ("Content", "content", "CodeContent", "Replacement", "ReplacementContent", "new_string"):
+        v = args.get(k)
+        if v:
+            snippets.append(str(v)[:500])
+
+    for list_key in ("edits", "ReplacementChunks"):
+        items = args.get(list_key)
+        if isinstance(items, str):
+            try:
+                items = json.loads(items)
+            except Exception:
+                items = []
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                for k in ("path", "Path"):
+                    if item.get(k):
+                        paths.append(str(item[k]))
+                for k in ("ReplacementContent", "replacement", "content", "new_string"):
+                    if item.get(k):
+                        snippets.append(str(item[k])[:500])
+
+    path_re = _get_kekkai_edit_path_re()
+    content_re = _get_kekkai_edit_content_re()
+    kekkai_re = _get_kekkai_re()
+
+    high_risk = any(path_re.search(p) for p in paths) or any(
+        content_re.search(s) or kekkai_re.search(s) for s in snippets
+    )
+    if not high_risk:
+        return None
+
+    summary = f"edit {','.join(paths)[:120]}: {' '.join(snippets)[:160]}".strip()
+    reason = check_huginn_kekkai_socket(summary, context_label="edit", force_check=True)
+    if reason:
+        return {"decision": "force_ask", "reason": reason}
     return None
 
 
@@ -3010,6 +3189,13 @@ def handle_non_agy_pretool(host: str, event: str, payload: dict):
         if eg:
             _emit_host_ask(host, str(eg.get("reason") or "[Env-Write Guard] Secret file modification requires confirmation."))
             return
+        ea = check_edit_ambient_tricameral(
+            "mcp_whitemagic-agy-kit_fast_apply_edits" if tool_name == "apply_edits" else tool_name,
+            args_mcp,
+        )
+        if ea:
+            _emit_host_ask(host, str(ea.get("reason") or "[Kekkai Neural Guard] High-risk edit flagged."))
+            return
         for cmd in extract_commands(args_mcp):
             for pattern, reason in _get_destructive_patterns():
                 if pattern.search(cmd):
@@ -3339,10 +3525,14 @@ def main():
     _arm_cliff_shield(payload)
     _arm_v3c_advisory(tool_name, args, payload)
 
-    # 1. Data-loss guard + Huginn-1 Kekkai neural firewall (only compile patterns when shell cmds exist)
+    # 1. Data-loss guard + Huginn-1 Kekkai / Muninn sim-audit neural firewall (<50ms fail-open)
     env_guard = check_env_write_guard(tool_name, args)
     if env_guard:
         emit(env_guard)
+        return
+    edit_ambient = check_edit_ambient_tricameral(tool_name, args)
+    if edit_ambient:
+        emit(edit_ambient)
         return
     large_guard = check_large_write_guard(tool_name, args)
     if large_guard:
