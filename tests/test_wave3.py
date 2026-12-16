@@ -1475,7 +1475,7 @@ def test_v44_ide_longevity_shield():
         rc, out, _, _ = run_hook(HUD_HOOK, {"conversationId": "v44-hud-app-1", "transcriptPath": str(tr_app), "invocationNum": 2})
         d = json.loads(out)
         sm = d.get("injectSteps", [{}])[0].get("systemMessage", {})
-        check("HUD App 158k -> zero-token user_markdown Context Watch", rc == 0 and sm.get("systemMessage") == "" and "Context Watch" in sm.get("metadata", {}).get("user_markdown", ""))
+        check("HUD App 158k -> rollover nudge + user_markdown Context Watch", rc == 0 and "wm-waterfall pour" in sm.get("systemMessage", "") and "Context Watch" in sm.get("metadata", {}).get("user_markdown", ""))
 
         # Repeat at 159k (without compaction) -> silent {}
         tr_app.write_text(tr_app.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 3000, "cache_read_tokens": 156000, "model": "gemini-4-hydrogen-xhigh", "step_index": 3}) + "\n")
@@ -1625,7 +1625,7 @@ def test_v441_spill_cap_and_rust_hud():
         tr_r.write_text(tr_r.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 10000, "cache_read_tokens": 148000, "model": "gemini-4-hydrogen-xhigh", "step_index": 2}) + "\n")
         rc, out_r, _ = run_rust_hud({"conversationId": "rust-hud-1", "transcriptPath": str(tr_r), "invocationNum": 2})
         sm_r = json.loads(out_r).get("injectSteps", [{}])[0].get("systemMessage", {})
-        check("Rust HUD App 158k -> zero-token Context Watch", rc == 0 and sm_r.get("systemMessage") == "" and "Context Watch" in sm_r.get("metadata", {}).get("user_markdown", ""))
+        check("Rust HUD App 158k -> rollover nudge + Context Watch", rc == 0 and "wm-waterfall pour" in sm_r.get("systemMessage", "") and "Context Watch" in sm_r.get("metadata", {}).get("user_markdown", ""))
 
         tr_r.write_text(tr_r.read_text() + json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 3000, "cache_read_tokens": 156000, "model": "gemini-4-hydrogen-xhigh", "step_index": 3}) + "\n")
         rc, out_r, _ = run_rust_hud({"conversationId": "rust-hud-1", "transcriptPath": str(tr_r), "invocationNum": 3})

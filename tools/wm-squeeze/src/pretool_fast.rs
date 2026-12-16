@@ -1220,7 +1220,17 @@ pub(crate) fn maybe_wrap_safe_compound_rs(cmd_line: &str) -> Option<String> {
     let sq = env::var("WM_SQUEEZE_BIN")
         .ok()
         .filter(|x| !x.is_empty())
-        .or_else(find_wm_squeeze_rs)
+        .or_else(|| {
+            if env::var("PATH")
+                .ok()
+                .map(|p| p.split(':').any(|d| Path::new(d).join("wm-squeeze").is_file()))
+                .unwrap_or(false)
+            {
+                Some("wm-squeeze".to_string())
+            } else {
+                find_wm_squeeze_rs()
+            }
+        })
         .unwrap_or_else(|| "wm-squeeze".to_string());
 
     // Inline python3 heredoc: [cd X && ] python3 [-u|-B|-S] - <<'PY'
@@ -1254,18 +1264,153 @@ pub(crate) fn maybe_wrap_safe_compound_rs(cmd_line: &str) -> Option<String> {
         }
     }
 
-    let segs = split_unquoted_pipeline_or_seq(s)?;
-    if segs.is_empty() {
+    let segs = split_unquoted_pipeline_or_seq(s);
+    if let Some(segs) = segs {
+        if !segs.is_empty() && segs.iter().all(|seg| is_compound_segment_safe_rs(seg)) {
+            return Some(format!(
+                "set -o pipefail; (set +o pipefail\n{}\n) 2>&1 | {} --pipe --kind generic",
+                s,
+                shell_quote(&sq)
+            ));
+        }
+    }
+    maybe_wrap_safe_readonly_for_loop_rs(s, &sq)
+}
+
+fn maybe_wrap_safe_readonly_for_loop_rs(s: &str, sq: &str) -> Option<String> {
+    if env::var("WM_SQUEEZE_COMPOUND_OFF").ok().as_deref() == Some("1") {
         return None;
     }
-    if segs.iter().all(|seg| is_compound_segment_safe_rs(seg)) {
-        return Some(format!(
-            "set -o pipefail; (set +o pipefail\n{}\n) 2>&1 | {} --pipe --kind generic",
-            s,
-            shell_quote(&sq)
-        ));
+    let cleaned = strip_trailing_redirs_rs(s).trim();
+    if cleaned.is_empty() {
+        return None;
     }
-    None
+    // Match `^for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\b`
+    let after_for = cleaned.strip_prefix("for")?;
+    if !after_for.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_ws1 = after_for.trim_start();
+    let var_len = after_ws1
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    if var_len == 0 {
+        return None;
+    }
+    let first_b = after_ws1.as_bytes()[0];
+    if !(first_b.is_ascii_alphabetic() || first_b == b'_') {
+        return None;
+    }
+    let after_var = &after_ws1[var_len..];
+    if !after_var.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_ws2 = after_var.trim_start();
+    let after_in = after_ws2.strip_prefix("in")?;
+    if !after_in.is_empty() && after_in.as_bytes()[0].is_ascii_alphanumeric() || after_in.starts_with('_') {
+        return None;
+    }
+
+    // Match `(?:^|[;\n])\s*done\s*$`
+    let trimmed_end = cleaned.trim_end();
+    let before_done = trimmed_end.strip_suffix("done")?;
+    let prefix = before_done.trim_end_matches(|c: char| c == ' ' || c == '\t');
+    if !prefix.is_empty() && !prefix.ends_with(';') && !prefix.ends_with('\n') {
+        return None;
+    }
+    let prefix = if prefix.ends_with(';') || prefix.ends_with('\n') {
+        &prefix[..prefix.len() - 1]
+    } else {
+        prefix
+    };
+
+    let hdr_end = cleaned.len() - after_in.len();
+    if hdr_end > prefix.len() {
+        return None;
+    }
+
+    let pbytes = prefix.as_bytes();
+    let np = pbytes.len();
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut esc = false;
+    let mut i = hdr_end;
+    let mut body: Option<&str> = None;
+
+    while i < np {
+        let ch = pbytes[i];
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if in_s {
+            if ch == b'\'' {
+                in_s = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_d {
+            if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_d = false;
+            } else if ch == b'`' || (ch == b'$' && i + 1 < np && pbytes[i + 1] == b'(') {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'\\' => {
+                esc = true;
+                i += 1;
+                continue;
+            }
+            b'\'' => {
+                in_s = true;
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                in_d = true;
+                i += 1;
+                continue;
+            }
+            b'`' | b'(' | b')' | b'{' | b'}' | b'<' | b'>' => return None,
+            b'$' if i + 1 < np && pbytes[i + 1] == b'(' => return None,
+            b';' | b'\n' => {
+                let rem = prefix[i..].trim_start_matches(|c: char| c == ';' || c == '\n' || c.is_whitespace());
+                if let Some(after_do) = rem.strip_prefix("do") {
+                    if after_do.is_empty()
+                        || (!after_do.as_bytes()[0].is_ascii_alphanumeric() && !after_do.starts_with('_'))
+                    {
+                        body = Some(after_do.trim());
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if in_s || in_d || esc {
+        return None;
+    }
+    let body = body.filter(|b| !b.is_empty())?;
+    let segs = split_unquoted_pipeline_or_seq(body)?;
+    if segs.is_empty() || !segs.iter().all(|seg| is_compound_segment_safe_rs(seg)) {
+        return None;
+    }
+
+    Some(format!(
+        "set -o pipefail; (set +o pipefail\n{}\n) 2>&1 | {} --pipe --kind generic",
+        s,
+        shell_quote(sq)
+    ))
 }
 
 // --- Native Fast Handlers for call_mcp_tool, fast_run_checks, fast_apply_edits, webview_browser, update_steps ---
