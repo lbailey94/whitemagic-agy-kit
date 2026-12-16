@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+mod pretool_fast;
+
 const DEFAULT_MAX_BYTES: usize = 8_200;
 /// `--pipe` budget when `--max-bytes` is omitted. `--safe` stays on `DEFAULT_MAX_BYTES`.
 const PIPE_DEFAULT_MAX_BYTES: usize = 5_120;
@@ -2188,9 +2190,8 @@ fn run_hud() {
     if let Some(ttl_secs) = resolve_vitals_ttl_secs() {
         maybe_gc_stale_vitals_stamped(&handoff_dir, Some(&san), now_epoch.max(0) as u64, ttl_secs);
     }
-    let rollover_needed = cur_ctx >= 160_000 || regime == "critical";
-    let write_handoff_ready =
-        rollover_needed || (is_neon && matches!(regime, "stressed" | "critical") && cur_ctx >= 150_000);
+    let rollover_needed = cur_ctx >= 115_000 || matches!(regime, "stressed" | "critical");
+    let write_handoff_ready = rollover_needed;
     let rollover_track = if write_handoff_ready {
         detect_latest_waterfall_track()
     } else {
@@ -2214,13 +2215,15 @@ fn run_hud() {
     }
     if rollover_needed && (!is_cli || hud_cli_full) && !state.warned_rollover {
         alerts.push(format!(
-            "🔄 **Self-Rollover Ready:** `self-rollover: {}` (run via native `run_command` w/ `ANTIGRAVITY_LS_ADDRESS`).",
+            "🔄 **Rollover Ready ({} ~{}k):** `wm-waterfall pour` + `{}`",
+            regime,
+            cur_ctx / 1000,
             rollover_full_cmd
         ));
         state.warned_rollover = true;
     }
 
-    // 5. Cache-safe AI interoception pulse + autonomous self-rollover trigger at >=160k or critical
+    // 5. Cache-safe AI interoception pulse + autonomous self-rollover trigger at >=115k or stressed/critical
     let prev_regime = if state.last_regime.is_empty() {
         "nominal".to_string()
     } else {
@@ -2263,7 +2266,7 @@ fn run_hud() {
             state.pulsed_pre200k = true;
         }
         if rollover_needed && !rollover_full_cmd.is_empty() {
-            ai_pulse.push_str(&format!(" self-rollover: {}", rollover_full_cmd));
+            ai_pulse.push_str(&format!(" wm-waterfall pour + self-rollover: {}", rollover_full_cmd));
             state.pulsed_rollover = true;
         }
         if regime != "nominal" {
@@ -4425,8 +4428,8 @@ fn handle_read_file_rs(args: &HashMap<String, String>, transcript: &str, conv_id
                 (80i64, 120i64)
             } else if cur_ctx >= 160_000 {
                 (100i64, 150i64)
-            } else if cur_ctx >= 120_000 {
-                (150i64, 200i64)
+            } else if cur_ctx >= 115_000 {
+                (140i64, 180i64)
             } else {
                 (200i64, 250i64)
             };
@@ -5185,7 +5188,10 @@ fn classify_run_command_rs(cmd_line: &str) -> SimpleCmdOutcome {
         return SimpleCmdOutcome::AllowAsIs;
     }
     if s.contains('\n') || s.contains("<<") {
-        return SimpleCmdOutcome::DelegatePy;
+        if let Some(wrapped) = pretool_fast::maybe_wrap_safe_compound_rs(s) {
+            return SimpleCmdOutcome::Rewrite(wrapped);
+        }
+        return SimpleCmdOutcome::AllowAsIs;
     }
     let clean_tail = strip_trailing_redirs_rs(s);
     if clean_tail.is_empty() {
@@ -5193,6 +5199,9 @@ fn classify_run_command_rs(cmd_line: &str) -> SimpleCmdOutcome {
     }
     let s_norm = strip_unquoted_line_cont_rs(clean_tail);
     let Some(parts) = split_top_level_and_rs(&s_norm) else {
+        if let Some(wrapped) = pretool_fast::maybe_wrap_safe_compound_rs(s) {
+            return SimpleCmdOutcome::Rewrite(wrapped);
+        }
         return SimpleCmdOutcome::AllowAsIs;
     };
     let mut cwd_arg: Option<String> = None;
@@ -5207,15 +5216,24 @@ fn classify_run_command_rs(cmd_line: &str) -> SimpleCmdOutcome {
                 }
             }
         } else {
-            return SimpleCmdOutcome::DelegatePy;
+            if let Some(wrapped) = pretool_fast::maybe_wrap_safe_compound_rs(s) {
+                return SimpleCmdOutcome::Rewrite(wrapped);
+            }
+            return SimpleCmdOutcome::AllowAsIs;
         }
     } else if parts.len() == 1 {
         if has_unsafe_shell_meta_rs(&s_norm) {
-            return SimpleCmdOutcome::DelegatePy;
+            if let Some(wrapped) = pretool_fast::maybe_wrap_safe_compound_rs(s) {
+                return SimpleCmdOutcome::Rewrite(wrapped);
+            }
+            return SimpleCmdOutcome::AllowAsIs;
         }
         toks = posix_shlex_split(&s_norm);
     } else {
-        return SimpleCmdOutcome::DelegatePy;
+        if let Some(wrapped) = pretool_fast::maybe_wrap_safe_compound_rs(s) {
+            return SimpleCmdOutcome::Rewrite(wrapped);
+        }
+        return SimpleCmdOutcome::AllowAsIs;
     }
 
     let Some(mut tv) = toks else {
@@ -5966,6 +5984,7 @@ fn run_pre_tool_non_agy(fallback_py: Option<&str>, host: HostKind, event: &str, 
     }
 }
 
+#[allow(dead_code)]
 fn should_delegate_write_to_py(content_len: usize, swarm_lease: &str) -> bool {
     content_len > 25_600 || !swarm_lease.trim().is_empty()
 }
@@ -5997,9 +6016,11 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
             args_raw,
             &[
                 "CommandLine", "command", "verify", "commands", "WaitMsBeforeAsync",
-                "Path", "path", "StartLine", "EndLine", "ByteOffset",
-                "edits", "Action", "TaskId", "token_budget", "limit",
-                "max_content_bytes", "markdown_only", "format",
+                "Path", "path", "TargetFile", "file_path", "target_file", "StartLine", "EndLine", "ByteOffset",
+                "edits", "ReplacementChunks", "Action", "TaskId", "token_budget", "limit",
+                "max_content_bytes", "markdown_only", "format", "domain", "cwd",
+                "ServerName", "serverName", "ToolName", "toolName", "tool_name", "Arguments", "arguments",
+                "Url", "url",
                 "action", "fork", "model", "brief", "message", "Content", "content", "body", "TypeName", "Model",
                 "DurationSeconds", "CronExpression", "IsDaemon",
             ],
@@ -6011,6 +6032,8 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
     } else {
         HashMap::new()
     };
+
+    let cwd = payload.get("cwd").map(|s| s.as_str()).unwrap_or("");
 
     // 1. Env-Write Guard
     if tool_name == "write_file" || tool_name == "edit_file" {
@@ -6039,24 +6062,13 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
         }
     }
 
-    if tool_name == "write_file" {
-        let content_len = args
-            .get("Content")
-            .or_else(|| args.get("content"))
-            .map(|s| s.len())
-            .unwrap_or(0);
-        let lease = env::var("WM_SWARM_ALLOWED_PATHS").unwrap_or_default();
-        if should_delegate_write_to_py(content_len, &lease) {
-            run_py_fallback(fallback_py, &stdin_buf);
-            return;
-        }
+    if let Some(reason) = pretool_fast::check_large_write_guard_rs(tool_name, &args) {
+        pretool_decision("force_ask", &reason);
+        return;
     }
-    if tool_name == "edit_file" || tool_name.ends_with("_apply_edits") {
-        let lease = env::var("WM_SWARM_ALLOWED_PATHS").unwrap_or_default();
-        if should_delegate_write_to_py(0, &lease) {
-            run_py_fallback(fallback_py, &stdin_buf);
-            return;
-        }
+    if let Some((dec, reason)) = pretool_fast::check_edict_lease_guard_rs(tool_name, &args, cwd) {
+        pretool_decision(dec, &reason);
+        return;
     }
 
     // 1b. Destructive shell & Kekkai checks on any shell command arguments
@@ -6095,8 +6107,25 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
             pretool_decision("force_ask", &msg);
             return;
         }
-        if contains_kekkai_sensitive(c) {
-            run_py_fallback(fallback_py, &stdin_buf);
+        if let Some(kekkai_reason) = pretool_fast::check_huginn_kekkai_rs(c, "command", false) {
+            pretool_decision("force_ask", &kekkai_reason);
+            return;
+        }
+        if let Some(ioc_hit) = pretool_fast::check_citadel_ioc_rs(c) {
+            pretool_fast::append_kekkai_receipt_rs(
+                tool_name,
+                "FORCE_ASK",
+                true,
+                &format!("citadel_ioc_match:{}", ioc_hit),
+                c,
+                Some(&ioc_hit),
+                0.1,
+            );
+            let reason = format!(
+                "[Citadel IOC Guard] Matched synced IOC signature `{}` in shell command/URL. Confirm explicitly before proceeding.",
+                ioc_hit
+            );
+            pretool_decision("force_ask", &reason);
             return;
         }
     }
@@ -6104,7 +6133,6 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
     let conv_id = payload.get("conversationId").map(|s| s.as_str()).unwrap_or("");
     let step_idx = payload.get("stepIdx").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
     let transcript = payload.get("transcriptPath").map(|s| s.as_str()).unwrap_or("");
-    let cwd = payload.get("cwd").map(|s| s.as_str()).unwrap_or("");
 
     let cmd_for_retry = if tool_name == "run_command" {
         args.get("CommandLine").or_else(|| args.get("command")).map(|s| s.as_str()).unwrap_or("")
@@ -6139,6 +6167,25 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
     if !v3c.is_empty() {
         adv_parts.push(v3c);
     }
+    let sim_pre = pretool_fast::build_sim_prewarn_rs(tool_name, &args);
+    if !sim_pre.is_empty() {
+        adv_parts.push(sim_pre);
+    }
+    let v_regime = if cur_ctx >= 200_000 {
+        "critical"
+    } else if (!cur_model.to_ascii_lowercase().contains("neon") && cur_ctx >= 185_000)
+        || (cur_model.to_ascii_lowercase().contains("neon") && cur_ctx >= 135_000)
+    {
+        "stressed"
+    } else if cur_ctx >= 115_000 {
+        "conserving"
+    } else {
+        ""
+    };
+    let rollover_nudge = pretool_fast::build_rollover_nudge_rs(conv_id, cur_ctx, v_regime, cwd);
+    if !rollover_nudge.is_empty() {
+        adv_parts.push(rollover_nudge);
+    }
     if env::var("WM_SERIAL_GUARD_OFF").ok().as_deref() != Some("1") {
         let sn = read_pending_serial_nudge(conv_id);
         if !sn.is_empty() {
@@ -6164,8 +6211,8 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
                     || low_cmd.contains("watch ")
                     || low_cmd.contains("tail -f")
                     || low_cmd.contains("colab");
-                if is_long_wait && pretool_latest_model_and_ctx(transcript).1 >= 120_000 {
-                    run_py_fallback(fallback_py, &stdin_buf);
+                if is_long_wait && cur_ctx >= 120_000 {
+                    emit_pretool_allow_overwrite_raw("{\"WaitMsBeforeAsync\":2000}");
                     return;
                 }
             }
@@ -6207,6 +6254,18 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
         handle_schedule_rs(&args, conv_id, step_idx, cur_ctx);
         return;
     }
+    if tool_name == "call_mcp_tool" {
+        pretool_fast::handle_call_mcp_tool_rs(&args, cwd, fallback_py, &stdin_buf);
+        return;
+    }
+    if tool_name == "webview_browser" {
+        pretool_fast::handle_webview_browser_rs(&args, cur_ctx, v_regime);
+        return;
+    }
+    if tool_name == "update_steps" {
+        pretool_fast::handle_update_steps_rs(conv_id);
+        return;
+    }
     if matches!(
         tool_name,
         "swarm" | "post_message" | "invoke_subagent" | "mcp_grok_grok_dispatch"
@@ -6223,11 +6282,15 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
             | "mcp_wm-research-engine_research_hunt"
             | "mcp_firecrawl_firecrawl_scrape"
     ) {
+        if tool_name == "mcp_firecrawl_firecrawl_scrape" {
+            let url = args.get("url").or_else(|| args.get("Url")).map(|s| s.as_str()).unwrap_or("");
+            if let Some(ioc_hit) = pretool_fast::check_citadel_ioc_rs(url) {
+                pretool_fast::append_kekkai_receipt_rs(tool_name, "FORCE_ASK", true, &format!("citadel_ioc_match:{}", ioc_hit), url, Some(&ioc_hit), 0.1);
+                pretool_decision("force_ask", &format!("[Citadel IOC Guard] Matched synced IOC signature `{}` in URL. Confirm explicitly before proceeding.", ioc_hit));
+                return;
+            }
+        }
         handle_whitemagic_mcp_rs(tool_name, &args);
-        return;
-    }
-    if matches!(tool_name, "webview_browser" | "update_steps") {
-        run_py_fallback(fallback_py, &stdin_buf);
         return;
     }
 

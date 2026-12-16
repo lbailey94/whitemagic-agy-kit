@@ -594,7 +594,7 @@ def main():
         else:
             pulse_eligible = regime in ("stressed", "critical")
 
-        rollover_ready = cur_ctx >= 160_000 or regime == "critical"
+        rollover_ready = cur_ctx >= 115_000 or regime in ("stressed", "critical")
         rollover_cmd = ""
         if rollover_ready:
             active_track = _resolve_active_track()
@@ -606,7 +606,7 @@ def main():
                 pass
             if ((not is_cli) or hud_cli_full) and not state.get("warned_rollover"):
                 alerts.append(
-                    f"🔄 **Self-Rollover Ready:** `self-rollover: {rollover_cmd}` (run via native `run_command` w/ `ANTIGRAVITY_LS_ADDRESS`)."
+                    f"🔄 **Rollover Ready ({regime} ~{cur_ctx // 1000}k):** `wm-waterfall pour` + `{rollover_cmd}`"
                 )
                 state["warned_rollover"] = True
 
@@ -637,7 +637,7 @@ def main():
                 ai_pulse += f" [PRE-200K UNTRACKED {ctx_k}k/200k: auto-rollover inactive; run /compact or open fresh chat before 2x billing]"
                 state["pulsed_pre200k"] = True
             if rollover_ready and rollover_cmd:
-                ai_pulse += f" self-rollover: {rollover_cmd}"
+                ai_pulse += f" wm-waterfall pour + self-rollover: {rollover_cmd}"
                 state["pulsed_rollover"] = True
             pulsed_set.add(regime)
             state["pulsed_regimes"] = ",".join(sorted(pulsed_set))
