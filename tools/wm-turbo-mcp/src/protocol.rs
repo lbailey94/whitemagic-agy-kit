@@ -240,6 +240,7 @@ pub fn tool_definitions(edits_format: &str) -> Vec<Value> {
                     "timeoutSec": { "type": "integer", "minimum": 1, "maximum": MCP_CALL_BUDGET_SEC, "description": format!("Default per-command timeout in seconds (default 60). All commands of one call share a {MCP_CALL_BUDGET_SEC}s budget because agy drops MCP results after 180s; commands that cannot start within it are reported as not run.") },
                     "outputMode": { "type": "string", "enum": ["compact", "full"], "description": "'compact' hides verbose pass logs and uses wm-squeeze CoACT compression+cache (default); 'full' preserves stdout for diagnostic/inspection commands." },
                     "noSqueeze": { "type": "boolean", "description": "Bypass wm-squeeze compression/caching in compact mode (default false)." },
+                    "confined": { "type": "boolean", "description": "When true, execute each command inside Landlock/bwrap confinement via wm-sandbox or mandala-sandbox; fails closed if no sandbox binary is available (default false)." },
                     "maxChars": { "type": "integer", "minimum": 500, "maximum": 8800, "description": "Total character cap (default 8000; hard inline UTF-8 cap <= 8800 bytes)." }
                 },
                 "required": ["commands"]
