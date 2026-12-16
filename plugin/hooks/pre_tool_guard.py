@@ -165,12 +165,67 @@ _CITADEL_IOC_MEM_CACHE = None
 _CITADEL_TOKEN_RE_CACHE = None
 
 
+def _kekkai_receipt_path() -> str:
+    env_p = os.environ.get("WM_KEKKAI_RECEIPTS_PATH", "").strip()
+    if env_p:
+        return os.path.expanduser(env_p)
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "whitemagic", "kekkai_trinity_receipts.jsonl")
+
+
+def _append_kekkai_receipt(tool_name: str, decision: str, veto: bool, reason_code: str, payload_txt: str, ioc: str = "", wall_ms: float = 0.0) -> None:
+    if os.environ.get("WM_KEKKAI_RECEIPTS_OFF") == "1":
+        return
+    try:
+        import hashlib
+        import time
+
+        rp = _kekkai_receipt_path()
+        os.makedirs(os.path.dirname(rp), exist_ok=True)
+        ts_unix = int(time.time())
+        input_sha = hashlib.sha256(str(payload_txt or "").encode("utf-8", errors="replace")).hexdigest()
+        core = json.dumps(
+            {
+                "schema": "wm.kekkai.trinity.receipt/1.0",
+                "ts_unix": ts_unix,
+                "mode": "pretool-py",
+                "decision": decision,
+                "veto": bool(veto),
+                "reason": reason_code,
+                "tool": tool_name,
+                "ioc": ioc,
+                "input_sha256": input_sha,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        rcpt_sha = hashlib.sha256(core.encode("utf-8")).hexdigest()
+        rec = {
+            "schema": "wm.kekkai.trinity.receipt/1.0",
+            "ts_unix": ts_unix,
+            "mode": "pretool-py",
+            "decision": decision,
+            "veto": bool(veto),
+            "reason": reason_code,
+            "wall_ms": round(float(wall_ms), 2),
+            "tool": tool_name,
+            "ioc": ioc,
+            "input_sha256": input_sha,
+            "receipt_sha256": rcpt_sha,
+        }
+        with open(rp, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
+
+
 def _citadel_ioc_candidates() -> list[str]:
     env_p = os.environ.get("WM_CITADEL_IOC_PATH", "").strip()
     if env_p:
         return [os.path.expanduser(p.strip()) for p in env_p.split(os.pathsep) if p.strip()]
     home = os.path.expanduser("~")
+    hcache = os.environ.get("WM_HANDOFF_CACHE_DIR") or os.path.join(home, ".cache", "wm-handoff")
     return [
+        os.path.join(hcache, "citadel_iocs.json"),
         os.path.join(home, ".local", "state", "whitemagic", "threat_mesh", "active_blocklist.json"),
         os.path.join(home, ".local", "state", "whitemagic", "citadel_ioc.json"),
         os.path.join(home, ".local", "share", "whitemagic", "citadel_ioc.json"),
@@ -577,25 +632,30 @@ def _cliff_shield_should_emit(conv_id: str, ctx_tok: int, channel: str = "tool",
 
 
 def _arm_cliff_shield(payload) -> None:
-    """Arm mid-turn Lakshmi Neon (>=100k/120k) or Stage-3 RED (>=165k) soft warning for the next allow emit()."""
+    """Arm mid-turn Lakshmi Neon (>=115k/135k), stressed/critical rollover nudge, or RED (>=185k) soft warning."""
     global _CLIFF_SHIELD_MSG
     _CLIFF_SHIELD_MSG = ""
     try:
         conv_id = str(payload.get("conversationId") or payload.get("session_id") or "")
         if not conv_id:
             return
-        cur_model, cur_ctx, _, _ = _resolve_lakshmi_context(payload)
+        cur_model, cur_ctx, regime, _ = _resolve_lakshmi_context(payload)
         tier = ""
         msg = ""
         if cur_ctx >= RED_CLIFF_TOK:
-            tier = "red_165k"
+            tier = "red_185k"
             msg = _cliff_shield_message(cur_ctx)
         elif _is_neon_model(cur_model) and cur_ctx >= NEON_ESCALATE_TOK:
-            tier = "neon_120k"
+            tier = "neon_135k"
             msg = _neon_burst_message(cur_ctx, escalated=True)
-        elif _is_neon_model(cur_model) and cur_ctx >= NEON_WARN_TOK:
-            tier = "neon_100k"
-            msg = _neon_burst_message(cur_ctx, escalated=False)
+        elif cur_ctx >= NEON_WARN_TOK or regime in ("stressed", "critical"):
+            tier = f"rollover_{regime or '115k'}"
+            san = _san_conv_id(conv_id)[:8] or "session"
+            cwd = str(payload.get("cwd") or "")
+            msg = (
+                f"[Lakshmi Rollover Nudge | {regime or 'pressure'} {cur_ctx // 1000}k] "
+                f"Run `wm-waterfall pour` + `wm-sangha-dispatch self-rollover --source {san} --workspace \"{cwd}\"` at next clean boundary."
+            )
         if tier and msg and _cliff_shield_should_emit(conv_id, cur_ctx, "tool", tier=tier):
             _CLIFF_SHIELD_MSG = msg
     except Exception:
@@ -4195,10 +4255,12 @@ def main():
                 return
             kekkai_reason = check_huginn_kekkai_socket(cmd)
             if kekkai_reason:
+                _append_kekkai_receipt(tool_name, "FORCE_ASK", True, "huginn_kekkai_veto", cmd)
                 emit({"decision": "force_ask", "reason": kekkai_reason})
                 return
             ioc_hit = check_citadel_ioc_cmd(cmd)
             if ioc_hit:
+                _append_kekkai_receipt(tool_name, "FORCE_ASK", True, f"citadel_ioc_match:{ioc_hit}", cmd, ioc=ioc_hit)
                 emit({
                     "decision": "force_ask",
                     "reason": (
