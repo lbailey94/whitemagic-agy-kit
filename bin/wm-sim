@@ -47,6 +47,12 @@ RULE_FILES = [
     HOME / ".gemini" / "config" / "plugins" / "whitemagic-agy-kit" / "rules" / "AGENTS.md",
 ]
 AGY_RULE_BYTE_CAP = 24000
+SKILL_BUCKETS = ("core_procedural", "domain_reference", "stale_unused", "bloated_overlap")
+SKILL_MAX_DESC_CHARS = 320
+SKILL_MAX_FM_BYTES = 512
+SKILL_MAX_BODY_LINES = 200
+SKILL_MAX_BYTES = 16384
+SKILL_OVERLAP_THRESHOLD = 0.58
 
 
 def ensure_ledger():
@@ -561,6 +567,598 @@ def cmd_audit(args):
     print(f"   - Problem groups ({len(groups)}): {', '.join(groups) if groups else 'none'}")
     print(f"   - Unsynced to wm3: {len(unsynced)}")
 
+    rules_dir = cfg / "rules"
+    if rules_dir.is_dir():
+        gc_rep = gc_rules_directory(rules_dir, apply=False)
+        print(
+            f"   - Rule GC (dry-run): {gc_rep['kept_count']} kept ({gc_rep['kept_bytes']:,} B), "
+            f"{gc_rep['pruned_count']} prunable ({gc_rep['freed_bytes']:,} B)"
+        )
+    if skills_dir.is_dir():
+        sk_rep = lint_skills_dir(skills_dir)
+        bc = sk_rep["bucket_counts"]
+        sflag = " [OK]" if sk_rep["ok"] else " [WARN]"
+        print(
+            f"   - Skill linter (4-bucket): proc={bc['core_procedural']}, ref={bc['domain_reference']}, "
+            f"stale={bc['stale_unused']}, bloat/overlap={bc['bloated_overlap']}{sflag}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# #267 Rule-Bloat TTL/Pruning GC
+# ---------------------------------------------------------------------------
+
+_META_COMMENT_RE = re.compile(r"<!--\s*(.*?)\s*-->", re.DOTALL)
+_KV_RE = re.compile(r"([a-zA-Z0-9_-]+)\s*[:=]\s*([^\s,;]+)")
+
+
+def _norm_tokens(text: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9_]{3,}", text.lower())}
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def _parse_rule_meta(block: str) -> dict:
+    meta: dict = {
+        "rule_id": None,
+        "cycle": 0,
+        "ttl_cycles": None,
+        "supersedes": [],
+        "pinned": False,
+        "priority": 1.0,
+        "ts": None,
+    }
+    for m in _META_COMMENT_RE.finditer(block):
+        for k, v in _KV_RE.findall(m.group(1)):
+            kl = k.lower().replace("_", "-")
+            if kl in ("id", "rule-id"):
+                meta["rule_id"] = v
+            elif kl == "cycle":
+                try:
+                    meta["cycle"] = int(v)
+                except ValueError:
+                    pass
+            elif kl in ("ttl", "ttl-cycles"):
+                try:
+                    meta["ttl_cycles"] = int(v.rstrip("c"))
+                except ValueError:
+                    pass
+            elif kl == "supersedes":
+                meta["supersedes"].extend(x for x in v.split("|") if x)
+            elif kl == "pinned":
+                meta["pinned"] = v.lower() in ("1", "true", "yes")
+            elif kl == "priority":
+                try:
+                    meta["priority"] = float(v)
+                except ValueError:
+                    pass
+            elif kl == "ts":
+                meta["ts"] = v
+    return meta
+
+
+def parse_rule_blocks(text: str, source_path: str = "<rules>") -> list[dict]:
+    """Parse markdown rule file into discrete rule records."""
+    lines = text.splitlines()
+    blocks: list[str] = []
+    cur: list[str] = []
+    for line in lines:
+        if line.startswith("## ") or (line.startswith("- ") and not cur):
+            if cur and "\n".join(cur).strip():
+                blocks.append("\n".join(cur).strip())
+            cur = [line]
+        elif line.startswith("- ") and cur and not cur[0].startswith("## "):
+            if "\n".join(cur).strip():
+                blocks.append("\n".join(cur).strip())
+            cur = [line]
+        else:
+            cur.append(line)
+    if cur and "\n".join(cur).strip():
+        blocks.append("\n".join(cur).strip())
+
+    records: list[dict] = []
+    for idx, blk in enumerate(blocks):
+        meta = _parse_rule_meta(blk)
+        clean_body = _META_COMMENT_RE.sub("", blk).strip()
+        rid = meta["rule_id"] or f"{Path(source_path).stem}#r{idx}"
+        records.append(
+            {
+                "rule_id": rid,
+                "source": source_path,
+                "text": blk,
+                "clean_text": clean_body,
+                "bytes": len(blk.encode("utf-8")),
+                "cycle": meta["cycle"],
+                "ttl_cycles": meta["ttl_cycles"],
+                "supersedes": list(meta["supersedes"]),
+                "pinned": bool(meta["pinned"]),
+                "priority": float(meta["priority"]),
+                "ts": meta["ts"],
+            }
+        )
+    return records
+
+
+def gc_rule_records(
+    rules: list[dict],
+    *,
+    always_on_max_bytes: int = AGY_RULE_BYTE_CAP,
+    max_rules: int = 40,
+    default_ttl_cycles: int = 5,
+    current_cycle: int = 0,
+    overlap_threshold: float = 0.72,
+) -> dict:
+    """Prune superseded, duplicate/overlapping, TTL-expired, and over-budget rules (#267)."""
+    pruned: list[dict] = []
+    by_reason: dict[str, int] = defaultdict(int)
+
+    def _prune(rec: dict, reason: str) -> None:
+        pruned.append({**rec, "prune_reason": reason})
+        by_reason[reason] += 1
+
+    # 1. Superseded rules
+    superseded_ids: set[str] = set()
+    for r in rules:
+        for sid in r.get("supersedes") or ():
+            superseded_ids.add(str(sid))
+
+    after_sup: list[dict] = []
+    for r in rules:
+        rid = str(r.get("rule_id") or "")
+        if rid in superseded_ids and not r.get("pinned"):
+            _prune(r, "superseded")
+        else:
+            after_sup.append(r)
+
+    # 2. Exact & near-duplicate pruning (prefer pinned -> newer cycle -> higher priority)
+    ordered = sorted(
+        after_sup,
+        key=lambda r: (
+            1 if r.get("pinned") else 0,
+            int(r.get("cycle", 0)),
+            float(r.get("priority", 1.0)),
+        ),
+        reverse=True,
+    )
+    seen_hashes: set[str] = set()
+    seen_tokens: list[set[str]] = []
+    after_dup: list[dict] = []
+    for r in ordered:
+        clean = re.sub(r"\s+", " ", str(r.get("clean_text") or r.get("text") or "").strip().lower())
+        h = hashlib.sha256(clean.encode("utf-8")).hexdigest()
+        if h in seen_hashes:
+            _prune(r, "duplicate")
+            continue
+        toks = _norm_tokens(clean)
+        if not r.get("pinned") and toks and any(_jaccard(toks, prev) >= overlap_threshold for prev in seen_tokens):
+            _prune(r, "near_duplicate")
+            continue
+        seen_hashes.add(h)
+        if toks:
+            seen_tokens.append(toks)
+        after_dup.append(r)
+
+    # 3. TTL expiry pruning
+    after_ttl: list[dict] = []
+    for r in after_dup:
+        if r.get("pinned"):
+            after_ttl.append(r)
+            continue
+        ttl = r.get("ttl_cycles")
+        ttl_eff = default_ttl_cycles if ttl is None else int(ttl)
+        age = max(0, int(current_cycle) - int(r.get("cycle", 0)))
+        if age > ttl_eff:
+            _prune(r, "ttl_expired")
+        else:
+            after_ttl.append(r)
+
+    # 4. Hard always_on_max_bytes and max_rules budget eviction
+    pinned_rules = [r for r in after_ttl if r.get("pinned")]
+    unpinned_rules = sorted(
+        [r for r in after_ttl if not r.get("pinned")],
+        key=lambda r: (float(r.get("priority", 1.0)), int(r.get("cycle", 0))),
+        reverse=True,
+    )
+
+    kept: list[dict] = list(pinned_rules)
+    used_bytes = sum(int(r.get("bytes") or len(str(r.get("text") or "").encode("utf-8"))) for r in kept)
+
+    for r in unpinned_rules:
+        r_bytes = int(r.get("bytes") or len(str(r.get("text") or "").encode("utf-8")))
+        if len(kept) >= max_rules or (used_bytes + r_bytes) > always_on_max_bytes:
+            _prune(r, "always_on_max_budget")
+            continue
+        kept.append(r)
+        used_bytes += r_bytes
+
+    freed_bytes = sum(int(r.get("bytes") or len(str(r.get("text") or "").encode("utf-8"))) for r in pruned)
+    return {
+        "kept": kept,
+        "pruned": pruned,
+        "kept_count": len(kept),
+        "pruned_count": len(pruned),
+        "kept_bytes": used_bytes,
+        "freed_bytes": freed_bytes,
+        "always_on_max_bytes": always_on_max_bytes,
+        "max_rules": max_rules,
+        "pruned_by_reason": dict(by_reason),
+    }
+
+
+def gc_rules_directory(
+    rules_dir: Path,
+    *,
+    apply: bool = False,
+    always_on_max_bytes: int = AGY_RULE_BYTE_CAP,
+    max_rules: int = 40,
+    default_ttl_cycles: int = 5,
+    current_cycle: int = 0,
+    ttl_days: int = 30,
+) -> dict:
+    """Inspect (and optionally prune when `apply=True`) markdown rule files in `rules_dir`."""
+    all_records: list[dict] = []
+    if rules_dir.is_dir():
+        now = time.time()
+        for rf in sorted(rules_dir.glob("*.md")):
+            txt = rf.read_text(encoding="utf-8", errors="replace")
+            recs = parse_rule_blocks(txt, source_path=str(rf))
+            # Map file mtime age into cycle age if explicit cycle tags aren't present
+            age_days = int((now - rf.stat().st_mtime) / 86400)
+            for rec in recs:
+                if rec.get("cycle", 0) == 0 and current_cycle == 0 and age_days > ttl_days:
+                    rec["ttl_cycles"] = -1
+                all_records.append(rec)
+
+    res = gc_rule_records(
+        all_records,
+        always_on_max_bytes=always_on_max_bytes,
+        max_rules=max_rules,
+        default_ttl_cycles=default_ttl_cycles,
+        current_cycle=current_cycle,
+    )
+    res["dry_run"] = not apply
+    res["rules_dir"] = str(rules_dir)
+    res["applied_files"] = []
+
+    if apply and rules_dir.is_dir():
+        by_file: dict[str, list[dict]] = defaultdict(list)
+        for rec in res["kept"]:
+            by_file[rec["source"]].append(rec)
+        for rf in sorted(rules_dir.glob("*.md")):
+            key = str(rf)
+            kept_for_file = by_file.get(key, [])
+            new_text = "\n\n".join(r["text"] for r in kept_for_file).strip()
+            if new_text:
+                new_text += "\n"
+            tmp = rf.with_name(f".{rf.name}.gc.tmp.{os.getpid()}")
+            tmp.write_text(new_text, encoding="utf-8")
+            os.replace(tmp, rf)
+            res["applied_files"].append(str(rf))
+    return res
+
+
+# ---------------------------------------------------------------------------
+# #154 4-Bucket Skill Linter
+# ---------------------------------------------------------------------------
+
+def _parse_skill_frontmatter(md_text: str) -> tuple[dict | None, str, int]:
+    """Pure-stdlib YAML frontmatter parser for SKILL.md."""
+    if not md_text.startswith("---"):
+        return None, md_text, 0
+    parts = md_text.split("---", 2)
+    if len(parts) < 3:
+        return None, md_text, 0
+    fm_raw = parts[1]
+    body = parts[2].lstrip("\r\n")
+    fm_bytes = len(fm_raw.encode("utf-8"))
+
+    meta: dict[str, str] = {}
+    lines = fm_raw.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip() or line.lstrip().startswith("#"):
+            i += 1
+            continue
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if not m:
+            i += 1
+            continue
+        key, val = m.group(1).strip(), m.group(2).strip()
+        if val in (">", ">-", "|", "|-"):
+            block_lines: list[str] = []
+            i += 1
+            while i < len(lines) and (lines[i].startswith((" ", "\t")) or not lines[i].strip()):
+                if lines[i].strip():
+                    block_lines.append(lines[i].strip())
+                i += 1
+            meta[key] = " ".join(block_lines)
+            continue
+        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            val = val[1:-1]
+        meta[key] = val
+        i += 1
+    return meta, body, fm_bytes
+
+
+def _extract_relative_refs(body: str) -> list[str]:
+    refs: list[str] = []
+    for target in re.findall(r"\[[^\]]+\]\(([^)\s#]+)\)", body):
+        if target.startswith(("http://", "https://", "mailto:", "#")):
+            continue
+        refs.append(target)
+    return refs
+
+
+def lint_skills_dir(
+    skills_dir: Path,
+    *,
+    max_desc_chars: int = SKILL_MAX_DESC_CHARS,
+    max_fm_bytes: int = SKILL_MAX_FM_BYTES,
+    max_body_lines: int = SKILL_MAX_BODY_LINES,
+    max_skill_bytes: int = SKILL_MAX_BYTES,
+    overlap_threshold: float = SKILL_OVERLAP_THRESHOLD,
+    stale_days: int = 90,
+) -> dict:
+    """Lint skills into 4 buckets: core_procedural, domain_reference, stale_unused, bloated_overlap."""
+    bucket_counts: dict[str, int] = {b: 0 for b in SKILL_BUCKETS}
+    skills_out: list[dict] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    overlaps: list[dict] = []
+
+    if not skills_dir.is_dir():
+        return {
+            "ok": False,
+            "skills_dir": str(skills_dir),
+            "total": 0,
+            "bucket_counts": bucket_counts,
+            "skills": [],
+            "overlaps": [],
+            "errors": [f"skills directory not found: {skills_dir}"],
+            "warnings": [],
+        }
+
+    skill_dirs = sorted(p for p in skills_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
+    parsed_items: list[dict] = []
+
+    for sdir in skill_dirs:
+        sf = sdir / "SKILL.md"
+        issues: list[str] = []
+        if not sf.is_file():
+            issues.append("missing SKILL.md")
+            parsed_items.append(
+                {
+                    "name": sdir.name,
+                    "path": str(sf),
+                    "issues": issues,
+                    "stale_flag": True,
+                    "bloat_flag": False,
+                    "procedural": False,
+                    "tokens": set(),
+                    "fm_bytes": 0,
+                    "desc_chars": 0,
+                    "body_lines": 0,
+                    "total_bytes": 0,
+                    "dangling_refs": [],
+                }
+            )
+            continue
+
+        raw = sf.read_text(encoding="utf-8", errors="replace")
+        total_bytes = len(raw.encode("utf-8"))
+        meta, body, fm_bytes = _parse_skill_frontmatter(raw)
+        body_lines = len(body.splitlines())
+
+        stale_flag = False
+        bloat_flag = False
+        dangling: list[str] = []
+
+        if meta is None:
+            issues.append("missing or malformed YAML frontmatter")
+            stale_flag = True
+            desc = ""
+        else:
+            fm_name = meta.get("name", "")
+            if not fm_name:
+                issues.append("frontmatter missing 'name'")
+                stale_flag = True
+            elif fm_name != sdir.name:
+                issues.append(f"frontmatter name '{fm_name}' != dir '{sdir.name}'")
+                stale_flag = True
+
+            desc = meta.get("description", "").strip()
+            if not desc:
+                issues.append("frontmatter missing 'description'")
+                stale_flag = True
+
+            if meta.get("status", "").lower() in ("stale", "deprecated", "unused", "archived"):
+                issues.append(f"skill marked status={meta['status']}")
+                stale_flag = True
+
+            if meta.get("last_used"):
+                try:
+                    lu = datetime.fromisoformat(meta["last_used"].replace("Z", "+00:00"))
+                    if lu.tzinfo is None:
+                        lu = lu.replace(tzinfo=timezone.utc)
+                    age_d = (datetime.now(timezone.utc) - lu).days
+                    if age_d > stale_days:
+                        issues.append(f"last_used {age_d}d ago (> {stale_days}d)")
+                        stale_flag = True
+                except ValueError:
+                    pass
+
+            if len(desc) > max_desc_chars:
+                issues.append(f"description {len(desc)} chars > {max_desc_chars}")
+                bloat_flag = True
+            if fm_bytes > max_fm_bytes:
+                issues.append(f"frontmatter {fm_bytes} B > {max_fm_bytes} B")
+                bloat_flag = True
+
+        if body_lines > max_body_lines:
+            issues.append(f"body {body_lines} lines > {max_body_lines}")
+            bloat_flag = True
+        if total_bytes > max_skill_bytes:
+            issues.append(f"file {total_bytes} B > {max_skill_bytes} B")
+            bloat_flag = True
+
+        for rel in _extract_relative_refs(body):
+            target = (sdir / rel).resolve()
+            if not target.exists():
+                dangling.append(rel)
+        if dangling:
+            issues.append(f"dangling relative refs: {', '.join(dangling)}")
+            stale_flag = True
+
+        procedural_markers = (
+            "## core loop",
+            "## workflow",
+            "## usage",
+            "run_workflow",
+            "wm-",
+            "tricameral",
+            "cua_dispatch",
+        )
+        low_body = body.lower()
+        explicit_cat = (meta or {}).get("bucket", (meta or {}).get("category", "")).lower()
+        has_scripts_or_wm = (
+            (sdir / "scripts").is_dir()
+            or "run_workflow" in low_body
+            or "wm-" in low_body
+            or "cua_dispatch" in low_body
+        )
+        has_ref_signals = (sdir / "references").is_dir() or "references/" in low_body or "playbook" in low_body
+        if explicit_cat == "core_procedural":
+            is_proc = True
+        elif explicit_cat == "domain_reference":
+            is_proc = False
+        elif has_scripts_or_wm:
+            is_proc = True
+        elif has_ref_signals:
+            is_proc = False
+        else:
+            is_proc = any(m in low_body for m in procedural_markers)
+
+        parsed_items.append(
+            {
+                "name": sdir.name,
+                "path": str(sf),
+                "issues": issues,
+                "stale_flag": stale_flag,
+                "bloat_flag": bloat_flag,
+                "procedural": is_proc,
+                "tokens": _norm_tokens(f"{desc} {body[:1200]}"),
+                "fm_bytes": fm_bytes,
+                "desc_chars": len(desc),
+                "body_lines": body_lines,
+                "total_bytes": total_bytes,
+                "dangling_refs": dangling,
+            }
+        )
+
+    # Pairwise overlap check
+    overlap_names: set[str] = set()
+    for i in range(len(parsed_items)):
+        for j in range(i + 1, len(parsed_items)):
+            a, b = parsed_items[i], parsed_items[j]
+            sim = _jaccard(a["tokens"], b["tokens"])
+            if sim >= overlap_threshold:
+                overlap_names.add(a["name"])
+                overlap_names.add(b["name"])
+                overlaps.append({"a": a["name"], "b": b["name"], "jaccard": round(sim, 3)})
+
+    for item in parsed_items:
+        has_overlap = item["name"] in overlap_names
+        if has_overlap:
+            item["issues"].append("high pairwise overlap with sibling skill")
+        if item["stale_flag"]:
+            bucket = "stale_unused"
+        elif item["bloat_flag"] or has_overlap:
+            bucket = "bloated_overlap"
+        elif item["procedural"]:
+            bucket = "core_procedural"
+        else:
+            bucket = "domain_reference"
+
+        bucket_counts[bucket] += 1
+        if bucket in ("stale_unused", "bloated_overlap"):
+            for iss in item["issues"]:
+                errors.append(f"{item['name']} [{bucket}]: {iss}")
+
+        skills_out.append(
+            {
+                "name": item["name"],
+                "bucket": bucket,
+                "fm_bytes": item["fm_bytes"],
+                "desc_chars": item["desc_chars"],
+                "body_lines": item["body_lines"],
+                "total_bytes": item["total_bytes"],
+                "dangling_refs": item["dangling_refs"],
+                "issues": item["issues"],
+            }
+        )
+
+    ok = bucket_counts["stale_unused"] == 0 and bucket_counts["bloated_overlap"] == 0 and not errors
+    return {
+        "ok": ok,
+        "skills_dir": str(skills_dir),
+        "total": len(skills_out),
+        "bucket_counts": bucket_counts,
+        "skills": skills_out,
+        "overlaps": overlaps,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def cmd_gc_rules(args):
+    rules_dir = Path(args.rules_dir).expanduser() if args.rules_dir else (_agy_config_dir() / "rules")
+    rep = gc_rules_directory(
+        rules_dir,
+        apply=bool(args.apply),
+        always_on_max_bytes=args.max_bytes,
+        max_rules=args.max_rules,
+        default_ttl_cycles=args.ttl_cycles,
+        current_cycle=args.cycle,
+        ttl_days=args.ttl_days,
+    )
+    if args.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return
+    mode = "APPLY" if not rep["dry_run"] else "DRY-RUN"
+    print(f"=== Rule-Bloat TTL/Pruning GC ({mode}) ===")
+    print(f"  Rules dir   : {rep['rules_dir']}")
+    print(f"  Kept        : {rep['kept_count']} rules ({rep['kept_bytes']:,} / {rep['always_on_max_bytes']:,} B)")
+    print(f"  Pruned      : {rep['pruned_count']} rules ({rep['freed_bytes']:,} B freed) {rep['pruned_by_reason']}")
+
+
+def cmd_lint_skills(args):
+    skills_dir = Path(args.skills_dir).expanduser() if args.skills_dir else (_agy_config_dir() / "skills")
+    rep = lint_skills_dir(
+        skills_dir,
+        max_desc_chars=args.max_desc_chars,
+        max_body_lines=args.max_body_lines,
+        overlap_threshold=args.overlap_threshold,
+    )
+    if args.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+    else:
+        print(f"=== 4-Bucket Skill Linter ({rep['skills_dir']}) ===")
+        print(f"  Total   : {rep['total']} | Buckets: {rep['bucket_counts']}")
+        for sk in rep["skills"]:
+            extra = f" -> {', '.join(sk['issues'])}" if sk["issues"] else ""
+            print(f"  - [{sk['bucket']:16s}] {sk['name']} ({sk['body_lines']}L, fm={sk['fm_bytes']}B){extra}")
+        if rep["errors"]:
+            print("  Errors:")
+            for err in rep["errors"]:
+                print(f"    * {err}")
+    if not rep["ok"]:
+        sys.exit(1)
+
 
 def cmd_sync_wm3(args):
     entries = read_entries()
@@ -695,6 +1293,23 @@ def main():
     sub.add_parser("prefix-hash", help="Compute deterministic ContextCacheToken SHA-256 of Turn-0 static prefix")
     sub.add_parser("sync-wm3", help="Commit unsynced SIM experiment records to WhiteMagic Gen3")
 
+    p_gc = sub.add_parser("gc-rules", help="Rule-bloat TTL/pruning GC (#267; dry-run by default)")
+    p_gc.add_argument("--rules-dir", default=None, help="Directory of markdown rule files")
+    p_gc.add_argument("--max-bytes", type=int, default=AGY_RULE_BYTE_CAP)
+    p_gc.add_argument("--max-rules", type=int, default=40)
+    p_gc.add_argument("--ttl-cycles", type=int, default=5)
+    p_gc.add_argument("--ttl-days", type=int, default=30)
+    p_gc.add_argument("--cycle", type=int, default=0)
+    p_gc.add_argument("--apply", action="store_true", help="Write pruned files (default: dry-run)")
+    p_gc.add_argument("--json", action="store_true")
+
+    p_lint = sub.add_parser("lint-skills", help="4-bucket skill linter (#154)")
+    p_lint.add_argument("--skills-dir", default=None, help="Directory containing <skill>/SKILL.md folders")
+    p_lint.add_argument("--max-desc-chars", type=int, default=SKILL_MAX_DESC_CHARS)
+    p_lint.add_argument("--max-body-lines", type=int, default=SKILL_MAX_BODY_LINES)
+    p_lint.add_argument("--overlap-threshold", type=float, default=SKILL_OVERLAP_THRESHOLD)
+    p_lint.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
     if args.cmd == "log":
         cmd_log(args)
@@ -710,6 +1325,10 @@ def main():
         cmd_prefix_hash(args)
     elif args.cmd == "sync-wm3":
         cmd_sync_wm3(args)
+    elif args.cmd == "gc-rules":
+        cmd_gc_rules(args)
+    elif args.cmd == "lint-skills":
+        cmd_lint_skills(args)
 
 
 if __name__ == "__main__":
