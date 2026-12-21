@@ -54,6 +54,20 @@ struct FileEntry {
     symbols: Vec<Symbol>,
 }
 
+#[derive(Default, Debug)]
+struct ImportScope {
+    aliases: HashMap<String, String>,
+    modules: HashSet<String>,
+    symbols: HashSet<String>,
+    wildcard: bool,
+}
+
+enum CallResolution<'a> {
+    Defined(Vec<&'a Symbol>),
+    Ambiguous(Vec<&'a Symbol>, usize),
+    External,
+}
+
 struct RepoIndex {
     root: PathBuf,
     files: BTreeMap<String, FileEntry>,
@@ -165,7 +179,21 @@ fn is_keyword(w: &str) -> bool {
     )
 }
 
-/// Extract identifier call targets `ident(` from a code slice, skipping string literals & line comments.
+const CACHE_VERSION: &str = "V\t2";
+
+/// Split a stored call token (`recv.name`, `recv::name`, or bare `name`).
+fn split_call_ref(token: &str) -> (Option<&str>, &str) {
+    if let Some((recv, name)) = token.rsplit_once("::") {
+        (Some(recv), name)
+    } else if let Some((recv, name)) = token.rsplit_once('.') {
+        (Some(recv), name)
+    } else {
+        (None, token)
+    }
+}
+
+/// Extract receiver-aware call targets (`ident(`, `recv.ident(`, `Type::ident(`) from a code slice,
+/// skipping string literals and line comments.
 fn extract_calls(text: &str, own_name: &str) -> Vec<String> {
     let mut found = BTreeSet::new();
     for line in text.lines() {
@@ -211,12 +239,49 @@ fn extract_calls(text: &str, own_name: &str) -> Vec<String> {
                     j += 1;
                 }
                 if j < bytes.len()
-                    && (bytes[j] == b'(' || (bytes[j] == b'!' && j + 1 < bytes.len() && bytes[j + 1] == b'('))
+                    && (bytes[j] == b'('
+                        || (bytes[j] == b'!' && j + 1 < bytes.len() && bytes[j + 1] == b'('))
                     && word.len() >= 2
                     && word != own_name
                     && !is_keyword(word)
                 {
-                    found.insert(word.to_string());
+                    let mut p = start;
+                    while p > 0 && bytes[p - 1] == b' ' {
+                        p -= 1;
+                    }
+                    if p > 0 && bytes[p - 1] == b'.' {
+                        let mut r_end = p - 1;
+                        while r_end > 0 && bytes[r_end - 1] == b' ' {
+                            r_end -= 1;
+                        }
+                        if r_end > 0 && is_ident_char(bytes[r_end - 1]) {
+                            let mut r_start = r_end;
+                            while r_start > 0 && is_ident_char(bytes[r_start - 1]) {
+                                r_start -= 1;
+                            }
+                            let recv = &line[r_start..r_end];
+                            found.insert(format!("{}.{}", recv, word));
+                        } else {
+                            found.insert(format!("<expr>.{}", word));
+                        }
+                    } else if p >= 2 && bytes[p - 1] == b':' && bytes[p - 2] == b':' {
+                        let mut r_end = p - 2;
+                        while r_end > 0 && bytes[r_end - 1] == b' ' {
+                            r_end -= 1;
+                        }
+                        if r_end > 0 && is_ident_char(bytes[r_end - 1]) {
+                            let mut r_start = r_end;
+                            while r_start > 0 && is_ident_char(bytes[r_start - 1]) {
+                                r_start -= 1;
+                            }
+                            let recv = &line[r_start..r_end];
+                            found.insert(format!("{}::{}", recv, word));
+                        } else {
+                            found.insert(format!("<expr>::{}", word));
+                        }
+                    } else {
+                        found.insert(word.to_string());
+                    }
                 }
             } else {
                 i += 1;
@@ -487,6 +552,7 @@ fn walk_repo(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf, u128, u64,
 }
 
 /// Compact line-based persistence (zero serde dependency):
+///   V\t2
 ///   F\t<rel>\t<mtime_ns>\t<size>\t<lines>
 ///   I\t<import>
 ///   S\t<kind>\t<name>\t<start>\t<end>\t<calls_csv>\t<sig>
@@ -495,8 +561,12 @@ fn load_cache(path: &Path) -> BTreeMap<String, FileEntry> {
     let Ok(raw) = fs::read_to_string(path) else {
         return map;
     };
+    let mut lines_it = raw.lines();
+    if lines_it.next() != Some(CACHE_VERSION) {
+        return map;
+    }
     let mut cur: Option<(String, FileEntry)> = None;
-    for line in raw.lines() {
+    for line in lines_it {
         let mut it = line.split('\t');
         match it.next() {
             Some("F") => {
@@ -566,6 +636,7 @@ fn save_cache(path: &Path, files: &BTreeMap<String, FileEntry>) {
         let _ = fs::create_dir_all(parent);
     }
     let mut buf = String::with_capacity(files.len() * 256);
+    let _ = writeln!(buf, "{}", CACHE_VERSION);
     for (rel, fe) in files {
         let _ = writeln!(buf, "F\t{}\t{}\t{}\t{}", rel, fe.mtime_ns, fe.size, fe.lines);
         for imp in &fe.imports {
@@ -696,15 +767,503 @@ impl RepoIndex {
         cap_utf8(&out.join("\n"), MAX_INLINE_BYTES)
     }
 
-    fn query_callers(&self, target: &str, max_depth: usize) -> String {
-        let syms = self.all_symbols();
-        // Reverse map: callee_name -> Vec<&Symbol>
-        let mut rev: HashMap<&str, Vec<&Symbol>> = HashMap::new();
-        for s in &syms {
-            for c in &s.calls {
-                rev.entry(c.as_str()).or_default().push(*s);
+    fn is_builtin_receiver(recv: &str) -> bool {
+        matches!(
+            recv,
+            "dict"
+                | "list"
+                | "set"
+                | "tuple"
+                | "str"
+                | "int"
+                | "float"
+                | "bytes"
+                | "bytearray"
+                | "bool"
+                | "os"
+                | "sys"
+                | "re"
+                | "json"
+                | "math"
+                | "time"
+                | "datetime"
+                | "logging"
+                | "argparse"
+                | "subprocess"
+                | "tempfile"
+                | "shutil"
+                | "io"
+                | "Path"
+                | "pathlib"
+                | "collections"
+                | "itertools"
+                | "functools"
+                | "threading"
+                | "asyncio"
+                | "urllib"
+                | "http"
+                | "socket"
+                | "hashlib"
+                | "base64"
+                | "csv"
+                | "sqlite3"
+                | "typing"
+                | "dataclasses"
+                | "copy"
+                | "random"
+                | "struct"
+                | "enum"
+                | "unittest"
+                | "pytest"
+                | "Object"
+                | "Array"
+                | "Math"
+                | "JSON"
+                | "Map"
+                | "Set"
+                | "Promise"
+                | "console"
+                | "window"
+                | "document"
+                | "process"
+                | "Buffer"
+                | "fs"
+                | "path"
+                | "fmt"
+                | "strings"
+                | "strconv"
+                | "errors"
+                | "context"
+                | "sync"
+                | "std"
+                | "Vec"
+                | "String"
+                | "HashMap"
+                | "BTreeMap"
+                | "HashSet"
+                | "BTreeSet"
+                | "Option"
+                | "Result"
+                | "Box"
+                | "Arc"
+                | "Rc"
+                | "Mutex"
+                | "RwLock"
+                | "PathBuf"
+                | "env"
+        )
+    }
+
+    fn strip_import_comment(imp: &str) -> &str {
+        let s = imp.split("//").next().unwrap_or(imp);
+        s.split('#').next().unwrap_or(s).trim()
+    }
+
+    fn file_dir(rel: &str) -> &str {
+        rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("")
+    }
+
+    fn file_stem(rel: &str) -> &str {
+        let fname = rel.rsplit_once('/').map(|(_, f)| f).unwrap_or(rel);
+        fname.rsplit_once('.').map(|(s, _)| s).unwrap_or(fname)
+    }
+
+    fn file_matches_module(rel: &str, mod_name: &str) -> bool {
+        if mod_name.is_empty() {
+            return false;
+        }
+        if Self::file_stem(rel) == mod_name {
+            return true;
+        }
+        rel.split('/').any(|seg| {
+            let stem = seg.rsplit_once('.').map(|(s, _)| s).unwrap_or(seg);
+            stem == mod_name
+        })
+    }
+
+    fn parse_import_scope(imports: &[String]) -> ImportScope {
+        let mut scope = ImportScope::default();
+        for raw in imports {
+            let line = Self::strip_import_comment(raw);
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("from ") {
+                if let Some((mod_part, items_part)) = rest.split_once(" import ") {
+                    let mod_clean = mod_part.trim().trim_start_matches('.');
+                    for seg in mod_clean.split('.') {
+                        let s = seg.trim();
+                        if !s.is_empty() {
+                            scope.modules.insert(s.to_string());
+                        }
+                    }
+                    let items_clean = items_part.trim().trim_matches(|c| c == '(' || c == ')');
+                    for item in items_clean.split(',') {
+                        let item = item.trim();
+                        if item == "*" {
+                            scope.wildcard = true;
+                            continue;
+                        }
+                        if let Some((orig, alias)) = item.split_once(" as ") {
+                            let o = orig.trim();
+                            let a = alias.trim();
+                            if !o.is_empty() {
+                                scope.symbols.insert(o.to_string());
+                                scope.modules.insert(o.to_string());
+                            }
+                            if !a.is_empty() {
+                                scope.aliases.insert(a.to_string(), o.to_string());
+                                scope.symbols.insert(a.to_string());
+                            }
+                        } else if !item.is_empty() {
+                            scope.symbols.insert(item.to_string());
+                            scope.modules.insert(item.to_string());
+                        }
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("import ") {
+                // Handles Python `import a, b as c`, TS `import { x as y } from './mod'`, TS `import * as m from './mod'`, Go `import "pkg/mod"`
+                if let Some((left, from_part)) = rest.split_once(" from ") {
+                    let path_clean = from_part
+                        .trim()
+                        .trim_end_matches(';')
+                        .trim_matches(|c| c == '"' || c == '\'');
+                    if let Some(last_seg) = path_clean.rsplit('/').next() {
+                        let stem = last_seg.rsplit_once('.').map(|(s, _)| s).unwrap_or(last_seg);
+                        if !stem.is_empty() {
+                            scope.modules.insert(stem.to_string());
+                        }
+                    }
+                    let left_clean = left.trim();
+                    if let Some(inner) = left_clean.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                        for item in inner.split(',') {
+                            let item = item.trim();
+                            if let Some((orig, alias)) = item.split_once(" as ") {
+                                let o = orig.trim();
+                                let a = alias.trim();
+                                if !o.is_empty() {
+                                    scope.symbols.insert(o.to_string());
+                                }
+                                if !a.is_empty() {
+                                    scope.aliases.insert(a.to_string(), o.to_string());
+                                    scope.symbols.insert(a.to_string());
+                                }
+                            } else if !item.is_empty() {
+                                scope.symbols.insert(item.to_string());
+                            }
+                        }
+                    } else if let Some(after_star) = left_clean.strip_prefix("* as ") {
+                        let a = after_star.trim();
+                        if !a.is_empty() {
+                            scope.symbols.insert(a.to_string());
+                            scope.modules.insert(a.to_string());
+                        }
+                    } else if !left_clean.is_empty() {
+                        for part in left_clean.split(',') {
+                            let tok = part.trim().trim_matches(|c| c == '{' || c == '}');
+                            if !tok.is_empty() {
+                                scope.symbols.insert(tok.to_string());
+                                scope.modules.insert(tok.to_string());
+                            }
+                        }
+                    }
+                } else {
+                    for part in rest.trim_end_matches(';').split(',') {
+                        let part = part.trim();
+                        if part.starts_with('"') || part.starts_with('\'') {
+                            let path_clean = part.trim_matches(|c| c == '"' || c == '\'');
+                            if let Some(last_seg) = path_clean.rsplit('/').next() {
+                                if !last_seg.is_empty() {
+                                    scope.modules.insert(last_seg.to_string());
+                                }
+                            }
+                        } else if let Some((orig, alias)) = part.split_once(" as ") {
+                            let o = orig.trim();
+                            let a = alias.trim();
+                            let o_last = o.rsplit('.').next().unwrap_or(o);
+                            if !o_last.is_empty() {
+                                scope.modules.insert(o_last.to_string());
+                            }
+                            if !a.is_empty() {
+                                scope.aliases.insert(a.to_string(), o_last.to_string());
+                            }
+                        } else {
+                            let o_last = part.rsplit('.').next().unwrap_or(part).trim();
+                            if !o_last.is_empty() {
+                                scope.modules.insert(o_last.to_string());
+                            }
+                        }
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("use ") {
+                let clean = rest.trim().trim_end_matches(';');
+                if clean.contains('*') {
+                    scope.wildcard = true;
+                }
+                for seg in clean.split("::") {
+                    let s = seg.trim().trim_matches(|c| c == '{' || c == '}' || c == '*');
+                    for sub in s.split(',') {
+                        let sub = sub.trim();
+                        if let Some((orig, alias)) = sub.split_once(" as ") {
+                            let o = orig.trim();
+                            let a = alias.trim();
+                            if !o.is_empty() {
+                                scope.symbols.insert(o.to_string());
+                                scope.modules.insert(o.to_string());
+                            }
+                            if !a.is_empty() {
+                                scope.aliases.insert(a.to_string(), o.to_string());
+                                scope.symbols.insert(a.to_string());
+                            }
+                        } else if !sub.is_empty() && sub != "crate" && sub != "self" && sub != "super" {
+                            scope.symbols.insert(sub.to_string());
+                            scope.modules.insert(sub.to_string());
+                        }
+                    }
+                }
+            } else if line.contains("require(") {
+                if let Some(name) = first_ident_after(line, "const ")
+                    .or_else(|| first_ident_after(line, "let "))
+                    .or_else(|| first_ident_after(line, "var "))
+                {
+                    scope.symbols.insert(name.clone());
+                    scope.modules.insert(name);
+                }
+                if let Some(idx) = line.find("require(") {
+                    let after = &line[idx + 8..];
+                    let q = after.trim_start().trim_matches(|c| c == '"' || c == '\'' || c == ')' || c == ';');
+                    if let Some(last_seg) = q.rsplit('/').next() {
+                        let stem = last_seg.rsplit_once('.').map(|(s, _)| s).unwrap_or(last_seg);
+                        if !stem.is_empty() {
+                            scope.modules.insert(stem.to_string());
+                        }
+                    }
+                }
             }
         }
+        scope
+    }
+
+    fn build_def_map<'a>(syms: &[&'a Symbol]) -> HashMap<&'a str, Vec<&'a Symbol>> {
+        let mut def_map: HashMap<&'a str, Vec<&'a Symbol>> = HashMap::new();
+        for s in syms {
+            def_map.entry(s.name.as_str()).or_default().push(*s);
+        }
+        def_map
+    }
+
+    fn local_type_names<'a>(&'a self, file: &str) -> HashSet<&'a str> {
+        let mut out = HashSet::new();
+        if let Some(fe) = self.files.get(file) {
+            for s in &fe.symbols {
+                if matches!(s.kind.as_str(), "class" | "struct" | "enum" | "trait" | "interface" | "type") {
+                    out.insert(s.name.as_str());
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_call<'a>(
+        &'a self,
+        caller: &Symbol,
+        raw_call: &str,
+        def_map: &HashMap<&'a str, Vec<&'a Symbol>>,
+        scope_cache: &mut HashMap<String, ImportScope>,
+    ) -> CallResolution<'a> {
+        let (recv, bare) = split_call_ref(raw_call);
+        let Some(candidates) = def_map.get(bare) else {
+            return CallResolution::External;
+        };
+
+        if let Some(r) = recv {
+            if r == "self" || r == "this" || r == "cls" || r == "super" {
+                let same: Vec<&'a Symbol> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|d| d.file == caller.file)
+                    .collect();
+                return if same.is_empty() {
+                    CallResolution::External
+                } else if same.len() == 1 {
+                    CallResolution::Defined(same)
+                } else {
+                    let n = same.len();
+                    CallResolution::Ambiguous(same, n)
+                };
+            }
+            if r == "<expr>" {
+                return CallResolution::External;
+            }
+
+            let local_types = self.local_type_names(&caller.file);
+            let scope = scope_cache.entry(caller.file.clone()).or_insert_with(|| {
+                self.files
+                    .get(&caller.file)
+                    .map(|fe| Self::parse_import_scope(&fe.imports))
+                    .unwrap_or_default()
+            });
+            let resolved_recv = scope.aliases.get(r).map(|s| s.as_str()).unwrap_or(r);
+
+            if local_types.contains(r) || local_types.contains(resolved_recv) {
+                let same: Vec<&'a Symbol> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|d| d.file == caller.file)
+                    .collect();
+                if !same.is_empty() {
+                    let n = same.len();
+                    return if n == 1 {
+                        CallResolution::Defined(same)
+                    } else {
+                        CallResolution::Ambiguous(same, n)
+                    };
+                }
+            }
+
+            if scope.modules.contains(r) || scope.modules.contains(resolved_recv) {
+                let imported: Vec<&'a Symbol> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|d| {
+                        Self::file_matches_module(&d.file, resolved_recv)
+                            || Self::file_matches_module(&d.file, r)
+                    })
+                    .collect();
+                if !imported.is_empty() {
+                    let n = imported.len();
+                    return if n == 1 {
+                        CallResolution::Defined(imported)
+                    } else {
+                        CallResolution::Ambiguous(imported, n)
+                    };
+                }
+            }
+
+            if scope.symbols.contains(r) || scope.symbols.contains(resolved_recv) {
+                let imported: Vec<&'a Symbol> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|d| {
+                        d.file == caller.file
+                            || scope
+                                .modules
+                                .iter()
+                                .any(|m| Self::file_matches_module(&d.file, m))
+                    })
+                    .collect();
+                if !imported.is_empty() {
+                    let n = imported.len();
+                    return if n == 1 {
+                        CallResolution::Defined(imported)
+                    } else {
+                        CallResolution::Ambiguous(imported, n)
+                    };
+                }
+            }
+
+            if Self::is_builtin_receiver(r) {
+                return CallResolution::External;
+            }
+            // Receiver is an unknown local variable/object (e.g. d.get(), row.items()) —
+            // suppress false-positive global cross-file edges.
+            return CallResolution::External;
+        }
+
+        // Unqualified free call: same-file -> imported -> same-dir -> ambiguous (never claim unrelated file)
+        let same: Vec<&'a Symbol> = candidates
+            .iter()
+            .copied()
+            .filter(|d| d.file == caller.file)
+            .collect();
+        if !same.is_empty() {
+            let n = same.len();
+            return if n == 1 {
+                CallResolution::Defined(same)
+            } else {
+                CallResolution::Ambiguous(same, n)
+            };
+        }
+
+        let scope = scope_cache.entry(caller.file.clone()).or_insert_with(|| {
+            self.files
+                .get(&caller.file)
+                .map(|fe| Self::parse_import_scope(&fe.imports))
+                .unwrap_or_default()
+        });
+        let imported: Vec<&'a Symbol> = candidates
+            .iter()
+            .copied()
+            .filter(|d| {
+                if scope.symbols.contains(bare) {
+                    scope.modules.is_empty()
+                        || scope
+                            .modules
+                            .iter()
+                            .any(|m| Self::file_matches_module(&d.file, m))
+                } else {
+                    scope.wildcard
+                        && scope
+                            .modules
+                            .iter()
+                            .any(|m| Self::file_matches_module(&d.file, m))
+                }
+            })
+            .collect();
+        if !imported.is_empty() {
+            let n = imported.len();
+            return if n == 1 {
+                CallResolution::Defined(imported)
+            } else {
+                CallResolution::Ambiguous(imported, n)
+            };
+        }
+
+        let c_dir = Self::file_dir(&caller.file);
+        let same_dir: Vec<&'a Symbol> = candidates
+            .iter()
+            .copied()
+            .filter(|d| Self::file_dir(&d.file) == c_dir)
+            .collect();
+        if !same_dir.is_empty() {
+            let n = same_dir.len();
+            return if n == 1 {
+                CallResolution::Defined(same_dir)
+            } else {
+                CallResolution::Ambiguous(same_dir, n)
+            };
+        }
+
+        CallResolution::Ambiguous(Vec::new(), candidates.len())
+    }
+
+    fn build_reverse_edges<'a>(&'a self, syms: &[&'a Symbol]) -> HashMap<(&'a str, &'a str), Vec<&'a Symbol>> {
+        let def_map = Self::build_def_map(syms);
+        let mut scope_cache: HashMap<String, ImportScope> = HashMap::new();
+        let mut rev: HashMap<(&'a str, &'a str), Vec<&'a Symbol>> = HashMap::new();
+        for s in syms {
+            for raw_c in &s.calls {
+                match self.resolve_call(s, raw_c, &def_map, &mut scope_cache) {
+                    CallResolution::Defined(targets) | CallResolution::Ambiguous(targets, _) => {
+                        for t in targets {
+                            let list = rev.entry((t.file.as_str(), t.name.as_str())).or_default();
+                            if !list.iter().any(|existing| {
+                                existing.file == s.file && existing.name == s.name && existing.start_line == s.start_line
+                            }) {
+                                list.push(*s);
+                            }
+                        }
+                    }
+                    CallResolution::External => {}
+                }
+            }
+        }
+        rev
+    }
+
+    fn query_callers(&self, target: &str, max_depth: usize) -> String {
+        let syms = self.all_symbols();
+        let rev = self.build_reverse_edges(&syms);
         let mut out = vec![format!("# Callers of `{}` (BFS depth <= {})", target, max_depth)];
         // Show definitions of target first
         let defs: Vec<&Symbol> = syms.iter().copied().filter(|s| s.name == target).collect();
@@ -714,17 +1273,20 @@ impl RepoIndex {
                 out.push(format!("  - `{}:{}-{} ` {}", d.file, d.start_line, d.end_line, d.signature));
             }
         }
-        let mut visited: HashSet<&str> = HashSet::new();
-        let mut queue: VecDeque<(&str, usize)> = VecDeque::new();
-        visited.insert(target);
-        queue.push_back((target, 0));
+        let mut visited: HashSet<(&str, &str)> = HashSet::new();
+        let mut queue: VecDeque<(&Symbol, usize)> = VecDeque::new();
+        for d in &defs {
+            if visited.insert((d.file.as_str(), d.name.as_str())) {
+                queue.push_back((*d, 0));
+            }
+        }
         let mut edges = Vec::new();
 
         while let Some((cur, depth)) = queue.pop_front() {
             if depth >= max_depth {
                 continue;
             }
-            if let Some(callers) = rev.get(cur) {
+            if let Some(callers) = rev.get(&(cur.file.as_str(), cur.name.as_str())) {
                 for caller in callers {
                     edges.push(format!(
                         "  [d{}] `{}` ({}:L{}-L{}) -> `{}`",
@@ -733,10 +1295,10 @@ impl RepoIndex {
                         caller.file,
                         caller.start_line,
                         caller.end_line,
-                        cur
+                        cur.name
                     ));
-                    if visited.insert(caller.name.as_str()) {
-                        queue.push_back((caller.name.as_str(), depth + 1));
+                    if visited.insert((caller.file.as_str(), caller.name.as_str())) {
+                        queue.push_back((*caller, depth + 1));
                     }
                 }
             }
@@ -752,59 +1314,95 @@ impl RepoIndex {
 
     fn query_callees(&self, target: &str) -> String {
         let syms = self.all_symbols();
-        let mut def_map: HashMap<&str, Vec<&Symbol>> = HashMap::new();
-        for s in &syms {
-            def_map.entry(s.name.as_str()).or_default().push(*s);
-        }
+        let def_map = Self::build_def_map(&syms);
+        let mut scope_cache: HashMap<String, ImportScope> = HashMap::new();
         let matches: Vec<&Symbol> = syms.iter().copied().filter(|s| s.name == target).collect();
         let mut out = vec![format!("# Callees of `{}` ({} definitions)", target, matches.len())];
         for m in matches.iter().take(10) {
             out.push(format!("## `{}` @ `{}:L{}-L{}`", m.name, m.file, m.start_line, m.end_line));
-            for c in &m.calls {
-                if let Some(ds) = def_map.get(c.as_str()) {
-                    let locs: Vec<String> = ds.iter().take(3).map(|d| format!("{}:L{}", d.file, d.start_line)).collect();
-                    out.push(format!("  -> `{}` [defined: {}]", c, locs.join(", ")));
-                } else {
-                    out.push(format!("  -> `{}` [external/stdlib]", c));
+            for raw_c in &m.calls {
+                match self.resolve_call(m, raw_c, &def_map, &mut scope_cache) {
+                    CallResolution::Defined(ds) => {
+                        let locs: Vec<String> = ds.iter().take(3).map(|d| format!("{}:L{}", d.file, d.start_line)).collect();
+                        out.push(format!("  -> `{}` [defined: {}]", raw_c, locs.join(", ")));
+                    }
+                    CallResolution::Ambiguous(ds, total) => {
+                        if ds.is_empty() {
+                            out.push(format!(
+                                "  -> `{}` [ambiguous: {} unscoped repo candidates]",
+                                raw_c, total
+                            ));
+                        } else {
+                            let locs: Vec<String> = ds.iter().take(3).map(|d| format!("{}:L{}", d.file, d.start_line)).collect();
+                            out.push(format!("  -> `{}` [ambiguous: {}]", raw_c, locs.join(", ")));
+                        }
+                    }
+                    CallResolution::External => {
+                        out.push(format!("  -> `{}` [external/stdlib]", raw_c));
+                    }
                 }
             }
         }
         cap_utf8(&out.join("\n"), MAX_INLINE_BYTES)
     }
 
-    fn query_impact(&self, target: &str) -> String {
-        // Accepts either a symbol name or file path fragment
+    fn query_impact(&self, target: &str, max_depth: usize) -> String {
+        // Accepts either a symbol name or file path fragment; transitive BFS matching callers --depth.
         let syms = self.all_symbols();
         let target_syms: Vec<&Symbol> = syms
             .iter()
             .copied()
             .filter(|s| s.name == target || s.file.ends_with(target) || s.file.contains(target))
             .collect();
-        let mut rev: HashMap<&str, Vec<&Symbol>> = HashMap::new();
-        for s in &syms {
-            for c in &s.calls {
-                rev.entry(c.as_str()).or_default().push(*s);
+        let rev = self.build_reverse_edges(&syms);
+
+        let mut visited: HashSet<(&str, &str)> = HashSet::new();
+        let mut queue: VecDeque<(&Symbol, usize)> = VecDeque::new();
+        for ts in &target_syms {
+            if visited.insert((ts.file.as_str(), ts.name.as_str())) {
+                queue.push_back((*ts, 0));
             }
         }
+
         let mut impacted_files: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         let mut test_hits: BTreeSet<String> = BTreeSet::new();
-        for ts in &target_syms {
-            if let Some(callers) = rev.get(ts.name.as_str()) {
+        let mut direct_callers: usize = 0;
+        let mut transitive_callers: usize = 0;
+
+        while let Some((cur, depth)) = queue.pop_front() {
+            if depth >= max_depth {
+                continue;
+            }
+            if let Some(callers) = rev.get(&(cur.file.as_str(), cur.name.as_str())) {
                 for c in callers {
+                    let hop = depth + 1;
+                    let is_new = visited.insert((c.file.as_str(), c.name.as_str()));
+                    if hop == 1 {
+                        direct_callers += 1;
+                    } else {
+                        transitive_callers += 1;
+                    }
                     impacted_files
                         .entry(c.file.as_str())
                         .or_default()
-                        .insert(format!("{} (calls {})", c.name, ts.name));
+                        .insert(format!("[d{}] {} (calls {})", hop, c.name, cur.name));
                     if c.file.contains("test") || c.name.starts_with("test") {
-                        test_hits.insert(format!("{}:L{} {}", c.file, c.start_line, c.name));
+                        test_hits.insert(format!("[d{}] {}:L{} {}", hop, c.file, c.start_line, c.name));
+                    }
+                    if is_new {
+                        queue.push_back((*c, hop));
                     }
                 }
             }
         }
+
         let mut out = vec![format!(
-            "# Impact Analysis for `{}` ({} target symbols, {} impacted files)",
+            "# Impact Analysis for `{}` (BFS depth <= {} | {} target symbols | {} direct, {} transitive callers | {} impacted files)",
             target,
+            max_depth,
             target_syms.len(),
+            direct_callers,
+            transitive_callers,
             impacted_files.len()
         )];
         for (f, items) in impacted_files.iter().take(25) {
@@ -856,7 +1454,7 @@ impl RepoIndex {
             "defs" => self.query_defs(target),
             "callers" => self.query_callers(target, depth.clamp(1, 3)),
             "callees" => self.query_callees(target),
-            "impact" => self.query_impact(target),
+            "impact" => self.query_impact(target, depth.clamp(1, 3)),
             "skeleton" => self.query_skeleton(target),
             _ => format!("Unknown mode '{}'. Use: overview|defs|callers|callees|impact|skeleton", mode),
         }
@@ -1022,7 +1620,7 @@ fn run_mcp() {
                 id
             ),
             "tools/list" => format!(
-                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"code_graph\",\"description\":\"Incremental AST/symbol & cross-file call-graph query (<2ms, saves 85-98% tokens vs grep+read loops). Modes: overview, defs, callers, callees, impact, skeleton.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"mode\":{{\"type\":\"string\",\"enum\":[\"overview\",\"defs\",\"callers\",\"callees\",\"impact\",\"skeleton\"]}},\"target\":{{\"type\":\"string\",\"description\":\"Symbol name or file path fragment (optional for overview)\"}},\"root\":{{\"type\":\"string\",\"description\":\"Repository root directory (defaults to cwd)\"}},\"depth\":{{\"type\":\"integer\",\"description\":\"BFS depth for callers (1-3, default 2)\"}}}},\"required\":[\"mode\"]}}}}]}}}}",
+                "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{{\"tools\":[{{\"name\":\"code_graph\",\"description\":\"Incremental AST/symbol & cross-file call-graph query (<2ms, saves 85-98% tokens vs grep+read loops). Modes: overview, defs, callers, callees, impact, skeleton.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"mode\":{{\"type\":\"string\",\"enum\":[\"overview\",\"defs\",\"callers\",\"callees\",\"impact\",\"skeleton\"]}},\"target\":{{\"type\":\"string\",\"description\":\"Symbol name or file path fragment (optional for overview)\"}},\"root\":{{\"type\":\"string\",\"description\":\"Repository root directory (defaults to cwd)\"}},\"depth\":{{\"type\":\"integer\",\"description\":\"BFS depth for callers/impact (1-3, default 2)\"}}}},\"required\":[\"mode\"]}}}}]}}}}",
                 id
             ),
             "tools/call" => {
@@ -1092,4 +1690,184 @@ fn main() {
 
     let idx = RepoIndex::build(&root);
     println!("{}", idx.dispatch(mode, &target, depth));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_index(entries: Vec<(&str, &str, &str)>) -> RepoIndex {
+        let mut files = BTreeMap::new();
+        for (rel, lang, src) in entries {
+            let lines = src.lines().count();
+            let (imports, symbols) = parse_file(rel, lang, src);
+            files.insert(
+                rel.to_string(),
+                FileEntry {
+                    mtime_ns: 1,
+                    size: src.len() as u64,
+                    lines,
+                    imports,
+                    symbols,
+                },
+            );
+        }
+        RepoIndex {
+            root: PathBuf::from("/virtual"),
+            files,
+        }
+    }
+
+    #[test]
+    fn extract_calls_preserves_receiver_and_paths() {
+        let src = r#"
+def collect(d, mod):
+    x = d.get("k")
+    y = self.helper()
+    z = mod.run_it()
+    w = foo().get("z")
+    p = Server::build()
+    q = plain_fn()
+"#;
+        let calls = extract_calls(src, "collect");
+        assert!(calls.contains(&"d.get".to_string()), "got {:?}", calls);
+        assert!(calls.contains(&"self.helper".to_string()), "got {:?}", calls);
+        assert!(calls.contains(&"mod.run_it".to_string()), "got {:?}", calls);
+        assert!(calls.contains(&"<expr>.get".to_string()), "got {:?}", calls);
+        assert!(calls.contains(&"Server::build".to_string()), "got {:?}", calls);
+        assert!(calls.contains(&"plain_fn".to_string()), "got {:?}", calls);
+    }
+
+    #[test]
+    fn callees_suppresses_dict_get_false_positive_to_unrelated_server_get() {
+        let idx = make_index(vec![
+            (
+                "pkg/cockpit.py",
+                "python",
+                "def collect(d):\n    val = d.get('a')\n    other = dict.get(d, 'b')\n    return val\n",
+            ),
+            (
+                "scripts/bench.py",
+                "python",
+                "class Server:\n    def get(self):\n        return 1\n",
+            ),
+        ]);
+        let out = idx.query_callees("collect");
+        assert!(!out.contains("bench.py"), "unexpected false positive:\n{}", out);
+        assert!(out.contains("`d.get` [external/stdlib]"), "got:\n{}", out);
+        assert!(out.contains("`dict.get` [external/stdlib]"), "got:\n{}", out);
+    }
+
+    #[test]
+    fn callees_resolves_same_file_self_and_imported_module_and_alias() {
+        let idx = make_index(vec![
+            (
+                "sidecar/cockpit.py",
+                "python",
+                "def parse_metrics():\n    return 1\n\ndef helper():\n    return 2\n",
+            ),
+            (
+                "sidecar/server.py",
+                "python",
+                "import cockpit  # noqa\nfrom other_mod import direct_fn\nimport cockpit as ck\n\ndef handle(self):\n    cockpit.parse_metrics()\n    ck.helper()\n    direct_fn()\n    self.local_ok()\n\ndef local_ok(self):\n    return 3\n",
+            ),
+            (
+                "sub/other_mod.py",
+                "python",
+                "def direct_fn():\n    return 4\n",
+            ),
+        ]);
+        let out = idx.query_callees("handle");
+        assert!(out.contains("`cockpit.parse_metrics` [defined: sidecar/cockpit.py:L1]"), "got:\n{}", out);
+        assert!(out.contains("`ck.helper` [defined: sidecar/cockpit.py:L4]"), "got:\n{}", out);
+        assert!(out.contains("`direct_fn` [defined: sub/other_mod.py:L1]"), "got:\n{}", out);
+        assert!(out.contains("`self.local_ok` [defined: sidecar/server.py:L11]"), "got:\n{}", out);
+    }
+
+    #[test]
+    fn callees_marks_unimported_cross_file_bare_call_ambiguous() {
+        let idx = make_index(vec![
+            ("a/caller.py", "python", "def run():\n    mystery()\n"),
+            ("b/unrelated.py", "python", "def mystery():\n    return 1\n"),
+        ]);
+        let out = idx.query_callees("run");
+        assert!(out.contains("[ambiguous: 1 unscoped repo candidates]"), "got:\n{}", out);
+        assert!(!out.contains("[defined: b/unrelated.py"), "got:\n{}", out);
+    }
+
+    #[test]
+    fn callers_ignores_unrelated_dict_get() {
+        let idx = make_index(vec![
+            (
+                "pkg/cockpit.py",
+                "python",
+                "def collect(d):\n    return d.get('k')\n",
+            ),
+            (
+                "scripts/bench.py",
+                "python",
+                "class Server:\n    def get(self):\n        return 1\n\ndef real_caller():\n    return Server.get(None)\n",
+            ),
+        ]);
+        let out = idx.query_callers("get", 2);
+        assert!(!out.contains("collect"), "unexpected false positive caller:\n{}", out);
+        assert!(out.contains("real_caller"), "expected same-file caller:\n{}", out);
+    }
+
+    #[test]
+    fn impact_is_transitive_depth_2_and_3_and_respects_depth_1() {
+        let idx = make_index(vec![
+            (
+                "sidecar/cockpit.py",
+                "python",
+                "def parse_transcript_metrics():\n    return 1\n\ndef collect_live_cockpit():\n    return parse_transcript_metrics()\n",
+            ),
+            (
+                "sidecar/server.py",
+                "python",
+                "import cockpit\n\ndef build_status():\n    return cockpit.collect_live_cockpit()\n",
+            ),
+            (
+                "tests/test_server.py",
+                "python",
+                "from server import build_status\n\ndef test_status():\n    return build_status()\n",
+            ),
+        ]);
+
+        let d1 = idx.query_impact("parse_transcript_metrics", 1);
+        assert!(d1.contains("1 direct, 0 transitive callers"), "d1:\n{}", d1);
+        assert!(d1.contains("sidecar/cockpit.py"), "d1:\n{}", d1);
+        assert!(!d1.contains("sidecar/server.py"), "d1 should stop at hop 1:\n{}", d1);
+
+        let d2 = idx.query_impact("parse_transcript_metrics", 2);
+        assert!(d2.contains("1 direct, 1 transitive callers"), "d2:\n{}", d2);
+        assert!(d2.contains("2 impacted files"), "d2:\n{}", d2);
+        assert!(d2.contains("sidecar/server.py"), "d2 should include hop 2:\n{}", d2);
+        assert!(!d2.contains("tests/test_server.py"), "d2 should stop at hop 2:\n{}", d2);
+
+        let d3 = idx.query_impact("parse_transcript_metrics", 3);
+        assert!(d3.contains("1 direct, 2 transitive callers"), "d3:\n{}", d3);
+        assert!(d3.contains("3 impacted files"), "d3:\n{}", d3);
+        assert!(d3.contains("tests/test_server.py"), "d3 should include hop 3:\n{}", d3);
+        assert!(d3.contains("## Related Tests (1):"), "d3 should report transitive test:\n{}", d3);
+    }
+
+    #[test]
+    fn cache_roundtrip_and_legacy_invalidation() {
+        let tmp = std::env::temp_dir().join(format!("wm_cg_test_{}.idx", std::process::id()));
+        // Legacy unversioned cache must be rejected cleanly
+        fs::write(&tmp, "F\told.py\t1\t10\t1\nS\tfn\told_fn\t1\t1\tget\tdef old_fn():\n").unwrap();
+        assert!(load_cache(&tmp).is_empty(), "legacy cache should invalidate");
+
+        // New V\t2 cache preserves receiver-qualified calls
+        let idx = make_index(vec![(
+            "a.py",
+            "python",
+            "def f(d):\n    return d.get('x')\n",
+        )]);
+        save_cache(&tmp, &idx.files);
+        let reloaded = load_cache(&tmp);
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(reloaded["a.py"].symbols[0].calls, vec!["d.get".to_string()]);
+    }
 }
