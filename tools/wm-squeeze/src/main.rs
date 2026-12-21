@@ -7,6 +7,8 @@
 //!     `(git HEAD + git status --porcelain + dirty file mtimes + cwd + argv)` so repeated read-only
 //!     checks return in ~2ms instead of triggering 20-60s Gemini 4 prefix-cache evictions!
 
+mod http_squeeze;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::env;
@@ -6307,6 +6309,20 @@ fn main() {
     }
     if args[0] == "--stats" {
         print_stats();
+        return;
+    }
+    if args[0] == "--serve" {
+        let mut bind = "127.0.0.1:8790".to_string();
+        let mut i = 1;
+        while i < args.len() {
+            if args[i] == "--bind" && i + 1 < args.len() {
+                bind = args[i + 1].clone();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        http_squeeze::run_http_server(&bind);
         return;
     }
     if args[0] == "--hud" {
