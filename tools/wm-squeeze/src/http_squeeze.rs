@@ -12,9 +12,51 @@ use std::time::{Duration, Instant};
 use crate::{
     clamp_line, compress_cargo, compress_generic, compress_git, compress_gotest, compress_linter,
     compress_pytest, compress_rg, dedup_consecutive, json_escape, normalize_terminal,
-    parse_json_str_key, parse_json_usize_key, sha256_hex, slice_utf8_prefix, slice_utf8_suffix,
+    parse_json_usize_key, sha256_hex, slice_utf8_prefix, slice_utf8_suffix,
     Kind, MAX_LINE_CHARS, PIPE_DEFAULT_MAX_BYTES,
 };
+
+fn parse_json_str_unescaped(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let idx = raw.find(&needle)?;
+    let rest = &raw[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after[1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000c}'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                        if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        }
+                    }
+                }
+                other => out.push(other),
+            },
+            '"' => return Some(out),
+            other => out.push(other),
+        }
+    }
+    None
+}
 
 pub const MAX_HTTP_BODY_BYTES: usize = 1_048_576; // 1 MiB hard cap
 const MAX_HEADER_BYTES: usize = 16_384;
@@ -142,7 +184,7 @@ pub fn handle_squeeze_json(body_bytes: &[u8]) -> (u16, &'static str, String) {
         );
     }
 
-    let text = match parse_json_str_key(raw_str, "text") {
+    let text = match parse_json_str_unescaped(raw_str, "text") {
         Some(t) => t,
         None => {
             return (
@@ -153,7 +195,7 @@ pub fn handle_squeeze_json(body_bytes: &[u8]) -> (u16, &'static str, String) {
         }
     };
 
-    let kind_str = parse_json_str_key(raw_str, "kind").unwrap_or_else(|| "auto".to_string());
+    let kind_str = parse_json_str_unescaped(raw_str, "kind").unwrap_or_else(|| "auto".to_string());
     let max_bytes = parse_json_usize_key(raw_str, "max_bytes")
         .unwrap_or(PIPE_DEFAULT_MAX_BYTES)
         .clamp(128, MAX_HTTP_BODY_BYTES);
