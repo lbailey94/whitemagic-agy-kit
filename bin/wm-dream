@@ -32,6 +32,8 @@ SIM_LEDGER = Path(os.environ.get("WM_SIM_LEDGER", str(DATA_DIR / "sim_ledger.jso
 TELEM_LOG = Path(os.environ.get("WM_AGY_TELEMETRY", str(DATA_DIR / "agy_telemetry.jsonl")))
 SQUEEZE_LOG = Path(os.environ.get("WM_SQUEEZE_STATS", str(DATA_DIR / "wm_squeeze_stats.jsonl")))
 OUT_DIGEST = Path(os.environ.get("WM_DREAM_DIGEST", str(DATA_DIR / "dream_digest.md")))
+OUT_EFFICIENCY = Path(os.environ.get("WM_DREAM_EFFICIENCY", str(DATA_DIR / "dream_efficiency.json")))
+BRAIN_DIR = HOME / ".gemini" / "antigravity" / "brain"
 
 
 def _trunc_word(text: str, limit: int) -> str:
@@ -114,6 +116,79 @@ def _audit_sim_contradictions(sim_rows: list[dict], cutoff: float) -> int:
         elif (ev == "experiment" and status in ("failed", "reverted")) or ev == "tool_failure":
             failed_targets.add(target)
     return explicit + len(kept_targets & failed_targets)
+
+
+def _model_rates(model: str) -> tuple[float, float, float]:
+    """API-equiv $/1M tokens: (uncached_in, cached_read, output)."""
+    ml = str(model or "").lower()
+    if "neon" in ml:
+        return (3.00, 0.15, 15.00)
+    return (1.50, 0.075, 7.50)
+
+
+def _compute_transcript_efficiency(cutoff: float) -> dict:
+    """Compute per-model cold_gap_pct (>180s), warm_$/100r, and med_out/r from AGY transcripts.
+
+    Note: Antigravity transcript `output_tokens` includes hidden internal thinking tokens
+    (empirically verified > est_tokens(content + tool_calls + thinking_text) on 100% of rows).
+    """
+    import statistics
+
+    by_model: dict[str, dict] = {}
+    if not BRAIN_DIR.is_dir():
+        return {"models": {}, "output_tokens_includes_thinking": True}
+    for tpath in BRAIN_DIR.glob("*/.system_generated/logs/transcript.jsonl"):
+        try:
+            if tpath.stat().st_mtime < cutoff:
+                continue
+            prev_ts = None
+            with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        o = json.loads(raw)
+                    except Exception:
+                        continue
+                    if o.get("type") != "PLANNER_RESPONSE":
+                        continue
+                    ts = _parse_iso_ts(o.get("created_at"))
+                    if ts is not None and ts < cutoff:
+                        prev_ts = ts
+                        continue
+                    model = str(o.get("model") or "").strip() or "unknown"
+                    unc = int(o.get("input_tokens") or 0)
+                    cac = int(o.get("cache_read_tokens") or 0)
+                    out = int(o.get("output_tokens") or 0)
+                    is_cold = prev_ts is None or (ts is not None and (ts - prev_ts) > 180.0)
+                    if ts is not None:
+                        prev_ts = ts
+                    slot = by_model.setdefault(
+                        model,
+                        {"reqs": 0, "cold": 0, "warm_reqs": 0, "warm_cost": 0.0, "outs": []},
+                    )
+                    slot["reqs"] += 1
+                    slot["outs"].append(out)
+                    if is_cold:
+                        slot["cold"] += 1
+                    else:
+                        r_in, r_cac, r_out = _model_rates(model)
+                        slot["warm_reqs"] += 1
+                        slot["warm_cost"] += (unc * r_in + cac * r_cac + out * r_out) / 1e6
+        except OSError:
+            continue
+    out_models = {}
+    for m, s in sorted(by_model.items(), key=lambda kv: -kv[1]["reqs"]):
+        reqs = s["reqs"]
+        wr = s["warm_reqs"]
+        out_models[m] = {
+            "reqs": reqs,
+            "cold_gap_pct": round(100.0 * s["cold"] / max(reqs, 1), 1),
+            "warm_usd_per_100r": round(100.0 * s["warm_cost"] / wr, 2) if wr else None,
+            "med_out_per_r": round(float(statistics.median(s["outs"])), 1) if s["outs"] else 0.0,
+        }
+    return {"models": out_models, "output_tokens_includes_thinking": True}
 
 
 def main():
@@ -256,6 +331,14 @@ def main():
         h1_kb = hms_h1.stat().st_size // 1024 if hms_h1.exists() else 0
         m4_kb = hms_m4.stat().st_size // 1024 if hms_m4.exists() else 0
         lines.append(f"  - Holograms: Huginn={h1_kb}KB | Muninn={m4_kb}KB")
+    eff = _compute_transcript_efficiency(cutoff)
+    if eff["models"]:
+        eff_parts = []
+        for m, st in list(eff["models"].items())[:2]:
+            short = m.replace("gemini-4-", "").replace("gemini-", "")
+            wp = f"${st['warm_usd_per_100r']:.2f}" if st["warm_usd_per_100r"] is not None else "n/a"
+            eff_parts.append(f"{short} c{st['cold_gap_pct']:.0f}% {wp}/100r o{st['med_out_per_r']:.0f}")
+        lines.append("  - Eff: " + " | ".join(eff_parts))
     if rule_warns:
         lines.append(f"  - WARN rule budget: {', '.join(rule_warns)}")
 
@@ -269,10 +352,13 @@ def main():
 
     if args.dry_run:
         print(digest)
+        if eff["models"]:
+            print("\n[efficiency]", json.dumps(eff["models"], indent=2))
         return
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     OUT_DIGEST.write_text(digest + "\n", encoding="utf-8")
+    OUT_EFFICIENCY.write_text(json.dumps(eff, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {OUT_DIGEST} ({len(digest)} B):\n{digest}")
     if os.environ.get("WM_GANYING_DISABLE") != "1" and not os.environ.get("PYTEST_CURRENT_TEST"):
         gy_bin = Path.home() / ".local" / "bin" / "wm-ganying"

@@ -461,8 +461,15 @@ fi # end HAS_AGY plugin install
 
 echo "=== 5. Installing portable CLI tools & model manifest ==="
 for tool in wm-sim agy-bench agy-mode agy-token-audit wm-local-digest wm_distiller.py braid_oracle.py wm-fleet-digest wm-dream wm-handoff wm-reset wm-waterfall wm-cpr-bridge wm-models wm-huginn wm-muninn wm-tricameral wm-tricameral-mcp wm-hologram-refresh wm-grok-swarm wm-grok-fleet wm-grok-mcp wm-violet-duel wm-vps wm-triage wm-page-to-spec wm-swarm-boot wm-ambition-probe wm-ambition-sync wm-shared-server wm-compress-audit wm_system0.py; do
-    if [ "$tool" = "wm-sim" ] && [ "${BUILT_RUST_SIM:-0}" -eq 1 ]; then
-        continue
+    if [ "$tool" = "wm-sim" ]; then
+        if [ "${BUILT_RUST_SIM:-0}" -eq 1 ]; then
+            continue
+        fi
+        # LIVE_BIN_GUARD: never overwrite a compiled ELF wm-sim binary with Python bin/wm-sim
+        if [ -f "${LOCAL_BIN}/wm-sim" ] && [ "$(head -c 4 "${LOCAL_BIN}/wm-sim" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+            echo "LIVE_BIN_GUARD: preserving compiled ELF ${LOCAL_BIN}/wm-sim (skipping Python bin/wm-sim)"
+            continue
+        fi
     fi
     if [ -f "${KIT_DIR}/bin/${tool}" ]; then
         install_bin "${KIT_DIR}/bin/${tool}" "${LOCAL_BIN}/${tool}"
