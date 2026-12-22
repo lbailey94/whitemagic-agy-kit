@@ -22,11 +22,9 @@ HUD_PY = HOOKS / "longevity_hud.py"
 STOP_PY = HOOKS / "stop_telemetry.py"
 WATERFALL_PY = KIT / "bin" / "wm-waterfall"
 
-if str(HOOKS) not in sys.path:
-    sys.path.insert(0, str(HOOKS))
 
-
-def _load_waterfall(tmp_path: Path):
+def _load_waterfall(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(sys, "path", list(sys.path))
     loader = importlib.machinery.SourceFileLoader("wm_waterfall_mod", str(WATERFALL_PY))
     spec = importlib.util.spec_from_loader("wm_waterfall_mod", loader)
     assert spec is not None
@@ -68,8 +66,8 @@ def _write_transcript(path: Path, model: str, ctx_tok: int, hit_ratio: float, ts
     return path
 
 
-def test_offset0_spine_preservation_and_lazysweep_hold(tmp_path: Path) -> None:
-    wf = _load_waterfall(tmp_path)
+def test_offset0_spine_preservation_and_lazysweep_hold(tmp_path: Path, monkeypatch) -> None:
+    wf = _load_waterfall(tmp_path, monkeypatch)
     tdir = wf.WF_ROOT / "track_jan12"
     tdir.mkdir(parents=True, exist_ok=True)
     tp = tmp_path / "conv_jan12.jsonl"
@@ -121,7 +119,8 @@ def test_offset0_spine_preservation_and_lazysweep_hold(tmp_path: Path) -> None:
     assert fold_rep["suffix_preserved"] is True
 
 
-def test_portal_kv_and_lazysweep_telemetry_hud_and_stop(tmp_path: Path) -> None:
+def test_portal_kv_and_lazysweep_telemetry_hud_and_stop(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.syspath_prepend(str(HOOKS))
     import longevity_hud
 
     now_epoch = 1_766_000_000
