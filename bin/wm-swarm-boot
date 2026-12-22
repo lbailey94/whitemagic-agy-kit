@@ -275,22 +275,252 @@ def scopes_overlap(left: str, right: str) -> bool:
     return b.startswith(f"{a}/") or a.startswith(f"{b}/")
 
 
-def validate_disjoint_scopes(lanes: list[dict[str, Any]]) -> list[str]:
+CODEGRAPH_TIMEOUT_SEC = 10
+
+
+def _parse_codegraph_def_line(line: str) -> tuple[str, str, int, int] | None:
+    """Parse `- [kind] `sym` @ `file:Lstart-Lend` :: ...` without regex."""
+    s = line.strip()
+    if not s.startswith("- [") or "@ `" not in s:
+        return None
+    parts = s.split("`")
+    if len(parts) < 4:
+        return None
+    def_sym = parts[1].strip()
+    loc = parts[3].strip()
+    if ":L" not in loc:
+        return None
+    def_file, span_part = loc.rsplit(":L", 1)
+    if "-L" not in span_part:
+        return None
+    s_str, e_str = span_part.split("-L", 1)
+    if not (s_str.isdigit() and e_str.isdigit()):
+        return None
+    return def_sym, def_file, int(s_str), int(e_str)
+
+
+def _split_top_level(raw: str, seps: tuple[str, ...] = (";", ",")) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in raw:
+        if ch == "[":
+            depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(f"unmatched ']' in symbol lease: {raw!r}")
+            buf.append(ch)
+        elif ch in seps and depth == 0:
+            tok = "".join(buf).strip()
+            if tok:
+                items.append(tok)
+            buf = []
+        else:
+            buf.append(ch)
+    if depth != 0:
+        raise ValueError(f"unclosed '[' in symbol lease: {raw!r}")
+    tok = "".join(buf).strip()
+    if tok:
+        items.append(tok)
+    return items
+
+
+def parse_symbol_leases(raw: Any, default_paths: list[str] | None = None) -> dict[str, list[str]]:
+    """Parse scope_symbols (list or string) into {norm_file: [sym1, sym2, ...]}."""
+    if raw is None:
+        return {}
+    entries: list[str] = []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return {}
+        entries = _split_top_level(text)
+    elif isinstance(raw, list):
+        for item in raw:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            if "::" in text:
+                entries.extend(_split_top_level(text))
+            else:
+                entries.append(text)
+    else:
+        raise ValueError(f"invalid scope_symbols type: {type(raw).__name__}")
+
+    out: dict[str, list[str]] = {}
+    for entry in entries:
+        if "::" not in entry:
+            if default_paths and len(default_paths) == 1:
+                file_part = default_paths[0]
+                sym_part = entry
+            else:
+                raise ValueError(f"symbol lease entry missing '::': {entry!r}")
+        else:
+            file_part, sym_part = entry.split("::", 1)
+        norm_file = normalize_scope_path(file_part)
+        if not norm_file or norm_file == ".":
+            raise ValueError(f"invalid file in symbol lease: {entry!r}")
+        sym_text = sym_part.strip()
+        if sym_text.startswith("[") or sym_text.endswith("]"):
+            if not (sym_text.startswith("[") and sym_text.endswith("]")):
+                raise ValueError(f"malformed bracket list in symbol lease: {entry!r}")
+            sym_text = sym_text[1:-1]
+        syms = [s.strip() for s in sym_text.split(",") if s.strip()]
+        if not syms:
+            raise ValueError(f"no symbols specified in symbol lease: {entry!r}")
+        bucket = out.setdefault(norm_file, [])
+        for sym in syms:
+            if sym not in bucket:
+                bucket.append(sym)
+    return out
+
+
+def format_symbol_leases(sym_map: dict[str, list[str]]) -> str:
+    if not sym_map:
+        return ""
+    return ";".join(f"{path}::[{','.join(syms)}]" for path, syms in sym_map.items())
+
+
+def resolve_symbol_spans(
+    sym_map: dict[str, list[str]],
+    repo: Path,
+) -> dict[str, dict[str, list[tuple[int, int]]]]:
+    """Resolve {norm_file: {sym: [(start_line, end_line), ...]}} via wm-codegraph defs."""
+    if not sym_map:
+        return {}
+    tool = find_tool("wm-codegraph")
+    if not tool:
+        raise ValueError("wm-codegraph not found; cannot resolve scope_symbols (fail-closed)")
+    resolved: dict[str, dict[str, list[tuple[int, int]]]] = {}
+    cache: dict[str, str] = {}
+    for norm_file, syms in sym_map.items():
+        file_spans = resolved.setdefault(norm_file, {})
+        for sym in syms:
+            if sym not in cache:
+                try:
+                    proc = subprocess.run(
+                        [tool, "defs", sym, "--root", str(repo)],
+                        capture_output=True,
+                        text=True,
+                        timeout=CODEGRAPH_TIMEOUT_SEC,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise ValueError(f"wm-codegraph defs failed for '{sym}': {exc}") from exc
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or "").strip()
+                    raise ValueError(f"wm-codegraph defs exited {proc.returncode} for '{sym}': {err}")
+                cache[sym] = proc.stdout or ""
+            matches: list[tuple[int, int]] = []
+            for line in cache[sym].splitlines():
+                parsed = _parse_codegraph_def_line(line)
+                if not parsed:
+                    continue
+                def_sym, def_file, start_l, end_l = parsed
+                if def_sym == sym and normalize_scope_path(def_file) == norm_file and start_l <= end_l:
+                    matches.append((start_l, end_l))
+            if not matches:
+                raise ValueError(f"unresolved symbol '{sym}' in '{norm_file}' via wm-codegraph defs")
+            file_spans[sym] = matches
+    return resolved
+
+
+def _spans_overlap(spans_a: list[tuple[int, int]], spans_b: list[tuple[int, int]]) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    for sa, ea in spans_a:
+        for sb, eb in spans_b:
+            if sa <= eb and sb <= ea:
+                return (sa, ea), (sb, eb)
+    return None
+
+
+def validate_disjoint_scopes(
+    lanes: list[dict[str, Any]],
+    repo: Path | None = None,
+) -> list[str]:
     conflicts: list[str] = []
+    parsed_syms: list[dict[str, list[str]]] = []
+    resolved_spans: list[dict[str, dict[str, list[tuple[int, int]]]]] = []
+
+    for idx, lane in enumerate(lanes):
+        name = str(lane.get("name") or idx)
+        scopes = as_scope_list(lane.get("scope_paths"))
+        try:
+            sym_map = parse_symbol_leases(lane.get("scope_symbols"), default_paths=scopes)
+        except ValueError as exc:
+            conflicts.append(f"Lane '{name}' invalid scope_symbols: {exc}")
+            parsed_syms.append({})
+            resolved_spans.append({})
+            continue
+        parsed_syms.append(sym_map)
+        if sym_map:
+            if repo is None:
+                conflicts.append(f"Lane '{name}' has scope_symbols but repo is not set")
+                resolved_spans.append({})
+                continue
+            try:
+                spans = resolve_symbol_spans(sym_map, repo)
+            except ValueError as exc:
+                conflicts.append(f"Lane '{name}' symbol resolution failed: {exc}")
+                resolved_spans.append({})
+                continue
+            resolved_spans.append(spans)
+            lane["_wm_swarm_allowed_symbols"] = format_symbol_leases(sym_map)
+            lane["_wm_swarm_symbol_spans"] = {
+                f: {s: [list(pair) for pair in pairs] for s, pairs in smap.items()}
+                for f, smap in spans.items()
+            }
+        else:
+            resolved_spans.append({})
+
+    if conflicts:
+        return conflicts
+
     for i, lane_a in enumerate(lanes):
         scopes_a = as_scope_list(lane_a.get("scope_paths"))
+        syms_a = parsed_syms[i]
+        spans_a = resolved_spans[i]
         name_a = str(lane_a.get("name") or i)
         for j in range(i + 1, len(lanes)):
             lane_b = lanes[j]
             scopes_b = as_scope_list(lane_b.get("scope_paths"))
+            syms_b = parsed_syms[j]
+            spans_b = resolved_spans[j]
             name_b = str(lane_b.get("name") or j)
+
+            checked_symbol_files: set[str] = set()
             for path_a in scopes_a:
+                norm_a = normalize_scope_path(path_a)
                 for path_b in scopes_b:
+                    norm_b = normalize_scope_path(path_b)
                     if scopes_overlap(path_a, path_b):
-                        conflicts.append(
-                            f"Overlap between lane '{name_a}' ('{path_a}') "
-                            f"and lane '{name_b}' ('{path_b}')"
-                        )
+                        if norm_a == norm_b and norm_a in syms_a and norm_a in syms_b:
+                            checked_symbol_files.add(norm_a)
+                            flat_a = [pair for pairs in spans_a.get(norm_a, {}).values() for pair in pairs]
+                            flat_b = [pair for pairs in spans_b.get(norm_b, {}).values() for pair in pairs]
+                            hit = _spans_overlap(flat_a, flat_b)
+                            if hit:
+                                (sa, ea), (sb, eb) = hit
+                                conflicts.append(
+                                    f"Symbol span overlap in '{norm_a}' between lane '{name_a}' "
+                                    f"(L{sa}-L{ea}) and lane '{name_b}' (L{sb}-L{eb})"
+                                )
+                        else:
+                            conflicts.append(
+                                f"Overlap between lane '{name_a}' ('{path_a}') "
+                                f"and lane '{name_b}' ('{path_b}')"
+                            )
+
+            for norm_f in sorted(set(syms_a) & set(syms_b) - checked_symbol_files):
+                flat_a = [pair for pairs in spans_a.get(norm_f, {}).values() for pair in pairs]
+                flat_b = [pair for pairs in spans_b.get(norm_f, {}).values() for pair in pairs]
+                hit = _spans_overlap(flat_a, flat_b)
+                if hit:
+                    (sa, ea), (sb, eb) = hit
+                    conflicts.append(
+                        f"Symbol span overlap in '{norm_f}' between lane '{name_a}' "
+                        f"(L{sa}-L{ea}) and lane '{name_b}' (L{sb}-L{eb})"
+                    )
     return conflicts
 
 
@@ -498,6 +728,100 @@ _PLAYBOOK_MARKERS = (
 )
 
 
+_DEFAULT_ENVELOPE_POLICY = [
+    "NO_CLAUDE=1",
+    "ZERO_EA=1",
+    "NO_GROK=1",
+    "ZERO_DATA_LOSS=1",
+    "WM_ACTUATION=0",
+]
+
+
+def _lane_capability(lane: dict[str, Any]) -> str:
+    return "READ_ONLY" if lane.get("read_only") is True else "WRITE_LEASE"
+
+
+def _wave_capability(lanes: list[dict[str, Any]]) -> str:
+    if lanes and all(lane.get("read_only") is True for lane in lanes):
+        return "READ_ONLY"
+    return "WRITE_LEASE"
+
+
+def build_dispatch_envelope_prefix(
+    *,
+    wave_id: str,
+    capability: str = "WRITE_LEASE",
+    sandbox: str = "landlock-default",
+    cpr_max_bytes: int = 600,
+    max_turns: int = 18,
+) -> str:
+    """Build the immutable offset-0 dispatch-envelope-v1 YAML prefix."""
+    policy_json = json.dumps(_DEFAULT_ENVELOPE_POLICY, ensure_ascii=False)
+    return (
+        "---\n"
+        'schema: "dispatch-envelope-v1"\n'
+        f"wave_id: {json.dumps(wave_id, ensure_ascii=False)}\n"
+        f"policy: {policy_json}\n"
+        f"capability: {json.dumps(capability, ensure_ascii=False)}\n"
+        f"sandbox: {json.dumps(sandbox, ensure_ascii=False)}\n"
+        f"cpr_max_bytes: {int(cpr_max_bytes)}\n"
+        f"max_turns: {int(max_turns)}\n"
+    )
+
+
+def _lane_owned_symbols(lane: dict[str, Any]) -> list[str]:
+    allowed_syms = str(lane.get("_wm_swarm_allowed_symbols") or "").strip()
+    if not allowed_syms:
+        raw = lane.get("scope_symbols")
+        if raw:
+            try:
+                allowed_syms = format_symbol_leases(
+                    parse_symbol_leases(raw, default_paths=as_scope_list(lane.get("scope_paths")))
+                )
+            except ValueError:
+                allowed_syms = ""
+    return [s for s in allowed_syms.split(";") if s] if allowed_syms else []
+
+
+def _format_lane_delta_line(lane: dict[str, Any], *, max_verify_chars: int = 90) -> str:
+    name = str(lane.get("name") or "")
+    cap = _lane_capability(lane)
+    owned_paths = as_scope_list(lane.get("scope_paths"))
+    owned_symbols = _lane_owned_symbols(lane)
+    verify = " ".join(str(lane.get("verify_cmd") or "").split())
+    if len(verify) > max_verify_chars:
+        verify = verify[: max_verify_chars - 3] + "..."
+    return (
+        f"  - {{lane: {json.dumps(name, ensure_ascii=False)}, "
+        f"capability: {json.dumps(cap, ensure_ascii=False)}, "
+        f"owned_paths: {json.dumps(owned_paths, ensure_ascii=False)}, "
+        f"owned_symbols: {json.dumps(owned_symbols, ensure_ascii=False)}, "
+        f"verify_cmd: {json.dumps(verify, ensure_ascii=False)}}}"
+    )
+
+
+def build_dispatch_envelope(
+    wave_id: str,
+    lanes: list[dict[str, Any]],
+    *,
+    lane_name: str | None = None,
+    max_verify_chars: int = 90,
+) -> str:
+    """Build a prefix-cooperative dispatch-envelope-v1 YAML header (prefix + tail delta)."""
+    prefix = build_dispatch_envelope_prefix(
+        wave_id=wave_id,
+        capability=_wave_capability(lanes),
+    )
+    if lane_name is not None:
+        selected = [lane for lane in lanes if str(lane.get("name") or "") == lane_name]
+    else:
+        selected = list(lanes)
+    delta_lines = [_format_lane_delta_line(lane, max_verify_chars=max_verify_chars) for lane in selected]
+    if not delta_lines:
+        return prefix + "lanes: []\n---\n"
+    return prefix + "lanes:\n" + "\n".join(delta_lines) + "\n---\n"
+
+
 def _cap_officer_brief(body: str, playbook_text: str) -> str:
     cpr_tail = "<=150-token CPR required.\n"
     if len(body) > MAX_BRIEF_CHARS:
@@ -562,12 +886,16 @@ def build_officer_brief(
         if lane.get("read_only") is True:
             flags.append("read-only")
         flag_txt = (" " + " ".join(flags)) if flags else ""
+        sym_lease = ";".join(_lane_owned_symbols(lane))
+        sym_txt = f" WM_SWARM_ALLOWED_SYMBOLS={sym_lease}" if sym_lease else ""
         leases.append(
             f"- {lane.get('name')} role={role} model={model}{flag_txt} "
-            f"WM_SWARM_ALLOWED_PATHS={lease} verify=`{verify}`"
+            f"WM_SWARM_ALLOWED_PATHS={lease}{sym_txt} verify=`{verify}`"
         )
     sim_lines = [f"- {item}" for item in guardrails[:3]]
+    envelope = build_dispatch_envelope(edict_id, lanes).rstrip("\n")
     header = [
+        envelope,
         f"# Officer brief {edict_id}",
         hierarchy,
         f"Goal: {goal_line}",
@@ -594,9 +922,62 @@ def build_officer_brief(
             break
         sim_lines.pop()
     if len(body) > MAX_BRIEF_CHARS:
-        header[2] = "Goal: (see edict)"
-        shown = ["- (trimmed)"]
-        body = "\n".join([*header, *shown, *cpr]).rstrip() + "\n"
+        # Step 1: compact verify_cmd in envelope & drop SIM guardrails, keeping hierarchy + Lane leases
+        compact_env = build_dispatch_envelope(edict_id, lanes, max_verify_chars=24).rstrip("\n")
+        compact_leases = []
+        for lane in lanes:
+            role = lane_role(lane)
+            model = resolve_model(lane, officer_model, soldier_model)
+            scopes = as_scope_list(lane.get("scope_paths"))
+            lease = "(read-only)" if (lane.get("read_only") is True and not scopes) else (",".join(scopes) if scopes else "(none)")
+            sym_lease = ";".join(_lane_owned_symbols(lane))
+            sym_txt = f" WM_SWARM_ALLOWED_SYMBOLS={sym_lease}" if sym_lease else ""
+            compact_leases.append(f"- {lane.get('name')} role={role} model={model} WM_SWARM_ALLOWED_PATHS={lease}{sym_txt}")
+        mid_header = [
+            compact_env,
+            f"# Officer brief {edict_id}",
+            hierarchy,
+            "Goal: (see edict)",
+            f"Battlefield Map: {map_path} (wm-fleet scouts, 28ms)",
+            f"Conv: {conv or '-'}",
+            "## Lane leases",
+            *compact_leases,
+            *([playbook_text.strip("\n")] if playbook_text else []),
+            "SIM: (trimmed)",
+            "CPR: <=150-token pointer receipt only.",
+        ]
+        body = "\n".join(mid_header).rstrip() + "\n"
+    if len(body) > MAX_BRIEF_CHARS:
+        # Step 2 (e.g. 14+ lanes): preserve offset-0 prefix, hierarchy, Battlefield Map, Playbook
+        compact_env = build_dispatch_envelope(edict_id, lanes, max_verify_chars=24).rstrip("\n")
+        tail_parts = [
+            f"# Officer brief {edict_id}",
+            hierarchy,
+            f"Battlefield Map: {map_path} (wm-fleet scouts, 28ms)",
+            *([playbook_text.strip("\n")] if playbook_text else []),
+            "SIM: (trimmed)",
+            "CPR: <=150-token pointer receipt only.",
+        ]
+        tail_block = "\n".join(tail_parts)
+        env_budget = MAX_BRIEF_CHARS - len(tail_block) - 2
+        if len(compact_env) > env_budget:
+            prefix_only = build_dispatch_envelope_prefix(
+                wave_id=edict_id,
+                capability=_wave_capability(lanes),
+            )
+            kept_lines = [prefix_only.rstrip("\n"), "lanes:"]
+            for lane in lanes:
+                cand = _format_lane_delta_line(lane, max_verify_chars=16)
+                trial = "\n".join([*kept_lines, cand, "---"])
+                if len(trial) > env_budget:
+                    break
+                kept_lines.append(cand)
+            if len(kept_lines) == 2:
+                kept_lines = [prefix_only.rstrip("\n"), "lanes: []", "---"]
+            else:
+                kept_lines.append("---")
+            compact_env = "\n".join(kept_lines)
+        body = f"{compact_env}\n{tail_block}\n"
     return _cap_officer_brief(body, playbook_text)
 
 
@@ -652,17 +1033,20 @@ def build_summary(
 ) -> dict[str, Any]:
     lane_rows = []
     for lane in lanes:
-        lane_rows.append(
-            {
-                "name": str(lane.get("name") or ""),
-                "role": lane_role(lane),
-                "model": resolve_model(lane, officer_model, soldier_model),
-                "workspace": str(lane.get("workspace") or ""),
-                "read_only": bool(lane.get("read_only") is True),
-                "scope_paths": as_scope_list(lane.get("scope_paths")),
-                "verify_cmd": str(lane.get("verify_cmd") or ""),
-            }
-        )
+        row: dict[str, Any] = {
+            "name": str(lane.get("name") or ""),
+            "role": lane_role(lane),
+            "model": resolve_model(lane, officer_model, soldier_model),
+            "workspace": str(lane.get("workspace") or ""),
+            "read_only": bool(lane.get("read_only") is True),
+            "scope_paths": as_scope_list(lane.get("scope_paths")),
+            "verify_cmd": str(lane.get("verify_cmd") or ""),
+        }
+        allowed_syms = str(lane.get("_wm_swarm_allowed_symbols") or "").strip()
+        if allowed_syms:
+            row["wm_swarm_allowed_symbols"] = allowed_syms
+            row["symbol_spans"] = lane.get("_wm_swarm_symbol_spans") or {}
+        lane_rows.append(row)
     return {
         "ok": True,
         "edict_id": str(edict.get("edict_id") or ""),
@@ -800,15 +1184,15 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         return emit_error(str(exc), [], as_json)
     lanes = edict["lanes"]
-    conflicts = validate_disjoint_scopes(lanes)
+    repo = Path(args.repo).expanduser().resolve()
+    if not repo.is_dir():
+        return emit_error(f"repo is not a directory: {repo}", [], as_json)
+    conflicts = validate_disjoint_scopes(lanes, repo=repo)
     if conflicts:
         message = "overlapping scope_paths: " + "; ".join(conflicts)
         return emit_error(message, conflicts, as_json)
 
-    repo = Path(args.repo).expanduser().resolve()
     out_dir = Path(args.out_dir).expanduser().resolve()
-    if not repo.is_dir():
-        return emit_error(f"repo is not a directory: {repo}", [], as_json)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     map_path = out_dir / "swarm_map.md"

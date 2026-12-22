@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""
+wm-otel-export — Stateless OpenTelemetry GenAI Semantic Convention JSONL exporter.
+
+Stdlib Python 3 only. Projects:
+  1. ~/.local/share/whitemagic/agy_telemetry.jsonl -> gen_ai.* spans
+  2. ~/.local/share/whitemagic/step_journal.db     -> gen_ai.* spans (if present)
+
+Writes deterministic, idempotent JSONL spans to:
+  ~/.local/share/whitemagic/otel_genai_traces.jsonl
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DEFAULT_TELEMETRY = Path.home() / ".local" / "share" / "whitemagic" / "agy_telemetry.jsonl"
+DEFAULT_JOURNAL = Path.home() / ".local" / "share" / "whitemagic" / "step_journal.db"
+DEFAULT_OUT = Path.home() / ".local" / "share" / "whitemagic" / "otel_genai_traces.jsonl"
+
+LOCAL_MODEL_KEYWORDS = ("gemma", "ollama", "qwen")
+
+
+def _sha256_hex(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _iso_to_unix_nano(ts_str: str | None) -> int:
+    if not ts_str:
+        return 0
+    s = str(ts_str).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1_000_000_000)
+    except ValueError:
+        return 0
+
+
+def _epoch_to_unix_nano(ts_epoch: Any, ts_iso: str | None = None) -> int:
+    if ts_epoch is not None and ts_epoch != "":
+        try:
+            return int(float(ts_epoch) * 1_000_000_000)
+        except (TypeError, ValueError):
+            pass
+    return _iso_to_unix_nano(ts_iso)
+
+
+def detect_genai_system(model: str | None) -> str:
+    """Return 'ollama.local' for local model names, else 'google.gemini'."""
+    m = (model or "").strip().lower()
+    if any(kw in m for kw in LOCAL_MODEL_KEYWORDS):
+        return "ollama.local"
+    return "google.gemini"
+
+
+def _int_or_zero(val: Any) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
+
+
+def project_telemetry_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Project a single agy_telemetry.jsonl dict into an OTel GenAI span."""
+    conv_id = str(row.get("conv_id") or "unknown")
+    ts_epoch = row.get("ts_epoch")
+    ts_iso = row.get("ts")
+    start_ns = _epoch_to_unix_nano(ts_epoch, ts_iso)
+    duration_ms = row.get("duration_ms")
+    end_ns = start_ns + int(float(duration_ms) * 1_000_000) if duration_ms is not None else start_ns
+
+    trace_id = _sha256_hex(f"conv:{conv_id}")[:32]
+    span_seed = f"telemetry:{conv_id}:{ts_epoch if ts_epoch is not None else ''}:{ts_iso or ''}"
+    span_id = _sha256_hex(span_seed)[:16]
+
+    model = str(row.get("model") or "")
+    uncached = _int_or_zero(row.get("session_uncached"))
+    cached = _int_or_zero(row.get("session_cached"))
+    output_tokens = _int_or_zero(row.get("session_out"))
+
+    attrs: dict[str, Any] = {
+        "gen_ai.operation.name": "generate_content",
+        "gen_ai.system": detect_genai_system(model),
+        "gen_ai.request.model": model,
+        "gen_ai.usage.input_tokens": uncached + cached,
+        "gen_ai.usage.cache_read.input_tokens": cached,
+        "gen_ai.usage.output_tokens": output_tokens,
+        "whitemagic.conv_id": conv_id,
+    }
+    if row.get("regime") is not None:
+        attrs["whitemagic.regime"] = str(row["regime"])
+    fallback = row.get("fallback_reason") or row.get("reason")
+    if fallback:
+        attrs["whitemagic.fallback_reason"] = str(fallback)
+    if row.get("surface") is not None:
+        attrs["whitemagic.surface"] = str(row["surface"])
+    if row.get("last_hit_pct") is not None:
+        attrs["whitemagic.last_hit_pct"] = row["last_hit_pct"]
+
+    return {
+        "trace_id": trace_id,
+        "span_id": span_id,
+        "parent_span_id": None,
+        "name": f"generate_content {model}".strip(),
+        "start_time_unix_nano": start_ns,
+        "end_time_unix_nano": end_ns,
+        "status": {"code": "OK"},
+        "attributes": attrs,
+    }
+
+
+def _step_operation_name(step_key: str) -> str:
+    lowered = step_key.lower()
+    if any(tok in lowered for tok in ("agent", "swarm", "delegate", "subagent")):
+        return "invoke_agent"
+    return "execute_tool"
+
+
+def project_journal_step(row: dict[str, Any]) -> dict[str, Any]:
+    """Project a joined step_journal.db steps+runs row into an OTel GenAI span."""
+    run_id = str(row.get("run_id") or "unknown")
+    step_key = str(row.get("step_key") or "unknown")
+    idempotency_key = str(row.get("idempotency_key") or "")
+
+    trace_id = _sha256_hex(f"run:{run_id}")[:32]
+    parent_span_id = _sha256_hex(f"run-root:{run_id}")[:16]
+    span_id = _sha256_hex(f"step:{run_id}:{step_key}:{idempotency_key}")[:16]
+
+    start_ns = _iso_to_unix_nano(row.get("started_at"))
+    duration_ms = float(row.get("duration_ms") or 0.0)
+    finished_ns = _iso_to_unix_nano(row.get("finished_at"))
+    end_ns = finished_ns if finished_ns > 0 else start_ns + int(duration_ms * 1_000_000)
+
+    step_status = str(row.get("status") or "UNKNOWN")
+    if step_status == "FAILED":
+        otel_status: dict[str, Any] = {"code": "ERROR"}
+        if row.get("error"):
+            otel_status["message"] = str(row["error"])
+    else:
+        otel_status = {"code": "OK"}
+
+    op_name = _step_operation_name(step_key)
+    attrs: dict[str, Any] = {
+        "gen_ai.operation.name": op_name,
+        "whitemagic.run_id": run_id,
+        "whitemagic.step_key": step_key,
+        "whitemagic.status": step_status,
+        "duration_ms": duration_ms,
+    }
+    if row.get("run_label"):
+        attrs["whitemagic.run_label"] = str(row["run_label"])
+    if row.get("model"):
+        model = str(row["model"])
+        attrs["gen_ai.system"] = detect_genai_system(model)
+        attrs["gen_ai.request.model"] = model
+
+    return {
+        "trace_id": trace_id,
+        "span_id": span_id,
+        "parent_span_id": parent_span_id,
+        "name": f"{op_name} {step_key}".strip(),
+        "start_time_unix_nano": start_ns,
+        "end_time_unix_nano": end_ns,
+        "status": otel_status,
+        "attributes": attrs,
+    }
+
+
+def load_telemetry_spans(telemetry_path: Path) -> list[dict[str, Any]]:
+    if not telemetry_path.exists():
+        return []
+    spans: list[dict[str, Any]] = []
+    with telemetry_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            raw = line.strip()
+            if not raw:
+                continue
+            try:
+                row = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict):
+                spans.append(project_telemetry_row(row))
+    return spans
+
+
+def load_journal_spans(journal_path: Path) -> list[dict[str, Any]]:
+    if not journal_path.exists():
+        return []
+    spans: list[dict[str, Any]] = []
+    conn = sqlite3.connect(f"file:{journal_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "steps" not in tables:
+            return []
+        has_runs = "runs" in tables
+        if has_runs:
+            query = (
+                "SELECT s.run_id, s.step_key, s.idempotency_key, s.status, s.error, "
+                "s.duration_ms, s.started_at, s.finished_at, r.label AS run_label, "
+                "r.metadata_json AS run_metadata "
+                "FROM steps s LEFT JOIN runs r ON s.run_id = r.run_id "
+                "ORDER BY s.id ASC"
+            )
+        else:
+            query = (
+                "SELECT run_id, step_key, idempotency_key, status, error, "
+                "duration_ms, started_at, finished_at, '' AS run_label, '{}' AS run_metadata "
+                "FROM steps ORDER BY id ASC"
+            )
+        for r in conn.execute(query).fetchall():
+            row_dict = dict(r)
+            meta_raw = row_dict.pop("run_metadata", None)
+            if meta_raw:
+                try:
+                    meta = json.loads(meta_raw)
+                    if isinstance(meta, dict) and meta.get("model"):
+                        row_dict["model"] = meta["model"]
+                except json.JSONDecodeError:
+                    pass
+            spans.append(project_journal_step(row_dict))
+    finally:
+        conn.close()
+    return spans
+
+
+def export_otel_traces(
+    telemetry_path: Path,
+    journal_path: Path,
+    out_path: Path,
+    *,
+    dry_run: bool = False,
+    limit: int | None = None,
+) -> dict[str, Any]:
+    telemetry_spans = load_telemetry_spans(telemetry_path)
+    journal_spans = load_journal_spans(journal_path)
+    all_spans = telemetry_spans + journal_spans
+    if limit is not None and limit >= 0:
+        all_spans = all_spans[:limit]
+
+    if not dry_run:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with out_path.open("w", encoding="utf-8") as fh:
+            for span in all_spans:
+                fh.write(json.dumps(span, separators=(",", ":"), ensure_ascii=False) + "\n")
+
+    return {
+        "dry_run": dry_run,
+        "telemetry_spans": len(telemetry_spans),
+        "journal_spans": len(journal_spans),
+        "exported_spans": len(all_spans),
+        "out_path": str(out_path),
+        "sample": all_spans[:3],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="wm-otel-export",
+        description="Export WhiteMagic telemetry & step journal to OTel GenAI JSONL spans.",
+    )
+    parser.add_argument(
+        "--telemetry",
+        type=Path,
+        default=DEFAULT_TELEMETRY,
+        help="Path to agy_telemetry.jsonl",
+    )
+    parser.add_argument(
+        "--journal",
+        type=Path,
+        default=DEFAULT_JOURNAL,
+        help="Path to step_journal.db",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_OUT,
+        help="Output path for otel_genai_traces.jsonl",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print summary and sample spans without writing --out",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Maximum number of spans to export",
+    )
+    args = parser.parse_args(argv)
+
+    result = export_otel_traces(
+        args.telemetry.expanduser(),
+        args.journal.expanduser(),
+        args.out.expanduser(),
+        dry_run=args.dry_run,
+        limit=args.limit,
+    )
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

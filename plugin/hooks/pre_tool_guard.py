@@ -2999,11 +2999,231 @@ def check_large_write_guard(tool_name, args):
     return None
 
 
+def _parse_symbol_leases(raw: str) -> dict:
+    """Parse WM_SWARM_ALLOWED_SYMBOLS ('file::[sym1,sym2];...') into {norm_file: [sym, ...]}."""
+    text = str(raw or "").strip()
+    if not text:
+        return {}
+    entries = []
+    buf = []
+    depth = 0
+    for ch in text:
+        if ch == "[":
+            depth += 1
+            buf.append(ch)
+        elif ch == "]":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("unmatched ']' in WM_SWARM_ALLOWED_SYMBOLS")
+            buf.append(ch)
+        elif ch in (";", ",") and depth == 0:
+            tok = "".join(buf).strip()
+            if tok:
+                entries.append(tok)
+            buf = []
+        else:
+            buf.append(ch)
+    if depth != 0:
+        raise ValueError("unclosed '[' in WM_SWARM_ALLOWED_SYMBOLS")
+    tok = "".join(buf).strip()
+    if tok:
+        entries.append(tok)
+
+    out = {}
+    for entry in entries:
+        if "::" not in entry:
+            raise ValueError(f"symbol lease entry missing '::': {entry}")
+        file_part, sym_part = entry.split("::", 1)
+        norm_file = file_part.strip().replace("\\", "/")
+        while norm_file.startswith("./"):
+            norm_file = norm_file[2:]
+        if not norm_file:
+            raise ValueError(f"empty file in symbol lease: {entry}")
+        sym_text = sym_part.strip()
+        if sym_text.startswith("[") or sym_text.endswith("]"):
+            if not (sym_text.startswith("[") and sym_text.endswith("]")):
+                raise ValueError(f"malformed brackets in symbol lease: {entry}")
+            sym_text = sym_text[1:-1]
+        syms = [s.strip() for s in sym_text.split(",") if s.strip()]
+        if not syms:
+            raise ValueError(f"no symbols in symbol lease: {entry}")
+        bucket = out.setdefault(norm_file, [])
+        for s in syms:
+            if s not in bucket:
+                bucket.append(s)
+    return out
+
+
+def _norm_lease_path(raw_path: str, base_cwd: str) -> str:
+    p = str(raw_path or "").replace("\\", "/").strip()
+    if not p:
+        return ""
+    return os.path.realpath(p if os.path.isabs(p) else os.path.join(base_cwd, p))
+
+
+def _load_env_symbol_spans(base_cwd: str) -> dict:
+    raw = os.environ.get("WM_SWARM_SYMBOL_SPANS") or ""
+    if not raw.strip():
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        return {}
+    out = {}
+    for fkey, val in parsed.items():
+        abs_f = _norm_lease_path(str(fkey), base_cwd)
+        if not abs_f:
+            continue
+        sym_dict = out.setdefault(abs_f, {})
+        if isinstance(val, dict):
+            for sym, spans in val.items():
+                if isinstance(spans, list) and len(spans) == 2 and all(isinstance(x, int) for x in spans):
+                    sym_dict[str(sym)] = [(spans[0], spans[1])]
+                elif isinstance(spans, list):
+                    pairs = [
+                        (int(p[0]), int(p[1]))
+                        for p in spans
+                        if isinstance(p, (list, tuple)) and len(p) == 2
+                    ]
+                    if pairs:
+                        sym_dict[str(sym)] = pairs
+        elif isinstance(val, list):
+            pairs = [
+                (int(p[0]), int(p[1]))
+                for p in val
+                if isinstance(p, (list, tuple)) and len(p) == 2
+            ]
+            if pairs:
+                sym_dict["*"] = pairs
+    return out
+
+
+def _resolve_symbol_spans_for_file(sym_file: str, syms: list, base_cwd: str, env_spans: dict) -> list:
+    import re
+    import shutil
+    import subprocess
+
+    abs_target = _norm_lease_path(sym_file, base_cwd)
+    cached_for_file = env_spans.get(abs_target) or {}
+    if "*" in cached_for_file and cached_for_file["*"]:
+        return list(cached_for_file["*"])
+
+    all_spans = []
+    missing_syms = []
+    for sym in syms:
+        if sym in cached_for_file and cached_for_file[sym]:
+            all_spans.extend(cached_for_file[sym])
+        else:
+            missing_syms.append(sym)
+
+    if not missing_syms:
+        return all_spans
+
+    tool = shutil.which("wm-codegraph")
+    if not tool:
+        cand = os.path.join(os.path.expanduser("~"), ".local", "bin", "wm-codegraph")
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            tool = cand
+    if not tool:
+        raise RuntimeError("wm-codegraph not found; cannot resolve WM_SWARM_ALLOWED_SYMBOLS")
+
+    def_re = re.compile(r"^\s*-\s+\[[^\]]+\]\s+`([^`]+)`\s+@\s+`([^`]+):L(\d+)-L(\d+)`")
+    for sym in missing_syms:
+        proc = subprocess.run(
+            [tool, "defs", sym, "--root", base_cwd],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"wm-codegraph defs failed for '{sym}' (exit {proc.returncode})")
+        matched = []
+        for line in (proc.stdout or "").splitlines():
+            m = def_re.match(line)
+            if not m:
+                continue
+            def_sym, def_file, s_str, e_str = m.groups()
+            if def_sym == sym and _norm_lease_path(def_file, base_cwd) == abs_target:
+                s_line, e_line = int(s_str), int(e_str)
+                if s_line <= e_line:
+                    matched.append((s_line, e_line))
+        if not matched:
+            raise RuntimeError(f"unresolved symbol '{sym}' in '{sym_file}'")
+        all_spans.extend(matched)
+    return all_spans
+
+
+def _extract_hunk_line_bounds(hunk: dict):
+    s_raw = None
+    e_raw = None
+    for k in ("startLine", "StartLine", "start_line"):
+        if k in hunk and hunk[k] is not None:
+            s_raw = hunk[k]
+            break
+    for k in ("endLine", "EndLine", "end_line"):
+        if k in hunk and hunk[k] is not None:
+            e_raw = hunk[k]
+            break
+    if s_raw is None or e_raw is None:
+        return None
+    if isinstance(s_raw, bool) or isinstance(e_raw, bool):
+        return None
+    try:
+        s_val = int(s_raw)
+        e_val = int(e_raw)
+    except (TypeError, ValueError):
+        return None
+    if s_val < 1 or e_val < s_val:
+        return None
+    return (s_val, e_val)
+
+
+def _collect_symbol_hunks(effective_tool: str, effective_args: dict) -> list:
+    """Return [(raw_path, hunk_dict), ...] for edit/write tool calls."""
+    if effective_tool == "apply_edits" or effective_tool.endswith("_apply_edits"):
+        raw_edits = effective_args.get("edits")
+        if isinstance(raw_edits, str):
+            raw_edits = json.loads(raw_edits)
+        if not isinstance(raw_edits, list) or not raw_edits:
+            return []
+        out = []
+        for item in raw_edits:
+            if isinstance(item, dict):
+                raw_p = next(
+                    (
+                        str(item.get(k) or "").strip()
+                        for k in ("path", "Path", "file_path", "TargetFile", "target_file")
+                        if item.get(k)
+                    ),
+                    "",
+                )
+                out.append((raw_p, item))
+        return out
+
+    top_path = next(
+        (
+            str(effective_args.get(k) or "").strip()
+            for k in ("Path", "path", "TargetFile", "file_path", "target_file")
+            if effective_args.get(k)
+        ),
+        "",
+    )
+    if effective_tool == "multi_replace_file_content":
+        chunks = effective_args.get("ReplacementChunks")
+        if isinstance(chunks, str):
+            chunks = json.loads(chunks)
+        if not isinstance(chunks, list) or not chunks:
+            return [(top_path, {})]
+        return [(top_path, c if isinstance(c, dict) else {}) for c in chunks]
+
+    return [(top_path, effective_args)]
+
+
 def check_edict_lease_guard(tool_name, args, payload=None):
-    """Fail-closed GAS path fencing when WM_SWARM_ALLOWED_PATHS and/or WM_SWARM_LANE is set."""
+    """Fail-closed GAS path & AST symbol fencing when WM_SWARM_* env vars are set."""
     allowed_raw = os.environ.get("WM_SWARM_ALLOWED_PATHS") or ""
     lane_raw = os.environ.get("WM_SWARM_LANE") or ""
-    if not str(allowed_raw).strip() and not str(lane_raw).strip():
+    allowed_syms_raw = os.environ.get("WM_SWARM_ALLOWED_SYMBOLS") or ""
+    if not str(allowed_raw).strip() and not str(lane_raw).strip() and not str(allowed_syms_raw).strip():
         return None
 
     effective_tool = str(tool_name or "")
@@ -3031,7 +3251,10 @@ def check_edict_lease_guard(tool_name, args, payload=None):
 
     lane_tag = f"lane `{lane_raw.strip()}` " if str(lane_raw).strip() else "this lane's "
     try:
+        sym_leases = _parse_symbol_leases(allowed_syms_raw) if str(allowed_syms_raw).strip() else {}
         entries = _split_scope_entries(allowed_raw)
+        if not entries and sym_leases and not str(lane_raw).strip():
+            entries = list(sym_leases.keys())
         if not entries:
             return {
                 "decision": "deny",
@@ -3090,6 +3313,48 @@ def check_edict_lease_guard(tool_name, args, payload=None):
                         f"[Edict Lease Guard] Target `{p}` is outside {lane_tag}claimed scope ({allowed_raw})."
                     ),
                 }
+
+        if sym_leases:
+            abs_cwd = os.path.realpath(str(base_cwd or "").strip() or os.getcwd())
+            sym_by_abs = {_norm_lease_path(f, abs_cwd): (f, syms) for f, syms in sym_leases.items()}
+            env_spans = _load_env_symbol_spans(abs_cwd)
+            resolved_cache = {}
+            hunks = _collect_symbol_hunks(effective_tool, effective_args)
+            for raw_p, hunk in hunks:
+                abs_p = _norm_lease_path(raw_p, abs_cwd)
+                if abs_p not in sym_by_abs:
+                    continue
+                sym_file, syms = sym_by_abs[abs_p]
+                if abs_p not in resolved_cache:
+                    try:
+                        resolved_cache[abs_p] = _resolve_symbol_spans_for_file(
+                            sym_file, syms, abs_cwd, env_spans
+                        )
+                    except Exception as exc:
+                        return {
+                            "decision": "deny",
+                            "reason": f"[Edict Lease Guard] Symbol lease resolution failed for `{raw_p}` (fail-closed): {exc}",
+                        }
+                spans = resolved_cache[abs_p]
+                bounds = _extract_hunk_line_bounds(hunk)
+                if bounds is None:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[Edict Lease Guard] Missing or invalid line bounds (`startLine`/`endLine`) "
+                            f"on `{effective_tool}` for symbol-leased `{raw_p}` (fail-closed)."
+                        ),
+                    }
+                s_line, e_line = bounds
+                if not any(sp_s <= s_line and e_line <= sp_e for sp_s, sp_e in spans):
+                    span_txt = ", ".join(f"L{sp_s}-L{sp_e}" for sp_s, sp_e in spans)
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[Edict Lease Guard] Edit L{s_line}-L{e_line} in `{raw_p}` is outside "
+                            f"leased symbol spans ({span_txt}) for {lane_tag}(fail-closed)."
+                        ),
+                    }
     except Exception:
         return {
             "decision": "deny",
