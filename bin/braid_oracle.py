@@ -35,6 +35,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -54,6 +56,20 @@ WEAVE_MAX_BYTES = 2048
 SHADOW_MAX_BYTES = 1600
 DIFF_MAX_BYTES = 8500
 DIFF_CPR_MAX_BYTES = 600
+OLLAMA_TESTIMONY_MAX_BYTES = 1600
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+DEFAULT_OLLAMA_MODEL = "gemma3:1b"
+OLLAMA_NUM_CTX = 2048
+OLLAMA_NUM_PREDICT = 256
+
+LOCAL_GATE_THERMAL_TRIP_C = 85.0
+LOCAL_GATE_THERMAL_REARM_C = 80.0
+LOCAL_GATE_THERMAL_COOLDOWN_S = 60.0
+LOCAL_GATE_PSI_MEM_SOME_MAX = 5.0
+LOCAL_GATE_PSI_MEM_FULL_MAX = 1.0
+LOCAL_GATE_PSI_IO_SOME_MAX = 25.0
+LOCAL_GATE_PSI_IO_FULL_MAX = 15.0
+LOCAL_GATE_MEM_AVAIL_MIN_MIB = 3072.0
 
 # Strict NO-CLAUDE policy regex (matches schema `not.pattern: [Cc][Ll][Aa][Uu][Dd][Ee]`)
 FORBIDDEN_MODEL_RE = re.compile(r"claude|anthropic", re.IGNORECASE)
@@ -61,7 +77,7 @@ APPROVED_GROK_MODEL_RE = re.compile(
     r"^(?:cursor-)?grok-\d+\.\d+(?:-(?:low|medium|high|xhigh))?(?:-fast)?$"
 )
 APPROVED_LOCAL_MODEL_IDS = frozenset(
-    {"deterministic-cpu-v1", "muninn-v3", "valkyrie-m4"}
+    {"deterministic-cpu-v1", "muninn-v3", "valkyrie-m4", "gemma3:1b"}
 )
 ALLOWED_TEACHER_PRESETS = ("synthesis", "fast", "dataset")
 GROK_SHORTHAND_TO_MODEL = {
@@ -75,7 +91,7 @@ GROK_SHORTHAND_TO_MODEL = {
 }
 
 VALID_BACKENDS = frozenset(
-    {"grok_4_7_teacher", "muninn_v3", "valkyrie_m4", "deterministic_cpu"}
+    {"grok_4_7_teacher", "muninn_v3", "valkyrie_m4", "ollama_local", "deterministic_cpu"}
 )
 VALID_OPERATIONS = frozenset({"weave", "shadow_crystal_update", "diff_reconcile"})
 VALID_THERMAL_REGIMES = frozenset({"COOL", "WARM", "HOT", "CRITICAL", "UNKNOWN"})
@@ -227,6 +243,215 @@ def read_local_thermal_info(thermal_glob: str | None = None) -> dict[str, Any]:
         "max_temp_c": max_temp,
         "sensor_count": len(temps),
         "allow_bg_distill": regime not in ("HOT", "CRITICAL"),
+    }
+
+
+def _parse_psi_file(path: Path) -> dict[str, dict[str, float]] | None:
+    """Parse /proc/pressure/{memory,io} in pure stdlib (<0.1ms)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    out: dict[str, dict[str, float]] = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in ("some", "full"):
+            continue
+        bucket: dict[str, float] = {}
+        for tok in parts[1:]:
+            if "=" not in tok:
+                continue
+            k, v = tok.split("=", 1)
+            try:
+                bucket[k] = float(v)
+            except ValueError:
+                continue
+        out[parts[0]] = bucket
+    return out
+
+
+def _read_mem_available_mib(meminfo_path: Path) -> float | None:
+    """Read MemAvailable in MiB from /proc/meminfo without external calls."""
+    try:
+        text = meminfo_path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return round(float(parts[1]) / 1024.0, 2)
+                except ValueError:
+                    return None
+    return None
+
+
+def _default_vitals_path() -> Path | None:
+    env_p = os.environ.get("WM_LAKSHMI_VITALS_PATH", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    for cand in (
+        Path.home() / ".cache" / "wm-handoff" / "vitals.json",
+        Path.home() / ".local" / "share" / "whitemagic" / "vitals.json",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _default_thermal_state_path() -> Path:
+    env_p = os.environ.get("WM_BRAID_ORACLE_THERMAL_STATE", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    return Path.home() / ".cache" / "wm-handoff" / "braid_oracle_thermal_gate.json"
+
+
+def _read_thermal_gate_state(path: Path) -> dict[str, Any]:
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"tripped": False, "tripped_at": 0.0, "max_temp_c": None}
+
+
+def _write_thermal_gate_state(path: Path, state: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _check_local_inference_gate(
+    *,
+    thermal_glob: str | None = None,
+    psi_mem_path: str | Path = "/proc/pressure/memory",
+    psi_io_path: str | Path = "/proc/pressure/io",
+    meminfo_path: str | Path = "/proc/meminfo",
+    vitals_path: str | Path | None = None,
+    thermal_state_path: str | Path | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Pure-stdlib <2ms pre-flight gate before waking on-demand local inference.
+
+    Rejects cleanly (flipping caller to deterministic_cpu) on:
+    - thermal >= 85.0C (with <80.0C re-arm hysteresis or 60s cooldown) -> thermal_gate
+    - Linux PSI memory some>=5.0 or full>=1.0 -> psi_mem_gate
+    - Linux PSI IO some>=25.0 or full>=15.0 -> psi_io_gate
+    - MemAvailable < 3072 MiB -> mem_avail_gate
+    - Lakshmi vitals.json regime in ("stressed", "critical") -> lakshmi_gate
+    """
+    t0 = time.perf_counter()
+    now = float(now_ts) if now_ts is not None else time.time()
+
+    # 1. Thermal + hysteresis check
+    thermal = read_local_thermal_info(thermal_glob=thermal_glob)
+    max_temp_c = thermal.get("max_temp_c")
+    state_p = Path(thermal_state_path).expanduser() if thermal_state_path else _default_thermal_state_path()
+    state = _read_thermal_gate_state(state_p)
+    tripped = bool(state.get("tripped", False))
+    tripped_at = float(state.get("tripped_at") or 0.0)
+
+    if thermal.get("regime") in ("HOT", "CRITICAL") or (
+        max_temp_c is not None and float(max_temp_c) >= LOCAL_GATE_THERMAL_TRIP_C
+    ):
+        _write_thermal_gate_state(
+            state_p,
+            {"tripped": True, "tripped_at": now, "max_temp_c": max_temp_c},
+        )
+        return {
+            "ok": False,
+            "fallback_reason": "thermal_gate",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "thermal": thermal,
+        }
+
+    if tripped:
+        rearm_by_temp = max_temp_c is not None and float(max_temp_c) < LOCAL_GATE_THERMAL_REARM_C
+        rearm_by_cooldown = (now - tripped_at) >= LOCAL_GATE_THERMAL_COOLDOWN_S and (
+            max_temp_c is None or float(max_temp_c) < LOCAL_GATE_THERMAL_TRIP_C
+        )
+        if rearm_by_temp or rearm_by_cooldown:
+            _write_thermal_gate_state(
+                state_p,
+                {"tripped": False, "tripped_at": 0.0, "max_temp_c": max_temp_c},
+            )
+        else:
+            return {
+                "ok": False,
+                "fallback_reason": "thermal_gate",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                "thermal": thermal,
+                "hysteresis_latched": True,
+            }
+
+    # 2. Linux PSI memory
+    psi_mem = _parse_psi_file(Path(psi_mem_path))
+    if psi_mem is not None:
+        mem_some = float(psi_mem.get("some", {}).get("avg10", 0.0))
+        mem_full = float(psi_mem.get("full", {}).get("avg10", 0.0))
+        if mem_some >= LOCAL_GATE_PSI_MEM_SOME_MAX or mem_full >= LOCAL_GATE_PSI_MEM_FULL_MAX:
+            return {
+                "ok": False,
+                "fallback_reason": "psi_mem_gate",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                "psi_mem": psi_mem,
+            }
+
+    # 3. Linux PSI IO
+    psi_io = _parse_psi_file(Path(psi_io_path))
+    if psi_io is not None:
+        io_some = float(psi_io.get("some", {}).get("avg10", 0.0))
+        io_full = float(psi_io.get("full", {}).get("avg10", 0.0))
+        if io_some >= LOCAL_GATE_PSI_IO_SOME_MAX or io_full >= LOCAL_GATE_PSI_IO_FULL_MAX:
+            return {
+                "ok": False,
+                "fallback_reason": "psi_io_gate",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                "psi_io": psi_io,
+            }
+
+    # 4. MemAvailable >= 3072 MiB
+    mem_avail_mib = _read_mem_available_mib(Path(meminfo_path))
+    if mem_avail_mib is not None and mem_avail_mib < LOCAL_GATE_MEM_AVAIL_MIN_MIB:
+        return {
+            "ok": False,
+            "fallback_reason": "mem_avail_gate",
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+            "mem_avail_mib": mem_avail_mib,
+        }
+
+    # 5. Lakshmi vitals.json advisory regime check (respects WM_ACTUATION=0)
+    vp = Path(vitals_path).expanduser() if vitals_path else _default_vitals_path()
+    lakshmi_regime = "unknown"
+    if vp is not None and vp.is_file():
+        try:
+            vdata = json.loads(vp.read_text(encoding="utf-8"))
+            if isinstance(vdata, dict):
+                lakshmi_regime = str(vdata.get("regime") or "unknown").strip().lower()
+                if lakshmi_regime in ("stressed", "critical"):
+                    return {
+                        "ok": False,
+                        "fallback_reason": "lakshmi_gate",
+                        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+                        "lakshmi_regime": lakshmi_regime,
+                    }
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "fallback_reason": None,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        "thermal": thermal,
+        "psi_mem": psi_mem,
+        "psi_io": psi_io,
+        "mem_avail_mib": mem_avail_mib,
+        "lakshmi_regime": lakshmi_regime,
     }
 
 
@@ -468,9 +693,10 @@ class OracleResult:
     token_counts: dict[str, Any]
     cost_usd: float = 0.0
     error: str | None = None
+    prov: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "ok": self.ok,
             "operation": self.operation,
             "backend": self.backend,
@@ -489,6 +715,9 @@ class OracleResult:
             "cost_usd": self.cost_usd,
             "error": self.error,
         }
+        if self.prov is not None:
+            out["prov"] = self.prov
+        return out
 
 
 @runtime_checkable
@@ -1254,6 +1483,159 @@ def _try_local_student_socket(
 
 
 # ---------------------------------------------------------------------------
+# On-Demand Local Ollama Adapter (gemma3:1b, unsigned prov=testimony <=1600B)
+# ---------------------------------------------------------------------------
+
+
+class OllamaLocalAdapter:
+    """Opt-in local Ollama adapter (127.0.0.1:11434, keep_alive=0, 12s timeout).
+
+    Runs strictly outside the crypto/signing plane: emits unsigned JSON
+    candidates with ``prov="testimony"`` and ``<= 1600`` UTF-8 bytes.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str | None = None,
+        model: str | None = None,
+        timeout_s: float = DEFAULT_LOCAL_TIMEOUT_S,
+        requester: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+    ) -> None:
+        raw_url = (base_url or os.environ.get("WM_OLLAMA_URL") or DEFAULT_OLLAMA_URL).strip()
+        self.base_url = raw_url.rstrip("/")
+        raw_model = (model or os.environ.get("WM_BRAID_ORACLE_OLLAMA_MODEL") or DEFAULT_OLLAMA_MODEL).strip()
+        self.model = raw_model or DEFAULT_OLLAMA_MODEL
+        self.timeout_s = max(0.5, float(timeout_s))
+        self._requester = requester
+
+    @staticmethod
+    def _build_prompt(operation: str, prompt_redacted: str) -> str:
+        schema_hint = {
+            "weave": '{"priority_actions":["..."],"blockers":["..."],"target_cids":["..."],"wake_brief":"...","spine_sha_ref":""}',
+            "shadow_crystal_update": '{"goal":"...","completed":["..."],"next_actions":["..."],"blockers":["..."]}',
+            "diff_reconcile": '{"resolved_invariants":["..."],"unresolved_conflicts":["..."],"patch_order":["..."],"converged_mission":"...","cpr_pointer":"..."}',
+        }.get(operation, "{}")
+        return (
+            "Return ONLY a single compact JSON object matching this exact schema "
+            f"(no markdown, <=1600 bytes): {schema_hint}\n\n"
+            f"INPUT:\n{prompt_redacted}"
+        )
+
+    def _post_json(self, url: str, body: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout_s) as resp:
+            status = getattr(resp, "status", 200)
+            if status >= 400:
+                raise urllib.error.HTTPError(url, status, f"HTTP {status}", resp.headers, None)
+            raw = resp.read().decode("utf-8", errors="replace")
+        obj = json.loads(raw)
+        if not isinstance(obj, dict):
+            raise ValueError("ollama response must be JSON object")
+        return obj
+
+    def invoke(
+        self,
+        *,
+        operation: str,
+        prompt_redacted: str,
+        max_output_bytes: int = OLLAMA_TESTIMONY_MAX_BYTES,
+    ) -> dict[str, Any]:
+        if FORBIDDEN_MODEL_RE.search(self.model):
+            return {"ok": False, "reason": "forbidden_model_claude"}
+
+        t0 = time.perf_counter()
+        url = f"{self.base_url}/api/generate"
+        body = {
+            "model": self.model,
+            "prompt": self._build_prompt(operation, prompt_redacted),
+            "stream": False,
+            "format": "json",
+            "keep_alive": 0,
+            "options": {
+                "num_ctx": OLLAMA_NUM_CTX,
+                "num_predict": OLLAMA_NUM_PREDICT,
+            },
+        }
+        try:
+            if self._requester is not None:
+                resp_obj = self._requester(url, body, self.timeout_s)
+            else:
+                resp_obj = self._post_json(url, body, self.timeout_s)
+        except (TimeoutError, socket.timeout):
+            return {
+                "ok": False,
+                "reason": "ollama_timeout",
+                "backend_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        except urllib.error.HTTPError as exc:
+            return {
+                "ok": False,
+                "reason": f"ollama_http_{exc.code}",
+                "backend_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, (TimeoutError, socket.timeout)) or "timed out" in str(exc).lower():
+                reason = "ollama_timeout"
+            else:
+                reason = "ollama_connect_error"
+            return {
+                "ok": False,
+                "reason": reason,
+                "backend_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+        except Exception as exc:
+            reason = "ollama_timeout" if "timed out" in str(exc).lower() else "schema_reject"
+            return {
+                "ok": False,
+                "reason": reason,
+                "backend_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            }
+
+        backend_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        raw_text = str(resp_obj.get("response") or "")
+        parsed = extract_json_object(raw_text)
+        if parsed is None:
+            return {
+                "ok": False,
+                "reason": "schema_reject",
+                "raw_output": raw_text[:4096],
+                "backend_ms": backend_ms,
+            }
+
+        cap = min(max(64, int(max_output_bytes)), OLLAMA_TESTIMONY_MAX_BYTES)
+        serialized_bytes = len(json.dumps(parsed, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        if serialized_bytes > cap:
+            return {
+                "ok": False,
+                "reason": "schema_reject",
+                "raw_output": raw_text[:4096],
+                "backend_ms": backend_ms,
+            }
+
+        return {
+            "ok": True,
+            "payload": parsed,
+            "backend": "ollama_local",
+            "model_id": self.model[:128],
+            "preset": "local_ollama",
+            "prov": "testimony",
+            "raw_output": raw_text[:4096],
+            "backend_ms": backend_ms,
+            "input_tokens": int(resp_obj.get("prompt_eval_count") or 0),
+            "output_tokens": int(resp_obj.get("eval_count") or 0),
+            "cost_usd": 0.0,
+        }
+
+
+# ---------------------------------------------------------------------------
 # Trace Schema Validation & Versioned JSONL Logger
 # ---------------------------------------------------------------------------
 
@@ -1290,6 +1672,7 @@ def _validate_trace_stdlib(record: dict[str, Any]) -> list[str]:
     }
     allowed_top = required_top | {
         "preset",
+        "prov",
         "conv_id",
         "pool_seq",
         "cost_usd",
@@ -1481,6 +1864,8 @@ class DefaultBraidOracle:
         trace_dir: str | Path | None = None,
         schema_path: str | Path | None = None,
         teacher_runner: Callable[[list[str], str, float], tuple[int, str, str]] | None = None,
+        ollama_requester: Callable[[str, dict[str, Any], float], dict[str, Any]] | None = None,
+        gate_checker: Callable[[], dict[str, Any]] | None = None,
         write_traces: bool = True,
     ) -> None:
         self.enable_override = enable
@@ -1491,6 +1876,8 @@ class DefaultBraidOracle:
             trace_dir=self.trace_logger.trace_dir,
             runner=teacher_runner,
         )
+        self.ollama_adapter = OllamaLocalAdapter(requester=ollama_requester)
+        self._gate_checker = gate_checker
         self.write_traces = write_traces
 
     def _selected_backend(self) -> str:
@@ -1502,6 +1889,8 @@ class DefaultBraidOracle:
         b = str(raw or "deterministic").strip().lower()
         if b in ("deterministic", "deterministic_cpu", "cpu", ""):
             return "deterministic"
+        if b in ("ollama", "ollama_local", "gemma3:1b"):
+            return "ollama_local"
         if b in ("grok_teacher", "grok", "muninn_v3", "valkyrie_m4", "auto"):
             return b
         return "deterministic"
@@ -1609,6 +1998,7 @@ class DefaultBraidOracle:
         fallback_used = False
         fallback_reason: str | None = None
         cost_usd = 0.0
+        prov: str = "deterministic"
         raw_excerpt_redacted = ""
         input_tokens = _est_tokens(digest_byte_len)
         output_tokens = 0
@@ -1712,6 +2102,59 @@ class DefaultBraidOracle:
                     fallback_used = True
                     fallback_reason = str(sres.get("reason") or "student_unavailable")[:256]
 
+        # Tier-1b On-Demand Local Ollama (gemma3:1b, opt-in only, unsigned prov=testimony <=1600B)
+        elif selected == "ollama_local" or (
+            selected == "auto" and os.environ.get("WM_BRAID_ORACLE_OLLAMA", "0").strip().lower() in ("1", "true", "yes", "on")
+        ):
+            gate_res = self._gate_checker() if self._gate_checker is not None else _check_local_inference_gate()
+            if not gate_res.get("ok"):
+                fallback_used = True
+                fallback_reason = str(gate_res.get("fallback_reason") or "thermal_gate")[:256]
+            else:
+                ores = self.ollama_adapter.invoke(
+                    operation=operation,
+                    prompt_redacted=prompt_redacted,
+                    max_output_bytes=min(max_out_bytes, OLLAMA_TESTIMONY_MAX_BYTES),
+                )
+                backend_ms = float(ores.get("backend_ms") or 0.0)
+                if ores.get("raw_output"):
+                    raw_ex, ex_meta = redact_text(str(ores["raw_output"])[:4096])
+                    raw_excerpt_redacted = raw_ex[:4096]
+                    total_red_count += ex_meta["redaction_count"]
+                    all_red_cats.update(ex_meta["redacted_categories"])
+
+                if ores.get("ok") and isinstance(ores.get("payload"), dict):
+                    cand_payload, p_meta = redact_structure(ores["payload"])
+                    total_red_count += p_meta["redaction_count"]
+                    all_red_cats.update(p_meta["redacted_categories"])
+                    cand_model = str(ores.get("model_id") or DEFAULT_OLLAMA_MODEL)
+                    cand_score, _, _ = score_oracle_output(
+                        operation=operation,
+                        model_id=cand_model,
+                        payload=cand_payload,
+                        prompt_redacted=prompt_redacted,
+                        track=track,
+                        sibling_tracks=siblings,
+                        max_output_bytes=min(max_out_bytes, OLLAMA_TESTIMONY_MAX_BYTES),
+                        max_cpr_bytes=max_cpr_bytes,
+                        expected_spine_sha256=spine_sha,
+                        raw_excerpt_redacted=raw_excerpt_redacted,
+                    )
+                    if cand_score["passed"]:
+                        payload = cand_payload
+                        used_backend = "ollama_local"
+                        model_id = cand_model
+                        preset = "local_ollama"
+                        prov = str(ores.get("prov") or "testimony")
+                        input_tokens = int(ores.get("input_tokens") or input_tokens)
+                        output_tokens = int(ores.get("output_tokens") or 0)
+                    else:
+                        fallback_used = True
+                        fallback_reason = "schema_reject"
+                else:
+                    fallback_used = True
+                    fallback_reason = str(ores.get("reason") or "ollama_connect_error")[:256]
+
         # Tier-0 Deterministic $0 CPU Backend (always armed primary/fallback)
         if payload is None:
             tb0 = time.perf_counter()
@@ -1812,6 +2255,7 @@ class DefaultBraidOracle:
             "backend": used_backend,
             "model_id": model_id,
             "preset": preset,
+            "prov": prov,
             "track": track,
             "conv_id": conv_id,
             "pool_seq": pool_seq,
@@ -1851,6 +2295,7 @@ class DefaultBraidOracle:
             token_counts=token_dict,
             cost_usd=round(max(0.0, cost_usd), 4),
             error=None if verifier_score["passed"] else "; ".join(verifier_score.get("failure_reasons") or []),
+            prov=prov,
         )
 
     @staticmethod

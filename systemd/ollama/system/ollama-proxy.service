@@ -1,0 +1,9 @@
+[Unit]
+Description=Ollama Socket Activation Proxy (60s idle exit)
+Requires=ollama.service
+After=ollama.service
+
+[Service]
+ExecStart=/lib/systemd/systemd-socket-proxyd --exit-idle-time=60s 127.0.0.1:11435
+PrivateTmp=true
+NoNewPrivileges=true

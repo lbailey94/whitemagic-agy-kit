@@ -44,6 +44,7 @@
         "grok_4_7_teacher",
         "muninn_v3",
         "valkyrie_m4",
+        "ollama_local",
         "deterministic_cpu"
       ]
     },
@@ -57,7 +58,11 @@
     },
     "preset": {
       "type": "string",
-      "enum": ["synthesis", "fast", "dataset", "blueprint", "audit", "local_socket", "local_cli", "deterministic"]
+      "enum": ["synthesis", "fast", "dataset", "blueprint", "audit", "local_socket", "local_cli", "local_ollama", "deterministic"]
+    },
+    "prov": {
+      "type": "string",
+      "enum": ["testimony", "deterministic", "teacher", "student"]
     },
     "track": {
       "type": "string",
