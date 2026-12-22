@@ -290,8 +290,11 @@ def _write_vitals(
     now_epoch = int(now)
     if last_ts_epoch is None:
         ttl_rem = 180
+        ttl_5m_rem = 300
     else:
-        ttl_rem = max(0, 180 - max(0, now_epoch - int(last_ts_epoch)))
+        age = max(0, now_epoch - int(last_ts_epoch))
+        ttl_rem = max(0, 180 - age)
+        ttl_5m_rem = max(0, 300 - age)
     if ttl_rem >= 120:
         ttl_state = "warm"
     elif ttl_rem >= 60:
@@ -300,6 +303,24 @@ def _write_vitals(
         ttl_state = "expiring"
     else:
         ttl_state = "cold"
+    if ttl_5m_rem >= 200:
+        ttl_5m_state = "warm"
+    elif ttl_5m_rem >= 60:
+        ttl_5m_state = "cooling"
+    elif ttl_5m_rem > 0:
+        ttl_5m_state = "expiring"
+    else:
+        ttl_5m_state = "cold"
+    hit_pct_val = round(float(stats.get("last_hit_pct") or 0.0), 1)
+    compactions_val = int(stats.get("compactions") or 0)
+    cliff_tok = 135_000 if is_neon else 200_000
+    portal_kv_prefix_stable = (flips == 0) and (compactions_val == 0) and (last_ctx < 25_000 or hit_pct_val >= 85.0)
+    if last_ctx >= cliff_tok or flips >= 2:
+        lazysweep_policy = "rollover"
+    elif ttl_5m_rem == 0 and last_ctx >= 60_000:
+        lazysweep_policy = "seal_idle"
+    else:
+        lazysweep_policy = "hold"
     vitals = {
         "schema": "lakshmi-vitals/1.0",
         "ts_epoch": now_epoch,
@@ -309,11 +330,15 @@ def _write_vitals(
         "regime": regime,
         "ctx_tok": last_ctx,
         "warn_tok": 115_000 if is_neon else 155_000,
-        "cliff_tok": 135_000 if is_neon else 200_000,
+        "cliff_tok": cliff_tok,
         "long_ctx_200k": last_ctx >= 200_000,
-        "cache_hit_pct": round(float(stats.get("last_hit_pct") or 0.0), 1),
+        "cache_hit_pct": hit_pct_val,
         "ttl_remaining_sec": ttl_rem,
         "ttl_state": ttl_state,
+        "ttl_5m_remaining_sec": ttl_5m_rem,
+        "ttl_5m_state": ttl_5m_state,
+        "portal_kv_prefix_stable": portal_kv_prefix_stable,
+        "lazysweep_policy": lazysweep_policy,
         "model_flips": flips,
         "flip_locked": flips >= 2,
         "uncached_session": int(stats.get("session_uncached") or 0),
@@ -1515,6 +1540,17 @@ def main():
             regime, recommended_action = _classify_regime(
                 last_ctx, is_neon, flips, int(stats.get("session_uncached") or 0), budget_warn
             )
+            hit_pct_val = round(float(stats.get("last_hit_pct") or 0.0), 1)
+            compactions_val = int(stats.get("compactions") or 0)
+            cliff_tok = 135_000 if is_neon else 200_000
+            age_s = max(0, int(now) - int(last_ts_epoch)) if last_ts_epoch is not None else 0
+            portal_stable = (flips == 0) and (compactions_val == 0) and (last_ctx < 25_000 or hit_pct_val >= 85.0)
+            if last_ctx >= cliff_tok or flips >= 2:
+                ls_policy = "rollover"
+            elif age_s >= 300 and last_ctx >= 60_000:
+                ls_policy = "seal_idle"
+            else:
+                ls_policy = "hold"
             rec = {
                 "ts": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
                 "ts_epoch": int(now),
@@ -1523,6 +1559,8 @@ def main():
                 "regime": regime,
                 "reason": str(payload.get("terminationReason") or ""),
                 "cwd": str(payload.get("cwd") or ""),
+                "portal_kv_prefix_stable": portal_stable,
+                "lazysweep_policy": ls_policy,
                 **stats,
             }
             if is_neon:

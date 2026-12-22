@@ -4625,6 +4625,8 @@ def do_sweep_idle(
     policy_file: str | Path | None = None,
     save_gen3: bool = False,
     now_epoch: float | None = None,
+    lazysweep: bool = True,
+    lazysweep_hit_pct: float = 85.0,
 ) -> dict[str, Any]:
     """Upgrade B: Scan track-bound non-archived sessions; seal idle high-ctx tabs into resurrect-ready crystals.
 
@@ -4709,6 +4711,19 @@ def do_sweep_idle(
                     "ctx_tokens": ctx,
                 })
                 continue
+
+            if lazysweep and telem is not None and idle_s < 300.0 and ctx < HARD_ROLLOVER_TOK:
+                hit_pct = float(telem.get("last_hit_pct") or 0.0)
+                if hit_pct >= lazysweep_hit_pct:
+                    skipped.append({
+                        "track": track,
+                        "conv_id": cid,
+                        "reason": "lazysweep_prefix_warm",
+                        "idle_s": round(idle_s, 1),
+                        "ctx_tokens": ctx,
+                        "cache_hit_pct": round(hit_pct, 1),
+                    })
+                    continue
 
             pol = get_track_policy(track, policy_file=policy_file, seed_if_missing=False)
             wake_allowed = bool(allow_wake and pol.get("auto_rollover") is True and pol.get("human_only_wake") is False)
@@ -4835,6 +4850,8 @@ def do_sweep_idle(
         "seal_only_default": not allow_wake,
         "idle_sec": idle_sec,
         "min_ctx": min_ctx,
+        "lazysweep": lazysweep,
+        "portal_kv_ttl_sec": 300,
         "policy_file": str(pol_path),
         "policy_tracks_count": len(policies_doc.get("tracks") or {}),
         "scanned_bindings": scanned,

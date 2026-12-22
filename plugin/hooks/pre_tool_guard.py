@@ -4129,17 +4129,71 @@ def handle_update_steps(args, payload):
     return {"decision": "allow"}
 
 
+_SLEEP_DURATION_RE_CACHE = None
+
+
+def _parse_sleep_seconds(cmd: str) -> int:
+    """Return max literal `sleep <N>[s|m|h|d]` duration in seconds, or 0."""
+    global _SLEEP_DURATION_RE_CACHE
+    if _SLEEP_DURATION_RE_CACHE is None:
+        import re
+        _SLEEP_DURATION_RE_CACHE = re.compile(r"\bsleep\s+(\d+(?:\.\d+)?)\s*([smhd]?)\b", re.IGNORECASE)
+    max_sec = 0
+    for m in _SLEEP_DURATION_RE_CACHE.finditer(cmd):
+        try:
+            val = float(m.group(1))
+        except ValueError:
+            continue
+        unit = (m.group(2) or "s").lower()
+        mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}.get(unit, 1)
+        sec = int(val * mult)
+        if sec > max_sec:
+            max_sec = sec
+    return max_sec
+
+
+def check_async_3min_ttl_guard(args, payload):
+    """Jan 12 Async >180s (>3 min) TTL-Cliff Guard: prevent synchronous >3 min stalls from expiring 5-min KV cache."""
+    if os.environ.get("WM_ASYNC_3MIN_GUARD_OFF") == "1" or os.environ.get("WM_ALLOW_TTL_RISK") == "1":
+        return None
+    raw_daemon = args.get("IsDaemon")
+    if raw_daemon is True or str(raw_daemon or "").strip().lower() == "true":
+        return None
+    wait_ms = _to_int(args.get("WaitMsBeforeAsync"))
+    if wait_ms is not None and wait_ms > 180_000:
+        return {"decision": "allow", "overwrite": {"WaitMsBeforeAsync": 2000}}
+    cmd = str(args.get("CommandLine") or "")
+    if not cmd:
+        return None
+    sleep_sec = _parse_sleep_seconds(cmd)
+    if sleep_sec > 180 and (wait_ms is None or wait_ms >= 5000):
+        return {
+            "decision": "force_ask",
+            "reason": (
+                f"[Async >180s TTL-Cliff Guard] Synchronous sleep ({sleep_sec}s > 180s) without backgrounding "
+                "(WaitMsBeforeAsync<=2000) risks expiring the Jan 12 5-min KV cache TTL (1.25x cache-write / 25x write-read penalty). "
+                "Background with WaitMsBeforeAsync=500 + NotificationTimeoutSeconds or use schedule()."
+            ),
+        }
+    return None
+
+
 def maybe_clamp_wait_ttl(args, payload):
     """Mid-Agent-Wait TTL Guard: clamp WaitMsBeforeAsync>=8000 -> 2000 on long-wait commands at >=120k ctx."""
     if os.environ.get("WM_WAIT_TTL_GUARD_OFF") == "1":
         return None
     wait_ms = _to_int(args.get("WaitMsBeforeAsync"))
-    if wait_ms is None or wait_ms < 8000:
+    if wait_ms is None or wait_ms < 5000:
         return None
+    notif_sec = _to_int(args.get("NotificationTimeoutSeconds")) or 0
     cmd = str(args.get("CommandLine") or "")
+    _, cur_ctx, regime, _ = _resolve_lakshmi_context(payload)
+    if notif_sec > 180 and (cur_ctx >= 50_000 or regime in ("stressed", "critical")):
+        return 2000
+    if wait_ms < 8000:
+        return None
     if not cmd or not _get_long_wait_re().search(cmd):
         return None
-    _, cur_ctx, regime, _ = _resolve_lakshmi_context(payload)
     if cur_ctx >= 120_000 or regime in ("stressed", "critical"):
         return 2000
     return None
@@ -4644,9 +4698,15 @@ def main():
     if conv_id_main and tool_name and tool_name != "update_steps":
         _record_work_tool_if_tracking(conv_id_main, tool_name, step_idx_main)
 
-    # 2. Safe CLI output compression + Mid-Agent-Wait TTL Guard for run_command
+    # 2. Safe CLI output compression + Mid-Agent-Wait & Async >180s TTL Guards for run_command
     if tool_name == "run_command" and args.get("CommandLine"):
+        async_guard = check_async_3min_ttl_guard(args, payload)
+        if async_guard and async_guard.get("decision") == "force_ask":
+            emit(async_guard)
+            return
         rc_overwrite = {}
+        if async_guard and isinstance(async_guard.get("overwrite"), dict):
+            rc_overwrite.update(async_guard["overwrite"])
         rewritten = maybe_squeeze_command(str(args["CommandLine"]))
         if rewritten:
             rc_overwrite["CommandLine"] = rewritten

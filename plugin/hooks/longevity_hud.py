@@ -240,13 +240,13 @@ def classify_regime(
     return "nominal", "CONTINUE"
 
 
-def compute_ttl(t_last: float | None, now_epoch: int) -> tuple[int, str]:
+def compute_ttl(t_last: float | None, now_epoch: int, ttl_window_sec: int = 180) -> tuple[int, str]:
     if t_last is None:
-        rem = 180
+        rem = ttl_window_sec
     else:
         age = max(0, now_epoch - int(t_last))
-        rem = max(0, 180 - age)
-    if rem >= 120:
+        rem = max(0, ttl_window_sec - age)
+    if rem >= max(120, ttl_window_sec * 2 // 3):
         state = "warm"
     elif rem >= 60:
         state = "cooling"
@@ -255,6 +255,32 @@ def compute_ttl(t_last: float | None, now_epoch: int) -> tuple[int, str]:
     else:
         state = "cold"
     return rem, state
+
+
+def evaluate_portal_kv_lazysweep(
+    cur_ctx: int,
+    hit_pct: float,
+    t_last: float | None,
+    now_epoch: int,
+    checkpoints: int,
+    flipped: bool,
+    cliff_thresh: int,
+) -> dict:
+    """Jan 12 5-min TTL + PORTAL KV prefix-stability + LazySweep policy (zero eager compaction)."""
+    ttl_5m_rem, ttl_5m_state = compute_ttl(t_last, now_epoch, ttl_window_sec=300)
+    prefix_stable = (not flipped) and (checkpoints == 0) and (cur_ctx < 25_000 or hit_pct >= 85.0)
+    if cur_ctx >= cliff_thresh or flipped:
+        policy = "rollover"
+    elif ttl_5m_rem == 0 and cur_ctx >= 60_000:
+        policy = "seal_idle"
+    else:
+        policy = "hold"
+    return {
+        "ttl_5m_remaining_sec": ttl_5m_rem,
+        "ttl_5m_state": ttl_5m_state,
+        "portal_kv_prefix_stable": prefix_stable,
+        "lazysweep_policy": policy,
+    }
 
 
 def format_mini_bar(
@@ -545,6 +571,9 @@ def main():
             cur_ctx, is_neon, flip_count_cur, tail_uncached, budget_warn
         )
         ttl_rem, ttl_state = compute_ttl(t_last, now_epoch)
+        portal_meta = evaluate_portal_kv_lazysweep(
+            cur_ctx, hit_pct, t_last, now_epoch, checkpoints, flipped, cliff_thresh
+        )
         ls_rss_mb = _probe_ls_rss_mb()
         shared_server_enabled = os.environ.get("AGY_ENABLE_SHARED_SERVER", "").strip() == "1"
         rss_warn_mb = _parse_int_env("WM_AGY_RSS_WARN_MB", 2048)
@@ -567,6 +596,10 @@ def main():
             "cache_hit_pct": round(hit_pct, 1),
             "ttl_remaining_sec": ttl_rem,
             "ttl_state": ttl_state,
+            "ttl_5m_remaining_sec": portal_meta["ttl_5m_remaining_sec"],
+            "ttl_5m_state": portal_meta["ttl_5m_state"],
+            "portal_kv_prefix_stable": portal_meta["portal_kv_prefix_stable"],
+            "lazysweep_policy": portal_meta["lazysweep_policy"],
             "model_flips": flip_count_cur,
             "flip_locked": flip_count_cur >= 2,
             "uncached_session": tail_uncached,

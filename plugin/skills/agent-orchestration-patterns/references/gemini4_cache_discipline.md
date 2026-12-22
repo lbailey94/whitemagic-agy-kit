@@ -18,9 +18,12 @@ Empirical telemetry across **40 local Antigravity CLI sessions (`9,221` turns, `
    - `agy-mode turbo` (**Neon XHigh**): rapid `<15s` coding bursts.
 2. **Batch independent tool calls & compress noisy shell outputs:**
    - Use `agy-fast` (`batch_search`, `apply_edits`, `read_slices`, `run_checks`) and let `PreToolUse` route noisy read-only shell commands through `wm-squeeze --safe` (`<8.2 KB` inline, zero `output.txt` spills).
-3. **Never block foreground turns past `~10–15s`:**
-   - Background heavy builds/benchmarks (`WaitMsBeforeAsync: 1000–5000`) and wait via reactive wakeup or `schedule`.
-4. **Keep prefixes immutable & offload giant logs locally (`$0`):**
+3. **Never block foreground turns past `~10–15s` (Async `>3 min` TTL-Cliff Contract):**
+   - Background heavy builds/benchmarks (`WaitMsBeforeAsync: 500–2000` + `NotificationTimeoutSeconds`) and wait via reactive wakeup or `schedule`.
+   - `PreToolUse` (`check_async_3min_ttl_guard`) clamps `WaitMsBeforeAsync > 180000` → `2000` and gates synchronous `sleep > 180s` stalls so turns never expire the 5-min (`300s`) cache TTL.
+4. **Keep prefixes immutable & offload giant logs locally (`$0` — Jan 12 `LazySweep` + `PORTAL KV`):**
+   - **Zero eager intra-session compaction:** Jan 12 pricing adds a **`1.25×` cache-write surcharge** (`25×` write-to-read ratio) with a **5-min minimum TTL**. Never rewrite offset-0 `[EPOCH_SPINE]` or prior turns mid-session.
+   - **PORTAL KV + `LazySweep`:** Compress raw stdout *before* append via `wm-squeeze --safe`; hold warm prefixes (`>=85%` hit, `<300s` idle) via `lazysweep_policy="hold"` in `longevity_hud.py` / `stop_telemetry.py` / `wm-waterfall sweep-idle` until `idle_s >= 300s` or context rollover.
    - Inject startup state once via `SessionStart` (`<1.8 KB`), never rewrite `GEMINI.md` mid-session, isolate screenshots at `>=150k` ctx, and digest >20 KB logs locally via `wm-local-digest` (`:18898`).
 
 ## Empirical Swarm Telemetry (14-Agent Audit, `478 turns | 8.83M uncached | 100.54M cached | 1.434M output`)
