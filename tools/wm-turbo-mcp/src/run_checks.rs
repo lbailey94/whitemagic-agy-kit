@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub const RUN_CHECKS_MAX_BUDGET_SEC: usize = 160;
+pub const RUN_CHECKS_MAX_BUDGET_SEC: usize = 145;
 
 pub fn is_unredirected_setsid_launch(command: &str) -> bool {
     static SETSID_RE: OnceLock<Regex> = OnceLock::new();
@@ -264,7 +264,7 @@ pub fn run_checks(args: &Map<String, Value>) -> (String, bool) {
                 let spec = &specs_ref[idx];
                 let now = Instant::now();
                 let outcome = if now >= deadline
-                    || deadline.saturating_duration_since(now).as_millis() < 100
+                    || deadline.saturating_duration_since(now).as_millis() < 250
                 {
                     CheckOutcome {
                         spec: NormalizedCmd {
@@ -546,5 +546,32 @@ mod tests {
             .expect("run_checks tool def");
         let confined_prop = rc["inputSchema"]["properties"]["confined"].clone();
         assert_eq!(confined_prop["type"], json!("boolean"));
+    }
+
+    #[test]
+    fn test_run_checks_budget_ceiling_and_pgid_timeout_kill() {
+        assert!(
+            RUN_CHECKS_MAX_BUDGET_SEC <= 145,
+            "RUN_CHECKS_MAX_BUDGET_SEC must stay <= 145s to avoid 180s MCP cliff, got {}",
+            RUN_CHECKS_MAX_BUDGET_SEC
+        );
+        let mut args = Map::new();
+        args.insert("outputMode".into(), json!("full"));
+        args.insert("timeoutSec".into(), json!(1));
+        args.insert(
+            "commands".into(),
+            json!([
+                {"name": "grandchild-hang", "command": "sh -c 'sleep 10 & wait'"}
+            ]),
+        );
+        let t0 = Instant::now();
+        let (text, is_err) = run_checks(&args);
+        let elapsed = t0.elapsed();
+        assert!(!is_err, "text={text}");
+        assert!(text.contains("TIMEOUT"), "expected TIMEOUT badge, got: {text}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "expected pgid kill to return promptly (<3s), got {elapsed:?}"
+        );
     }
 }

@@ -45,6 +45,7 @@ DESTRUCTIVE_PATTERN_SPECS = (
 )
 
 _DESTRUCTIVE_CACHE = None
+_JJ_GIT_PUSH_RE_CACHE = None
 _KEKKAI_RE_CACHE = None
 _KEKKAI_EDIT_PATH_RE_CACHE = None
 _KEKKAI_EDIT_CONTENT_RE_CACHE = None
@@ -75,6 +76,43 @@ def _state_dir() -> str:
 
 def _san_conv_id(conv_id: str) -> str:
     return "".join(c for c in conv_id if c.isascii() and (c.isalnum() or c in "_-"))[:20]
+
+
+def _check_jj_git_push_guard(cmd: str):
+    """RED_LANE guard for `jj git push` (allows --dry-run and all read-only/local jj commands)."""
+    global _JJ_GIT_PUSH_RE_CACHE
+    if not cmd or "jj" not in cmd:
+        return None
+    if os.environ.get("WM_ALLOW_JJ_PUSH") == "1":
+        return None
+    if _JJ_GIT_PUSH_RE_CACHE is None:
+        import re
+        _JJ_GIT_PUSH_RE_CACHE = re.compile(
+            r"(?:^|[;&|\n]\s*)(?:env\s+)?jj\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*git\s+push\b([^;&|\n]*)",
+            re.IGNORECASE,
+        )
+    for m in _JJ_GIT_PUSH_RE_CACHE.finditer(cmd):
+        tail = m.group(1) or ""
+        if "--dry-run" in tail.split():
+            continue
+        red_lane = str(os.environ.get("RED_LANE") or "").strip().upper()
+        if red_lane == "HOLD":
+            return {
+                "decision": "deny",
+                "reason": (
+                    "[RED_LANE=HOLD Guard] Blocked `jj git push`: external pushes are disabled under RED_LANE=HOLD. "
+                    "Use read-only `jj status/log/diff/op log` or local `jj new/commit/rebase/workspace` "
+                    "(override: WM_ALLOW_JJ_PUSH=1)."
+                ),
+            }
+        return {
+            "decision": "force_ask",
+            "reason": (
+                "[Data-Loss Guard] External `jj git push` detected. Confirm explicitly before proceeding "
+                "(override: WM_ALLOW_JJ_PUSH=1)."
+            ),
+        }
+    return None
 
 
 def _get_destructive_patterns():
@@ -2571,6 +2609,25 @@ def handle_read_file(args, payload):
 
 
 def handle_whitemagic_mcp(tool_name, args):
+    tl = str(tool_name or "").strip().lower()
+    base_write = None
+    if tl in _WHITEMAGIC_WRITE_TOOLS:
+        base_write = tl
+    elif tl.startswith("mcp_whitemagic_"):
+        for wt in _WHITEMAGIC_WRITE_TOOLS:
+            if tl == f"mcp_whitemagic_{wt}" or tl.endswith(f"_{wt}"):
+                base_write = wt
+                break
+    if base_write and os.environ.get("WM_ALLOW_RO_MCP_MUTATION") != "1" and _is_whitemagic_mcp_readonly():
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[MCP Precondition Guard] Blocked `{tool_name}`: local `whitemagic` MCP server "
+                "runs in read-only mode (mutations refused). Use `wm3` CLI "
+                "(`wm3 --store ~/.local/share/whitemagic/gen3 ...`) or `wm-handoff --flush-wm3` instead "
+                "(override: WM_ALLOW_RO_MCP_MUTATION=1)."
+            ),
+        }
     if tool_name in ("mcp_whitemagic_session_continuity", "mcp_whitemagic_whitemagic_gen3_session_continuity"):
         tb = args.get("token_budget")
         if tb is None or (isinstance(tb, (int, float)) and tb > 2000):
@@ -4236,6 +4293,10 @@ def main():
     if cmds:
         destructive_patterns = _get_destructive_patterns()
         for cmd in cmds:
+            jj_guard = _check_jj_git_push_guard(cmd)
+            if jj_guard:
+                emit(jj_guard)
+                return
             for pattern, reason in destructive_patterns:
                 if pattern.search(cmd):
                     emit({
@@ -4340,7 +4401,8 @@ def main():
         emit(handle_call_mcp_tool(args, payload))
         return
 
-    # 4. WhiteMagic, Research Engine & Firecrawl MCP auto-budget enforcement
+    # 4. WhiteMagic, Research Engine & Firecrawl MCP auto-budget & read-only write guard
+    _tl_main = tool_name.strip().lower()
     if tool_name in (
         "mcp_whitemagic_session_continuity",
         "mcp_whitemagic_memory_recall",
@@ -4348,6 +4410,9 @@ def main():
         "mcp_whitemagic_whitemagic_gen3_memory_recall",
         "mcp_wm-research-engine_research_hunt",
         "mcp_firecrawl_firecrawl_scrape",
+    ) or _tl_main in _WHITEMAGIC_WRITE_TOOLS or (
+        _tl_main.startswith("mcp_whitemagic_")
+        and any(_tl_main == f"mcp_whitemagic_{wt}" or _tl_main.endswith(f"_{wt}") for wt in _WHITEMAGIC_WRITE_TOOLS)
     ):
         emit(handle_whitemagic_mcp(tool_name, args))
         return
