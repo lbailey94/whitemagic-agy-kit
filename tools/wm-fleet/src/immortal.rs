@@ -614,7 +614,7 @@ pub fn run_immortal(args: &[String]) -> i32 {
             "--confined" => {
                 confined = true;
                 if isolation == crate::containment::IsolationMode::None {
-                    isolation = crate::containment::IsolationMode::Bwrap;
+                    isolation = crate::containment::IsolationMode::WmSandbox;
                 }
             }
             "--isolation" if i + 1 < args.len() => {

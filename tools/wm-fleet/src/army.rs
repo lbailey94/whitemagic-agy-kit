@@ -1320,11 +1320,11 @@ fn execute_one_tick(
         .get("isolation")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
-        .unwrap_or_else(|| if confined { "bwrap".into() } else { "none".into() });
+        .unwrap_or_else(|| if confined { "wm-sandbox".into() } else { "none".into() });
     if !isolation_explicit {
         if let Ok(forced) = env::var("WM_ARMY_DEFAULT_ISOLATION") {
             let trimmed = forced.trim();
-            if matches!(trimmed, "none" | "bwrap" | "kvm") {
+            if matches!(trimmed, "none" | "bwrap" | "wm-sandbox" | "kvm") {
                 isolation_str = trimmed.to_string();
             }
         }
@@ -1334,11 +1334,11 @@ fn execute_one_tick(
                     if Path::new("/dev/kvm").exists() {
                         "kvm".to_string()
                     } else {
-                        "bwrap".to_string()
+                        "wm-sandbox".to_string()
                     }
                 });
             let trimmed = untrusted_iso.trim();
-            if matches!(trimmed, "none" | "bwrap" | "kvm") && isolation_str != "kvm" {
+            if matches!(trimmed, "none" | "bwrap" | "wm-sandbox" | "kvm") && isolation_str != "kvm" {
                 isolation_str = trimmed.to_string();
             }
         }

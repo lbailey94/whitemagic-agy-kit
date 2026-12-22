@@ -539,7 +539,7 @@ pub fn run_duel(args: &[String]) -> i32 {
             }
             "--confined" => {
                 if isolation == crate::containment::IsolationMode::None {
-                    isolation = crate::containment::IsolationMode::Bwrap;
+                    isolation = crate::containment::IsolationMode::WmSandbox;
                 }
             }
             "--isolation" if i + 1 < args.len() => {

@@ -1105,7 +1105,55 @@ pub enum SandboxKind {
     MandalaSandbox,
 }
 
+fn env_flag_true(name: &str) -> bool {
+    env::var(name)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+pub fn verify_wm_sandbox_abi8(bin: &Path) -> Result<u64, String> {
+    let out = std::process::Command::new(bin)
+        .arg("--probe")
+        .output()
+        .map_err(|e| {
+            format!(
+                "Error: confined=true failed to probe wm-sandbox '{}': {e} (fail-closed).",
+                bin.display()
+            )
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "Error: confined=true wm-sandbox --probe failed (exit {:?}): {} (fail-closed).",
+            out.status.code(),
+            stderr.trim()
+        ));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+        format!(
+            "Error: confined=true wm-sandbox --probe returned invalid JSON: {e} (fail-closed)."
+        )
+    })?;
+    let supported = val
+        .get("landlock_supported")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let abi = val
+        .get("kernel_landlock_abi")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if !supported || abi < 8 {
+        return Err(format!(
+            "Error: confined=true requires wm-sandbox Landlock ABI >= 8 (got supported={supported}, abi={abi}) (fail-closed)."
+        ));
+    }
+    Ok(abi)
+}
+
 pub fn find_sandbox_runner() -> Result<(PathBuf, SandboxKind), String> {
+    let allow_legacy_abi = env_flag_true("WM_SANDBOX_ALLOW_LEGACY_ABI");
+    let allow_fallback = env_flag_true("WM_SANDBOX_ALLOW_FALLBACK");
+
     if let Ok(explicit) = env::var("WM_SANDBOX_BIN") {
         let trimmed = explicit.trim();
         if trimmed.is_empty() {
@@ -1123,12 +1171,13 @@ pub fn find_sandbox_runner() -> Result<(PathBuf, SandboxKind), String> {
                         .and_then(|n| n.to_str())
                         .map(|n| n.contains("mandala"))
                         .unwrap_or(false);
-                    let kind = if is_mandala {
-                        SandboxKind::MandalaSandbox
-                    } else {
-                        SandboxKind::WmSandbox
-                    };
-                    return Ok((p, kind));
+                    if is_mandala {
+                        return Ok((p, SandboxKind::MandalaSandbox));
+                    }
+                    if !allow_legacy_abi {
+                        verify_wm_sandbox_abi8(&p)?;
+                    }
+                    return Ok((p, SandboxKind::WmSandbox));
                 }
             }
         }
@@ -1138,13 +1187,28 @@ pub fn find_sandbox_runner() -> Result<(PathBuf, SandboxKind), String> {
         ));
     }
     if let Some(p) = find_executable("wm-sandbox", None) {
-        return Ok((p, SandboxKind::WmSandbox));
+        if allow_legacy_abi {
+            return Ok((p, SandboxKind::WmSandbox));
+        }
+        match verify_wm_sandbox_abi8(&p) {
+            Ok(_) => return Ok((p, SandboxKind::WmSandbox)),
+            Err(err) => {
+                if allow_fallback {
+                    if let Some(m) = find_executable("mandala-sandbox", None) {
+                        return Ok((m, SandboxKind::MandalaSandbox));
+                    }
+                }
+                return Err(err);
+            }
+        }
     }
-    if let Some(p) = find_executable("mandala-sandbox", None) {
-        return Ok((p, SandboxKind::MandalaSandbox));
+    if allow_fallback {
+        if let Some(p) = find_executable("mandala-sandbox", None) {
+            return Ok((p, SandboxKind::MandalaSandbox));
+        }
     }
     Err(
-        "Error: confined=true requested, but neither 'wm-sandbox' nor 'mandala-sandbox' executable was found (fail-closed)."
+        "Error: confined=true requested, but 'wm-sandbox' (Landlock ABI >= 8) executable was not found (fail-closed)."
             .into(),
     )
 }
@@ -1159,14 +1223,17 @@ pub fn run_shell_command_confined(
     let sh = shell_binary();
     let cwd_str = cwd.to_string_lossy().into_owned();
     let args = match kind {
-        SandboxKind::WmSandbox => vec![
-            "--rw".to_string(),
-            cwd_str,
-            "--".to_string(),
-            sh,
-            "-c".to_string(),
-            command.to_string(),
-        ],
+        SandboxKind::WmSandbox => {
+            let envelope = serde_json::json!({
+                "schema": "wm-sandbox-exec-v1",
+                "program": sh,
+                "args": ["-c", command],
+                "net": false,
+                "workspace": cwd_str,
+                "rw": true,
+            });
+            vec!["--exec".to_string(), envelope.to_string()]
+        }
         SandboxKind::MandalaSandbox => {
             let wrapped_cmd = format!("cd /workspace && {command}");
             let envelope = serde_json::json!({

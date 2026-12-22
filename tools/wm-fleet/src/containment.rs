@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 pub enum IsolationMode {
     None,
     Bwrap,
+    WmSandbox,
     Kvm,
 }
 
@@ -19,10 +20,13 @@ impl IsolationMode {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "none" | "off" | "host" => Ok(Self::None),
-            "bwrap" | "confined" | "sandbox" => Ok(Self::Bwrap),
+            "bwrap" => Ok(Self::Bwrap),
+            "wm-sandbox" | "wm-sandbox-exec-v1" | "landlock" | "sandbox" | "confined" => {
+                Ok(Self::WmSandbox)
+            }
             "kvm" | "firecracker" | "microvm" => Ok(Self::Kvm),
             other => Err(format!(
-                "invalid --isolation value '{other}' (expected none|bwrap|kvm)"
+                "invalid --isolation value '{other}' (expected none|bwrap|wm-sandbox|kvm)"
             )),
         }
     }
@@ -31,6 +35,7 @@ impl IsolationMode {
         match self {
             Self::None => "none",
             Self::Bwrap => "bwrap",
+            Self::WmSandbox => "wm-sandbox",
             Self::Kvm => "kvm",
         }
     }
@@ -579,6 +584,63 @@ pub fn run_verify_with_isolation(
     )
 }
 
+fn env_flag_true(name: &str) -> bool {
+    env::var(name)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+fn resolve_wm_sandbox_and_verify_abi8() -> Result<PathBuf, String> {
+    let bin = if let Ok(explicit) = env::var("WM_SANDBOX_BIN") {
+        let trimmed = explicit.trim();
+        if trimmed.is_empty() {
+            return Err("fail-closed: WM_SANDBOX_BIN is empty".into());
+        }
+        let p = PathBuf::from(trimmed);
+        if !p.is_file() {
+            return Err(format!(
+                "fail-closed: WM_SANDBOX_BIN='{}' not found",
+                p.display()
+            ));
+        }
+        p
+    } else {
+        crate::find_exec("wm-sandbox")
+            .ok_or_else(|| "fail-closed: wm-sandbox binary not found".to_string())?
+    };
+
+    if !env_flag_true("WM_SANDBOX_ALLOW_LEGACY_ABI") {
+        let out = Command::new(&bin).arg("--probe").output().map_err(|e| {
+            format!(
+                "fail-closed: failed to probe wm-sandbox '{}': {e}",
+                bin.display()
+            )
+        })?;
+        if !out.status.success() {
+            return Err(format!(
+                "fail-closed: wm-sandbox --probe exited {:?}",
+                out.status.code()
+            ));
+        }
+        let val: Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("fail-closed: wm-sandbox --probe invalid JSON: {e}"))?;
+        let supported = val
+            .get("landlock_supported")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let abi = val
+            .get("kernel_landlock_abi")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if !supported || abi < 8 {
+            return Err(format!(
+                "fail-closed: wm-sandbox Landlock ABI >= 8 required (got supported={supported}, abi={abi})"
+            ));
+        }
+    }
+    Ok(bin)
+}
+
 /// Unified verify command executor with explicit KVM egress allowlist and CPR 0.5.3 receipt options.
 pub fn run_verify_with_isolation_opts(
     worktree: &Path,
@@ -590,6 +652,59 @@ pub fn run_verify_with_isolation_opts(
 ) -> (i32, bool, u64, String) {
     match isolation {
         IsolationMode::Kvm => run_verify_in_kvm_opts(worktree, verify_cmd, timeout_sec, kvm_opts),
+        IsolationMode::WmSandbox => {
+            let bin = match resolve_wm_sandbox_and_verify_abi8() {
+                Ok(b) => b,
+                Err(e) => return (126, false, 0, e),
+            };
+            let shell = if Path::new("/bin/bash").is_file() {
+                "/bin/bash"
+            } else {
+                "/bin/sh"
+            };
+            let wt_s = worktree.to_string_lossy().into_owned();
+            let envelope = json!({
+                "schema": "wm-sandbox-exec-v1",
+                "program": shell,
+                "args": ["-c", verify_cmd],
+                "net": false,
+                "workspace": wt_s,
+                "rw": true,
+            });
+            let mut ro_paths: Vec<String> = Vec::new();
+            if let Ok(extra_ro) = env::var("WM_SANDBOX_RO_PATHS") {
+                for seg in extra_ro.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+                    ro_paths.push(seg.to_string());
+                }
+            }
+            let home = crate::home_dir();
+            for default_ro in [
+                home.join(".local/bin"),
+                home.join(".local/share/whitemagic"),
+            ] {
+                if default_ro.exists() {
+                    let s = default_ro.to_string_lossy().into_owned();
+                    if !ro_paths.iter().any(|p| p == &s) {
+                        ro_paths.push(s);
+                    }
+                }
+            }
+            let mut args: Vec<String> = Vec::new();
+            if !ro_paths.is_empty() {
+                args.push("--ro".into());
+                args.push(ro_paths.join(":"));
+            }
+            args.push("--exec".into());
+            args.push(envelope.to_string());
+            run_proc(
+                &bin.to_string_lossy(),
+                &args,
+                worktree,
+                &[],
+                timeout_sec,
+                262_144,
+            )
+        }
         IsolationMode::Bwrap => {
             let wt_s = worktree.to_string_lossy().into_owned();
             if let Some(bwrap) = crate::find_exec("bwrap") {
@@ -872,9 +987,29 @@ mod tests {
     fn test_isolation_mode_parse() {
         assert_eq!(IsolationMode::parse("none").unwrap(), IsolationMode::None);
         assert_eq!(IsolationMode::parse("bwrap").unwrap(), IsolationMode::Bwrap);
+        assert_eq!(IsolationMode::parse("wm-sandbox").unwrap(), IsolationMode::WmSandbox);
+        assert_eq!(IsolationMode::parse("sandbox").unwrap(), IsolationMode::WmSandbox);
+        assert_eq!(IsolationMode::parse("confined").unwrap(), IsolationMode::WmSandbox);
         assert_eq!(IsolationMode::parse("kvm").unwrap(), IsolationMode::Kvm);
         assert_eq!(IsolationMode::parse("firecracker").unwrap(), IsolationMode::Kvm);
         assert!(IsolationMode::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn test_wm_sandbox_fails_closed_when_missing() {
+        let prev = env::var_os("WM_SANDBOX_BIN");
+        unsafe {
+            env::set_var("WM_SANDBOX_BIN", "/nonexistent/wm-sandbox-missing");
+        }
+        let res = resolve_wm_sandbox_and_verify_abi8();
+        unsafe {
+            match prev {
+                Some(v) => env::set_var("WM_SANDBOX_BIN", v),
+                None => env::remove_var("WM_SANDBOX_BIN"),
+            }
+        }
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("fail-closed"));
     }
 
     #[test]

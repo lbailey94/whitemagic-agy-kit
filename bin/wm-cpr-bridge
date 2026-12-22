@@ -161,9 +161,18 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
         return {"valid": False, "schema": "", "digest": "", "sig_status": "error", "error": "Receipt JSON must be an object", "receipt": {}}
 
     schema = str(rec.get("schema") or "")
-    if not schema and rec.get("spec") == "continuity-receipt/0.5" and isinstance(rec.get("receipts"), list):
-        schema = "continuity-receipt/0.5"
-    if schema not in ("wm-receipt/1.2", "wm-confinement-receipt/1.1", "mandala-cpr-pointer/0.5", "continuity-receipt/0.5", "sutra-cpr/1.0"):
+    spec = str(rec.get("spec") or "")
+    if not schema and spec.startswith("continuity-receipt/") and isinstance(rec.get("receipts"), list):
+        schema = spec
+    if schema not in (
+        "wm-receipt/1.2",
+        "wm-confinement-receipt/1.1",
+        "mandala-cpr-pointer/0.5",
+        "continuity-receipt/0.5",
+        "continuity-receipt/0.6",
+        "continuity-receipt/0.7",
+        "sutra-cpr/1.0",
+    ):
         return {"valid": False, "schema": schema, "digest": "", "sig_status": "error", "error": f"Unsupported schema: {schema!r}", "receipt": rec}
 
     if schema == "sutra-cpr/1.0":
@@ -226,7 +235,7 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
                 sig_status = "present"
         return {"valid": True, "schema": schema, "digest": digest, "sig_status": sig_status, **_extract_jj(rec), "error": "", "receipt": rec}
 
-    if schema == "continuity-receipt/0.5":
+    if schema.startswith("continuity-receipt/"):
         receipts_list = rec.get("receipts")
         if not isinstance(receipts_list, list) or not receipts_list:
             return {"valid": False, "schema": schema, "digest": "", "sig_status": "error", "error": "Missing or empty receipts array", "receipt": rec}
@@ -324,18 +333,64 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
     elif isinstance(sig, dict) and sig.get("alg"):
         sig_status = "present"
 
-    return {"valid": True, "schema": schema, "digest": digest, "sig_status": sig_status, **_extract_jj(rec), "error": "", "receipt": rec}
+    return _attach_air_lint({"valid": True, "schema": schema, "digest": digest, "sig_status": sig_status, **_extract_jj(rec), "error": "", "receipt": rec})
+
+
+def _lint_air_cpr(rec: dict, sig_status: str, schema: str, wire_text: str | None = None) -> dict:
+    """Run <=600B AIR-aligned CPR lint (using wm-sutra-cpr lint when applicable)."""
+    pointer = wire_text if (schema == "sutra-cpr/1.0" and wire_text is not None) else format_pointer(rec, sig_status)
+    byte_size = len(pointer.encode("utf-8"))
+    est_tokens = (byte_size + 3) // 4 if byte_size else 0
+    errors: list[str] = []
+    warnings: list[str] = []
+    if schema == "sutra-cpr/1.0":
+        sutra = _load_sutra_cpr()
+        if sutra is not None:
+            s_lint = sutra.lint_wire(pointer, max_bytes=MAX_POINTER_BYTES)
+            return {
+                "valid": bool(s_lint.get("valid")) and byte_size <= MAX_POINTER_BYTES,
+                "byte_size": byte_size,
+                "max_bytes": MAX_POINTER_BYTES,
+                "est_tokens": est_tokens,
+                "air_aligned": byte_size <= MAX_POINTER_BYTES and est_tokens <= 150,
+                "lexicon_version": s_lint.get("lexicon_version"),
+                "errors": list(s_lint.get("errors") or []),
+                "warnings": list(s_lint.get("warnings") or []),
+            }
+    if byte_size > MAX_POINTER_BYTES:
+        errors.append(f"BYTE_BUDGET_EXCEEDED: {byte_size}B > {MAX_POINTER_BYTES}B")
+    return {
+        "valid": len(errors) == 0,
+        "byte_size": byte_size,
+        "max_bytes": MAX_POINTER_BYTES,
+        "est_tokens": est_tokens,
+        "air_aligned": byte_size <= MAX_POINTER_BYTES and est_tokens <= 150,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def _attach_air_lint(res: dict) -> dict:
+    if res.get("valid") and isinstance(res.get("receipt"), dict):
+        wire_text = str(res["receipt"].get("wire") or "") if res.get("schema") == "sutra-cpr/1.0" else None
+        air_lint = _lint_air_cpr(res["receipt"], str(res.get("sig_status") or ""), str(res.get("schema") or ""), wire_text=wire_text)
+        res["air_lint"] = air_lint
+        res["pointer_bytes"] = air_lint["byte_size"]
+        if not air_lint["valid"]:
+            res["valid"] = False
+            res["error"] = "; ".join(air_lint["errors"]) or "AIR CPR lint failed"
+    return res
 
 
 def translate_to_wm_receipt(rec: dict, res: dict) -> dict:
-    """Translate continuity-receipt/0.5 or mandala-cpr-pointer/0.5 into wm-receipt/1.2."""
+    """Translate continuity-receipt/0.5+ or mandala-cpr-pointer/0.5 into wm-receipt/1.2."""
     src_schema = res["schema"]
     task_id = str(rec.get("task_id") or "")
     slot_id = str(rec.get("slot_id") or "")
     sandbox_class = str(rec.get("sandbox_class") or "")
     verdict = str(rec.get("verdict") or "")
     profile_id = ""
-    if src_schema == "continuity-receipt/0.5":
+    if src_schema.startswith("continuity-receipt/"):
         receipts = rec.get("receipts") or []
         for item in receipts:
             if not task_id and item.get("task_id"):
@@ -378,12 +433,12 @@ def format_pointer(rec: dict, sig_status: str) -> str:
                 out = raw[: MAX_POINTER_BYTES - 1].decode("utf-8", errors="ignore") + "\n"
             return out
     jj_tag = _format_jj_tag(rec)
-    if schema in ("mandala-cpr-pointer/0.5", "continuity-receipt/0.5"):
+    if schema == "mandala-cpr-pointer/0.5" or schema.startswith("continuity-receipt/"):
         digest = str(rec.get("bundle_sha256") or rec.get("stdout_hash") or rec.get("crystal_sha256") or "?")[:24]
         task_id = str(rec.get("task_id") or "?")[:18]
         slot_id = str(rec.get("slot_id") or "?")[:18]
         sclass = str(rec.get("sandbox_class") or "?")
-        verdict = str(rec.get("verdict") or ("TRUSTED" if schema == "continuity-receipt/0.5" else "?"))
+        verdict = str(rec.get("verdict") or ("TRUSTED" if schema.startswith("continuity-receipt/") else "?"))
         lines = [
             f"[CPR {schema} | {sclass} | digest={digest} | sig={sig_status}]" + (f" [{jj_tag}]" if jj_tag else ""),
             f"- Task: `{task_id}` | slot=`{slot_id}` | verdict=`{verdict}`",
@@ -483,6 +538,9 @@ def main():
     px.add_argument("input", help="Path to Mandala continuity-receipt/0.5 or mandala-cpr-pointer/0.5 JSON")
     px.add_argument("--out", default="", help="Optional output JSON path")
 
+    pl = sub.add_parser("lint", help="Verify receipt and run <=600B AIR-aligned CPR lint")
+    pl.add_argument("receipt", help="Path to receipt JSON or Sutra-CPR wire file")
+
     args = ap.parse_args()
 
     if args.cmd == "translate":
@@ -499,10 +557,30 @@ def main():
         return
 
     if args.cmd == "verify":
-        res = verify_receipt(Path(args.receipt), check_crystal_file=not args.no_crystal_check)
+        res = _attach_air_lint(verify_receipt(Path(args.receipt), check_crystal_file=not args.no_crystal_check))
         out = {k: v for k, v in res.items() if k != "receipt"}
         print(json.dumps(out, indent=2))
         sys.exit(0 if res["valid"] else 2)
+
+    if args.cmd == "lint":
+        res = _attach_air_lint(verify_receipt(Path(args.receipt)))
+        air = res.get("air_lint") or {
+            "valid": False,
+            "byte_size": int(res.get("byte_size") or 0),
+            "max_bytes": MAX_POINTER_BYTES,
+            "air_aligned": False,
+            "errors": [res.get("error")] if res.get("error") else ["Verification failed"],
+            "warnings": list(res.get("warnings") or []),
+        }
+        out = {
+            "valid": bool(res.get("valid")) and bool(air.get("valid")),
+            "schema": res.get("schema", ""),
+            "sig_status": res.get("sig_status", ""),
+            "air_lint": air,
+            "error": res.get("error", ""),
+        }
+        print(json.dumps(out, indent=2))
+        sys.exit(0 if out["valid"] else 2)
 
     if args.cmd == "pointer":
         res = verify_receipt(Path(args.receipt))

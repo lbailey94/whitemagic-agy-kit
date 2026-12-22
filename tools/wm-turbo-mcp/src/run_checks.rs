@@ -509,8 +509,11 @@ mod tests {
         assert!(text.contains("unredirected `setsid`"), "text={text}");
     }
 
+    static SANDBOX_ENV_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn test_run_checks_confined_invalid_type_and_fail_closed_missing_binary() {
+        let _guard = SANDBOX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut bad_type = Map::new();
         bad_type.insert("confined".into(), json!("yes"));
         bad_type.insert("commands".into(), json!(["echo ok"]));
@@ -535,6 +538,78 @@ mod tests {
         }
         assert!(is_err2, "err_text={err_text}");
         assert!(err_text.contains("fail-closed"), "err_text={err_text}");
+    }
+
+    #[test]
+    fn test_run_checks_confined_abi_less_than_8_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = SANDBOX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mock_path = env::temp_dir().join(format!("wm_sandbox_abi5_{}.sh", std::process::id()));
+        fs::write(
+            &mock_path,
+            "#!/bin/sh\necho '{\"kernel_landlock_abi\":5,\"landlock_supported\":true}'\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_path, perms).unwrap();
+
+        let prev = env::var_os("WM_SANDBOX_BIN");
+        unsafe {
+            env::set_var("WM_SANDBOX_BIN", &mock_path);
+        }
+        let mut args = Map::new();
+        args.insert("confined".into(), json!(true));
+        args.insert("commands".into(), json!(["echo should_not_run"]));
+        let (err_text, is_err) = run_checks(&args);
+        unsafe {
+            match prev {
+                Some(v) => env::set_var("WM_SANDBOX_BIN", v),
+                None => env::remove_var("WM_SANDBOX_BIN"),
+            }
+        }
+        let _ = fs::remove_file(&mock_path);
+        assert!(is_err, "err_text={err_text}");
+        assert!(err_text.contains("ABI >= 8"), "err_text={err_text}");
+        assert!(err_text.contains("fail-closed"), "err_text={err_text}");
+    }
+
+    #[test]
+    fn test_run_checks_confined_wm_sandbox_exec_v1_blocks_escape_and_egress() {
+        let _guard = SANDBOX_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if find_sandbox_runner().is_err() {
+            return;
+        }
+        let ws = env::temp_dir().join(format!("wm_turbo_confined_ws_{}", std::process::id()));
+        fs::create_dir_all(&ws).unwrap();
+        let outside = crate::util::home_dir().join(format!(
+            ".cache/wm_turbo_confined_escape_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&outside);
+
+        let mut args = Map::new();
+        args.insert("confined".into(), json!(true));
+        args.insert("cwd".into(), json!(ws.to_string_lossy()));
+        args.insert("outputMode".into(), json!("full"));
+        args.insert("timeoutSec".into(), json!(5));
+        args.insert(
+            "commands".into(),
+            json!([
+                {"name": "in-ws", "command": "echo confined_ok"},
+                {"name": "out-of-tree-write", "command": format!("touch '{}'", outside.display())},
+                {"name": "net-egress", "command": "python3 -c 'import socket; s=socket.socket(); s.settimeout(2); s.connect((\"1.1.1.1\", 80))'"}
+            ]),
+        );
+        let (text, is_err) = run_checks(&args);
+        let outside_exists = outside.exists();
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&ws);
+
+        assert!(!is_err, "text={text}");
+        assert!(!outside_exists, "out-of-tree write must fail closed");
+        assert!(text.contains("1/3 passed, 2 failed"), "text={text}");
+        assert!(text.contains("confined_ok"), "text={text}");
     }
 
     #[test]

@@ -1,0 +1,88 @@
+{
+  "schema": "wm-codegraph-bench/v3",
+  "ts_utc": "2026-12-22T12:59:50Z",
+  "bin": "/home/lucas/.local/bin/wm-codegraph",
+  "repo": "/home/lucas/Desktop/front burner/repos/whitemagic-agy-kit",
+  "git_head": "ce70ddd",
+  "post_commit": "bf49f59",
+  "modes": {
+    "overview": {
+      "target": null,
+      "cold_ms": 202.789,
+      "cold_rc": 0,
+      "output_bytes": 5011,
+      "warm_n": 10,
+      "warm_all_rc0": true,
+      "warm_p50_ms": 25.84,
+      "warm_p95_ms": 31.523,
+      "warm_mean_ms": 24.661,
+      "warm_min_ms": 16.794,
+      "warm_max_ms": 32.66
+    },
+    "defs": {
+      "target": "run_checks",
+      "cold_ms": 240.122,
+      "cold_rc": 0,
+      "output_bytes": 1823,
+      "warm_n": 10,
+      "warm_all_rc0": true,
+      "warm_p50_ms": 26.325,
+      "warm_p95_ms": 47.752,
+      "warm_mean_ms": 29.089,
+      "warm_min_ms": 18.808,
+      "warm_max_ms": 62.156
+    },
+    "callers": {
+      "target": "find_sandbox_runner",
+      "cold_ms": 612.762,
+      "cold_rc": 0,
+      "output_bytes": 1121,
+      "warm_n": 10,
+      "warm_all_rc0": true,
+      "warm_p50_ms": 102.136,
+      "warm_p95_ms": 156.707,
+      "warm_mean_ms": 103.003,
+      "warm_min_ms": 47.621,
+      "warm_max_ms": 162.972
+    },
+    "callees": {
+      "target": "run_checks",
+      "cold_ms": 392.867,
+      "cold_rc": 0,
+      "output_bytes": 4943,
+      "warm_n": 10,
+      "warm_all_rc0": true,
+      "warm_p50_ms": 59.858,
+      "warm_p95_ms": 94.006,
+      "warm_mean_ms": 63.322,
+      "warm_min_ms": 38.511,
+      "warm_max_ms": 101.349
+    },
+    "impact": {
+      "target": "find_sandbox_runner",
+      "cold_ms": 316.628,
+      "cold_rc": 0,
+      "output_bytes": 1377,
+      "warm_n": 10,
+      "warm_all_rc0": true,
+      "warm_p50_ms": 45.772,
+      "warm_p95_ms": 48.691,
+      "warm_mean_ms": 46.063,
+      "warm_min_ms": 43.731,
+      "warm_max_ms": 49.393
+    },
+    "skeleton": {
+      "target": "tools/wm-turbo-mcp/src/util.rs",
+      "cold_ms": 230.484,
+      "cold_rc": 0,
+      "output_bytes": 8188,
+      "warm_n": 10,
+      "warm_all_rc0": true,
+      "warm_p50_ms": 25.623,
+      "warm_p95_ms": 29.618,
+      "warm_mean_ms": 26.038,
+      "warm_min_ms": 24.221,
+      "warm_max_ms": 32.472
+    }
+  }
+}
