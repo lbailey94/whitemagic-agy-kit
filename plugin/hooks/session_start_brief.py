@@ -567,8 +567,51 @@ def _read_fleet_discoveries(max_items: int = 6, max_bytes: int = 600, max_lines:
     return block if len(block) > 1 else []
 
 
+def _is_whitemagic_readonly() -> bool:
+    """Return True if env or whitemagic MCP config indicates read-only mode."""
+    env_ro = str(os.environ.get("WM_READ_ONLY") or "").strip().lower()
+    if env_ro in ("1", "true", "yes", "on"):
+        return True
+    cfg_path = Path(
+        os.environ.get("WM_MCP_CONFIG_PATH") or str(HOME / ".gemini" / "config" / "mcp_config.json")
+    )
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        return False
+    wm_cfg = next(
+        (v for k, v in servers.items() if str(k).strip().lower() == "whitemagic" and isinstance(v, dict)),
+        None,
+    )
+    if not isinstance(wm_cfg, dict):
+        return False
+    ro_tokens = ("--read-only", "--readonly", "read-only", "readonly")
+    if any(tok in str(wm_cfg.get("command") or "").lower() for tok in ro_tokens):
+        return True
+    raw_args = wm_cfg.get("args")
+    if isinstance(raw_args, list):
+        for a in raw_args:
+            al = str(a or "").strip().lower()
+            if al in ro_tokens or al.startswith("wm_read_only=1") or al.startswith("wm_read_only=true"):
+                return True
+            if any(tok in al for tok in ("--read-only", "--readonly")):
+                return True
+    srv_env = wm_cfg.get("env")
+    if isinstance(srv_env, dict):
+        if str(srv_env.get("WM_READ_ONLY") or "").strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
 def build_brief(conv_id: str = ""):
     preflight_lines = []
+    if _is_whitemagic_readonly():
+        preflight_lines.append("[Capabilities] READ_ONLY=1 (skip session_checkpoint/memory_remember)")
     local_line, local_free_gb, local_gen3_cnt = _local_host_telemetry()
     if local_line:
         preflight_lines.append(local_line)

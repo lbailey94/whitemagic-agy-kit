@@ -1,0 +1,623 @@
+#!/usr/bin/env python3
+"""
+wm-sutra-cpr — Deterministic 24-Glyph Sutra-CPR Lexicon, Codec, Linter & Wave Fingerprinter (v1.0).
+
+Zero external dependencies (Python 3 stdlib only).
+Canonical lexicon aligned 1:1 with WMv10 `crates/wm-gen3-core/src/sutra.rs`.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import sys
+import time
+import zlib
+from dataclasses import dataclass
+from typing import Any, Iterable
+
+LEXICON_VERSION = "sutra-cpr/1.0"
+WIRE_SCHEMA = "cpr:1"
+COMPACT_SCHEMA = "cpr:1b"
+MAX_WIRE_BYTES = 350
+MAX_POINTER_BYTES = 600
+VALID_VERDICTS = ("PASS", "FAIL", "HOLD")
+WORKFLOW_CODONS = ("芽", "分", "辨", "擬")
+
+
+@dataclass(frozen=True)
+class SutraGlyphSpec:
+    index: int
+    key: str
+    char: str
+    pinyin: str
+    english: str
+    polarity: int  # +1 = Yang, -1 = Yin
+    wu_xing: str
+    counterpart: int
+    skeleton_id: str
+    aliases: tuple[str, ...] = ()
+
+    @property
+    def polarity_name(self) -> str:
+        return "Yang" if self.polarity > 0 else "Yin"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "index": self.index,
+            "key": self.key,
+            "char": self.char,
+            "pinyin": self.pinyin,
+            "english": self.english,
+            "polarity": self.polarity_name,
+            "polarity_sign": self.polarity,
+            "wu_xing": self.wu_xing,
+            "counterpart": self.counterpart,
+            "skeleton_id": self.skeleton_id,
+        }
+
+
+# 24 Canonical & Yin/Yang Phase-Doubled Polar Glyphs (aligned with sutra.rs)
+LEXICON: tuple[SutraGlyphSpec, ...] = (
+    # 12 Baseline Canonical Archetypes (0..11)
+    SutraGlyphSpec(0, "Zheng", "證", "Zhèng", "Verify / Proof", -1, "Metal", 12, "skel-verify-commit", ("证",)),
+    SutraGlyphSpec(1, "Xing", "行", "Xíng", "Execute / Dispatch", +1, "Fire", 13, "skel-verify-commit-vanguard"),
+    SutraGlyphSpec(2, "Guan", "觀", "Guān", "Survey / Inspect", -1, "Wood", 14, "skel-fast-lookup", ("观",)),
+    SutraGlyphSpec(3, "He", "合", "Hé", "Synthesize / Unify", +1, "Earth", 15, "skel-dream-dream-6cfcfda755"),
+    SutraGlyphSpec(4, "Yuan", "遠", "Yuǎn", "Horizon / Project", +1, "Water", 16, "skel-deliberate-horizon", ("远",)),
+    SutraGlyphSpec(5, "Jing", "鏡", "Jìng", "Mirror / Analogy", -1, "Metal", 17, "skel-dream-dream-bd11ebbb83", ("镜",)),
+    SutraGlyphSpec(6, "Xi", "息", "Xī", "Quiesce / Sleep", -1, "Earth", 18, "skel-dream-dream-658170e0ff"),
+    SutraGlyphSpec(7, "Qing", "清", "Qīng", "Clean / Prune", +1, "Metal", 19, "skel-edit-lint-check-opt"),
+    SutraGlyphSpec(8, "Ying", "應", "Yìng", "Resonate / Wire", +1, "Fire", 20, "skel-ganying-handshake", ("应",)),
+    SutraGlyphSpec(9, "Jie", "界", "Jiè", "Kekkai / Sandbox", +1, "Metal", 21, "skel-landlock-jail"),
+    SutraGlyphSpec(10, "Gen", "根", "Gēn", "Origin / Root", -1, "Wood", 22, "skel-archaeology-tacit"),
+    SutraGlyphSpec(11, "Sheng", "生", "Shēng", "Evolve / Speciate", +1, "Wood", 23, "skel-edit-lint-check-vanguard"),
+    # 12 Polar Phase-Doubled Twins (12..23)
+    SutraGlyphSpec(12, "Bian", "辨", "Biàn", "Discriminate / Fuzz", +1, "Metal", 0, "skel-adversarial-redteam", ("辩", "變", "变")),
+    SutraGlyphSpec(13, "Ni", "擬", "Nǐ", "Simulate / Shadow", -1, "Fire", 1, "skel-shadow-dryrun", ("拟",)),
+    SutraGlyphSpec(14, "Cha", "察", "Chá", "Probe / Telemetry", +1, "Wood", 2, "skel-telemetry-probe"),
+    SutraGlyphSpec(15, "Fen", "分", "Fēn", "Decompose / Decouple", -1, "Earth", 3, "skel-modular-decouple"),
+    SutraGlyphSpec(16, "Wei", "微", "Wēi", "Micro / Precision", -1, "Water", 4, "skel-micro-inspect"),
+    SutraGlyphSpec(17, "Zhao", "照", "Zhào", "Illuminate / Diff", +1, "Metal", 5, "skel-diff-reveal"),
+    SutraGlyphSpec(18, "XingAlert", "醒", "Xǐng", "Awaken / Alert", +1, "Earth", 6, "skel-alarm-rearm"),
+    SutraGlyphSpec(19, "Cheng", "澄", "Chéng", "Clarify / Settle", -1, "Metal", 7, "skel-filter-clarify"),
+    SutraGlyphSpec(20, "Shou", "受", "Shòu", "Receive / Ingest", -1, "Fire", 8, "skel-ingest-receive"),
+    SutraGlyphSpec(21, "Tong", "通", "Tōng", "Permeate / Bridge", -1, "Metal", 9, "skel-shm-bridge"),
+    SutraGlyphSpec(22, "Ya", "芽", "Yá", "Sprout / Fork", +1, "Wood", 10, "skel-fork-branch"),
+    SutraGlyphSpec(23, "Hua", "化", "Huà", "Transmute / Dissolve", -1, "Wood", 11, "skel-transmute-entropy"),
+)
+
+GLYPH_BY_INDEX: dict[int, SutraGlyphSpec] = {g.index: g for g in LEXICON}
+GLYPH_BY_CHAR: dict[str, SutraGlyphSpec] = {}
+GLYPH_BY_KEY: dict[str, SutraGlyphSpec] = {}
+for _g in LEXICON:
+    GLYPH_BY_CHAR[_g.char] = _g
+    for _al in _g.aliases:
+        GLYPH_BY_CHAR[_al] = _g
+    GLYPH_BY_KEY[_g.key.lower()] = _g
+
+
+def _compute_lexicon_sha256() -> str:
+    payload = {
+        "version": LEXICON_VERSION,
+        "count": len(LEXICON),
+        "glyphs": [
+            [
+                g.index,
+                g.key,
+                g.char,
+                g.polarity,
+                g.wu_xing,
+                g.counterpart,
+                g.skeleton_id,
+            ]
+            for g in LEXICON
+        ],
+    }
+    canon = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(canon).hexdigest()
+
+
+LEXICON_SHA256 = _compute_lexicon_sha256()
+
+
+def lexicon_info() -> dict[str, Any]:
+    return {
+        "lexicon_version": LEXICON_VERSION,
+        "lexicon_sha256": LEXICON_SHA256,
+        "glyph_count": len(LEXICON),
+        "workflow_codons": list(WORKFLOW_CODONS),
+        "glyphs": [g.to_dict() for g in LEXICON],
+    }
+
+
+def resolve_glyph(token: str) -> SutraGlyphSpec | None:
+    if not token:
+        return None
+    if len(token) == 1 and token in GLYPH_BY_CHAR:
+        return GLYPH_BY_CHAR[token]
+    return GLYPH_BY_KEY.get(token.strip().lower())
+
+
+def extract_glyphs(codon: str) -> list[SutraGlyphSpec]:
+    return [GLYPH_BY_CHAR[ch] for ch in codon if ch in GLYPH_BY_CHAR]
+
+
+def _one_line(val: Any) -> str:
+    return re.sub(r"\s+", " ", str(val if val is not None else "")).strip()
+
+
+def _hex8(val: Any, default: str = "00000000") -> str:
+    s = str(val or "").strip()
+    if s.startswith("sha256:"):
+        s = s[7:]
+    s = re.sub(r"[^0-9a-fA-F]", "", s).lower()
+    if not s:
+        return default
+    return s[:8]
+
+
+def _id8(val: Any) -> str:
+    s = re.sub(r"[^0-9a-zA-Z_-]", "", str(val or "").strip())
+    return s[:8]
+
+
+def _normalize_rw(rw: Any) -> str:
+    if rw is None or rw == "" or rw == []:
+        return "-"
+    if isinstance(rw, (list, tuple)):
+        items = [_one_line(x) for x in rw if _one_line(x)]
+        return "|".join(items) if items else "-"
+    return _one_line(rw) or "-"
+
+
+def _format_kv(kv: Any) -> str:
+    if isinstance(kv, dict):
+        parts = []
+        for k in sorted(kv.keys()):
+            ks = _one_line(k).replace("=", "_").replace(";", "_")
+            vs = _one_line(kv[k]).replace(";", ",")
+            parts.append(f"{ks}={vs}")
+        return "; ".join(parts) if parts else "ok=1"
+    s = _one_line(kv)
+    return s if s else "ok=1"
+
+
+def _parse_kv(text: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for chunk in text.split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "=" in chunk:
+            k, v = chunk.split("=", 1)
+            out[k.strip()] = v.strip()
+        else:
+            out[chunk] = "1"
+    return out
+
+
+def normalize_record(record: dict[str, Any]) -> dict[str, Any]:
+    track = _one_line(record.get("track") or "wave").replace(" ", "-")
+    lane = _one_line(record.get("lane") or "core").replace(" ", "-")
+    if "/" in track and not record.get("lane"):
+        track, lane = track.split("/", 1)
+    codon = _one_line(record.get("codon") or "觀證").replace(" ", "")
+    rw_raw = record.get("rw") if "rw" in record else record.get("rw_paths")
+    rw = _normalize_rw(rw_raw)
+    net_raw = record.get("net") if "net" in record else record.get("network_allowed", 0)
+    net = 1 if str(net_raw).lower() in ("1", "true", "yes") else 0
+    verdict = _one_line(record.get("verdict") or "HOLD").upper()
+    if verdict not in VALID_VERDICTS:
+        raise ValueError(f"Invalid verdict: {verdict!r} (expected one of {VALID_VERDICTS})")
+    prev_hash = _hex8(record.get("prev_hash") if "prev_hash" in record else record.get("prev"))
+    jj_change_id = _id8(record.get("jj_change_id") or "")
+    jj_op_id = _id8(record.get("jj_op_id") or "")
+    policy_id = _one_line(record.get("policy_id") or "kekkai/default")
+    ref_path = _one_line(record.get("ref_path") or record.get("artifact_path") or record.get("ref") or "artifact")
+    if "#sha256:" in ref_path:
+        rp_left, rp_right = ref_path.split("#sha256:", 1)
+        ref_path = rp_left
+        artifact_digest = _hex8(record.get("artifact_digest") or record.get("sha256") or rp_right)
+    else:
+        artifact_digest = _hex8(record.get("artifact_digest") or record.get("sha256") or "")
+    v_raw = record.get("v") if "v" in record else record.get("values", record.get("kv", {}))
+    v = _parse_kv(v_raw) if isinstance(v_raw, str) else {str(k): _one_line(val) for k, val in (v_raw or {}).items()}
+    delta = _one_line(record.get("delta") if "delta" in record else record.get("Δ", "")) or "no-op"
+    return {
+        "schema": WIRE_SCHEMA,
+        "lexicon_version": LEXICON_VERSION,
+        "lexicon_sha256": LEXICON_SHA256,
+        "track": track,
+        "lane": lane,
+        "codon": codon,
+        "rw": rw,
+        "net": net,
+        "verdict": verdict,
+        "prev_hash": prev_hash,
+        "policy_id": policy_id,
+        "jj_change_id": jj_change_id,
+        "jj_op_id": jj_op_id,
+        "v": v,
+        "ref_path": ref_path,
+        "artifact_digest": artifact_digest,
+        "delta": delta,
+    }
+
+
+def encode_wire(record: dict[str, Any]) -> str:
+    """Encode a dict record into the 4-line Sutra-CPR wire format (cpr:1)."""
+    rec = normalize_record(record)
+    jj_part = ""
+    if rec["jj_change_id"] or rec["jj_op_id"]:
+        chg = rec["jj_change_id"] or "-"
+        op = rec["jj_op_id"] or "-"
+        jj_part = f" jj:{chg}@{op}"
+    line1 = f"{WIRE_SCHEMA} {rec['track']}/{rec['lane']} {rec['codon']}·界[rw:{rec['rw']},net:{rec['net']}] {rec['verdict']} prev:{rec['prev_hash']}{jj_part}"
+    line2 = f"v: {_format_kv(rec['v'])}"
+    line3 = f"ref: {rec['ref_path']}#sha256:{rec['artifact_digest']}"
+    line4 = f"Δ: {rec['delta']}"
+    return "\n".join((line1, line2, line3, line4)) + "\n"
+
+
+_HEADER_RE = re.compile(
+    r"^cpr:1\s+"
+    r"(?P<track>[^/\s]+)/(?P<lane>[^\s]+)\s+"
+    r"(?P<codon>[^·\s]+)·界\[rw:(?P<rw>[^,\]]*),net:(?P<net>[01])\]\s+"
+    r"(?P<verdict>PASS|FAIL|HOLD)\s+"
+    r"prev:(?P<prev>[0-9a-fA-F]{8})"
+    r"(?:\s+jj:(?P<jj_chg>[^@\s]+)@(?P<jj_op>\S+))?$"
+)
+_REF_RE = re.compile(r"^ref:\s*(?P<path>.*?)#sha256:(?P<digest>[0-9a-fA-F]{8,64})$")
+
+
+def decode_wire(text: str) -> dict[str, Any]:
+    """Decode a 4-line Sutra-CPR wire string back into a canonical dict."""
+    lines = [ln.rstrip("\r") for ln in text.strip("\r\n").split("\n")]
+    if len(lines) != 4:
+        raise ValueError(f"Expected exactly 4 lines, got {len(lines)}")
+    m1 = _HEADER_RE.match(lines[0])
+    if not m1:
+        raise ValueError(f"Malformed cpr:1 header: {lines[0]!r}")
+    if not lines[1].startswith("v:"):
+        raise ValueError(f"Line 2 must start with 'v:', got: {lines[1]!r}")
+    m3 = _REF_RE.match(lines[2])
+    if not m3:
+        raise ValueError(f"Malformed ref line: {lines[2]!r}")
+    if not lines[3].startswith("Δ:"):
+        raise ValueError(f"Line 4 must start with 'Δ:', got: {lines[3]!r}")
+
+    codon = m1.group("codon")
+    unknown = [ch for ch in codon if ch not in GLYPH_BY_CHAR]
+    if unknown:
+        raise ValueError(f"Unknown Sutra glyph(s) in codon: {''.join(unknown)}")
+
+    jj_chg = m1.group("jj_chg") or ""
+    jj_op = m1.group("jj_op") or ""
+    if jj_chg == "-":
+        jj_chg = ""
+    if jj_op == "-":
+        jj_op = ""
+
+    return {
+        "schema": WIRE_SCHEMA,
+        "lexicon_version": LEXICON_VERSION,
+        "lexicon_sha256": LEXICON_SHA256,
+        "track": m1.group("track"),
+        "lane": m1.group("lane"),
+        "codon": codon,
+        "rw": m1.group("rw") or "-",
+        "net": int(m1.group("net")),
+        "verdict": m1.group("verdict"),
+        "prev_hash": m1.group("prev").lower(),
+        "policy_id": "kekkai/default",
+        "jj_change_id": jj_chg,
+        "jj_op_id": jj_op,
+        "v": _parse_kv(lines[1][2:].strip()),
+        "ref_path": m3.group("path").strip(),
+        "artifact_digest": m3.group("digest").lower(),
+        "delta": lines[3][2:].strip(),
+    }
+
+
+def lint_wire(text: str, max_bytes: int = MAX_WIRE_BYTES) -> dict[str, Any]:
+    """Validate byte budget, lexicon integrity, and 4-line syntax of a Sutra-CPR."""
+    raw_bytes = text.encode("utf-8")
+    byte_size = len(raw_bytes)
+    est_tokens = math.ceil(byte_size / 4.0) if byte_size else 0
+    errors: list[str] = []
+    warnings: list[str] = []
+    parsed: dict[str, Any] | None = None
+
+    if byte_size > max_bytes:
+        errors.append(f"BYTE_BUDGET_EXCEEDED: {byte_size}B > {max_bytes}B")
+    elif byte_size > MAX_WIRE_BYTES:
+        warnings.append(f"EXCEEDS_SUTRA_350B_TARGET: {byte_size}B > {MAX_WIRE_BYTES}B")
+
+    try:
+        parsed = decode_wire(text)
+    except ValueError as exc:
+        errors.append(f"SYNTAX_ERROR: {exc}")
+
+    return {
+        "valid": len(errors) == 0,
+        "byte_size": byte_size,
+        "max_bytes": max_bytes,
+        "est_tokens": est_tokens,
+        "errors": errors,
+        "warnings": warnings,
+        "lexicon_version": LEXICON_VERSION,
+        "lexicon_sha256": LEXICON_SHA256,
+        "parsed": parsed,
+    }
+
+
+# Canonical integer-key mapping for cpr:1b compact dictionary compression
+COMPACT_KEY_MAP: tuple[tuple[str, str], ...] = (
+    ("0", "lexicon_sha256"),
+    ("1", "track"),
+    ("2", "lane"),
+    ("3", "codon"),
+    ("4", "rw"),
+    ("5", "net"),
+    ("6", "verdict"),
+    ("7", "prev_hash"),
+    ("8", "policy_id"),
+    ("9", "artifact_digest"),
+    ("10", "ref_path"),
+    ("11", "jj_change_id"),
+    ("12", "jj_op_id"),
+    ("13", "v"),
+    ("14", "delta"),
+)
+
+
+def to_cose_payload(record: dict[str, Any]) -> dict[str, Any]:
+    """RFC 9943 / COSE_Sign1-aligned deterministic payload field mapping."""
+    rec = normalize_record(record)
+    return {
+        "lexicon_version": rec["lexicon_version"],
+        "lexicon_sha256": rec["lexicon_sha256"],
+        "prev_hash": rec["prev_hash"],
+        "policy_id": rec["policy_id"],
+        "verdict": rec["verdict"],
+        "artifact_digest": rec["artifact_digest"],
+        "jj_change_id": rec["jj_change_id"],
+        "jj_op_id": rec["jj_op_id"],
+        "track": rec["track"],
+        "lane": rec["lane"],
+        "codon": rec["codon"],
+        "rw": rec["rw"],
+        "net": rec["net"],
+        "ref_path": rec["ref_path"],
+        "v": rec["v"],
+        "delta": rec["delta"],
+        "cose_alg_hint": "HMAC-SHA256|EdDSA",
+        "ed25519_available": False,
+    }
+
+
+def encode_compact(record: dict[str, Any], *, hmac_key: str | None = None) -> str:
+    """Deterministic integer-key canonical JSON + zlib + base64url (cpr:1b:...)."""
+    rec = normalize_record(record)
+    compact_obj = {int_k: rec[field] for int_k, field in COMPACT_KEY_MAP}
+    canon = json.dumps(compact_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    compressed = zlib.compress(canon, level=9)
+    b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    token = f"{COMPACT_SCHEMA}:{b64}"
+    if hmac_key:
+        sig = hmac.new(hmac_key.encode("utf-8"), token.encode("ascii"), hashlib.sha256).hexdigest()
+        return f"{token}.{sig}"
+    return token
+
+
+def decode_compact(blob: str, *, hmac_key: str | None = None, require_hmac: bool = False) -> dict[str, Any]:
+    """Decode and verify a cpr:1b:... compact receipt back to canonical dict."""
+    s = blob.strip()
+    if not s.startswith(f"{COMPACT_SCHEMA}:"):
+        raise ValueError(f"Expected prefix '{COMPACT_SCHEMA}:', got {s[:16]!r}")
+    token, sig = (s.split(".", 1) + [""])[:2]
+    sig = sig.strip()
+    if require_hmac and not sig:
+        raise ValueError("Missing required HMAC-SHA256 signature")
+    if hmac_key and sig:
+        expected = hmac.new(hmac_key.encode("utf-8"), token.encode("ascii"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            raise ValueError("HMAC-SHA256 signature mismatch")
+    elif hmac_key and not sig:
+        raise ValueError("Expected HMAC-SHA256 signature but none present")
+
+    b64 = token[len(COMPACT_SCHEMA) + 1 :]
+    pad = "=" * ((4 - (len(b64) % 4)) % 4)
+    compressed = base64.urlsafe_b64decode((b64 + pad).encode("ascii"))
+    raw = zlib.decompress(compressed)
+    obj = json.loads(raw.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("Compact payload is not a JSON object")
+
+    lex_sha = str(obj.get("0") or "")
+    if lex_sha != LEXICON_SHA256:
+        raise ValueError(f"Lexicon digest mismatch: expected {LEXICON_SHA256[:12]}, got {lex_sha[:12]}")
+
+    rec: dict[str, Any] = {
+        "schema": COMPACT_SCHEMA,
+        "lexicon_version": LEXICON_VERSION,
+        "sig_status": "verified" if (hmac_key and sig) else ("present" if sig else "unsigned"),
+    }
+    for int_k, field in COMPACT_KEY_MAP:
+        rec[field] = obj.get(int_k)
+    return rec
+
+
+def fingerprint_sequence(items: Iterable[str | dict[str, Any]]) -> dict[str, Any]:
+    """$0 deterministic unit-normalized 24-dim signed Yin/Yang wave fingerprinting."""
+    t0 = time.perf_counter()
+    raw_vec = [0.0] * len(LEXICON)
+    yang_count = 0
+    yin_count = 0
+    exec_since_verify = 0
+    fork_since_synth = 0
+    anomalies: list[str] = []
+    trajectory: list[dict[str, Any]] = []
+    step_count = 0
+
+    for item in items:
+        step_count += 1
+        codon = ""
+        if isinstance(item, dict):
+            codon = str(item.get("codon") or "")
+        elif isinstance(item, str):
+            s = item.strip()
+            if s.startswith(f"{WIRE_SCHEMA} "):
+                codon = decode_wire(s)["codon"]
+            elif s.startswith(f"{COMPACT_SCHEMA}:"):
+                codon = str(decode_compact(s)["codon"])
+            else:
+                codon = s
+
+        glyphs = extract_glyphs(codon)
+        step_polarity = 0
+        for g in glyphs:
+            raw_vec[g.index] += float(g.polarity)
+            step_polarity += g.polarity
+            if g.polarity > 0:
+                yang_count += 1
+            else:
+                yin_count += 1
+
+            # Anomaly tracking: 行 (Xing=1) without 證 (Zheng=0) / 辨 (Bian=12)
+            if g.index == 1:
+                exec_since_verify += 1
+                if exec_since_verify >= 2 and "EXCESS_EXEC_NO_VERIFY" not in anomalies:
+                    anomalies.append("EXCESS_EXEC_NO_VERIFY")
+            elif g.index in (0, 12):
+                exec_since_verify = 0
+
+            # Anomaly tracking: 芽 (Ya=22) without 合 (He=3)
+            if g.index == 22:
+                fork_since_synth += 1
+                if fork_since_synth >= 2 and "FORK_WITHOUT_SYNTH" not in anomalies:
+                    anomalies.append("FORK_WITHOUT_SYNTH")
+            elif g.index == 3:
+                fork_since_synth = 0
+
+        trajectory.append(
+            {
+                "step": step_count,
+                "codon": codon,
+                "polarity_delta": step_polarity,
+            }
+        )
+
+    norm = math.sqrt(sum(v * v for v in raw_vec))
+    unit_vec = [round(v / norm, 6) for v in raw_vec] if norm > 0.0 else [0.0] * len(LEXICON)
+    total = yang_count + yin_count
+    balance = round((yang_count - yin_count) / total, 6) if total > 0 else 0.0
+
+    if total >= 4 and balance >= 0.85 and "POLARITY_IMBALANCE_YANG" not in anomalies:
+        anomalies.append("POLARITY_IMBALANCE_YANG")
+    elif total >= 4 and balance <= -0.85 and "POLARITY_IMBALANCE_YIN" not in anomalies:
+        anomalies.append("POLARITY_IMBALANCE_YIN")
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 4)
+    return {
+        "lexicon_version": LEXICON_VERSION,
+        "lexicon_sha256": LEXICON_SHA256,
+        "steps": step_count,
+        "yang_count": yang_count,
+        "yin_count": yin_count,
+        "yin_yang_balance": balance,
+        "norm": round(norm, 6),
+        "vector": unit_vec,
+        "trajectory": trajectory,
+        "anomalies": anomalies,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def _read_text_input(path: str | None) -> str:
+    if path and path != "-":
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    return sys.stdin.read()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Sutra-CPR deterministic 24-glyph lexicon, codec, linter, and wave fingerprinter.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("lexicon", help="Print canonical 24-glyph lexicon JSON with sha256 digest")
+
+    pe = sub.add_parser("encode", help="Encode JSON record into cpr:1 wire format or cpr:1b compact token")
+    pe.add_argument("--input", "-i", default="-", help="Input JSON file (default: stdin)")
+    pe.add_argument("--compact", action="store_true", help="Emit cpr:1b base64url+zlib compact token")
+    pe.add_argument("--cose", action="store_true", help="Emit RFC 9943 / COSE_Sign1-aligned payload JSON")
+    pe.add_argument("--hmac-key", default="", help="Optional HMAC-SHA256 key (falls back to WM_CPR_HMAC_KEY env)")
+
+    pd = sub.add_parser("decode", help="Decode cpr:1 wire text or cpr:1b compact token to JSON")
+    pd.add_argument("--input", "-i", default="-", help="Input file (default: stdin)")
+    pd.add_argument("--hmac-key", default="", help="Optional HMAC-SHA256 key for compact verification")
+
+    pl = sub.add_parser("lint", help="Lint a 4-line cpr:1 Sutra-CPR wire message")
+    pl.add_argument("--input", "-i", default="-", help="Input file (default: stdin)")
+    pl.add_argument("--max-bytes", type=int, default=MAX_WIRE_BYTES, help=f"Max UTF-8 bytes (default: {MAX_WIRE_BYTES})")
+
+    pf = sub.add_parser("fingerprint", help="$0 vectorized wave fingerprinting across a sequence of Sutra-CPRs")
+    pf.add_argument("--input", "-i", default="-", help="JSON list, JSONL, or blank-line separated cpr:1 entries")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "lexicon":
+        print(json.dumps(lexicon_info(), indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "encode":
+        rec = json.loads(_read_text_input(args.input))
+        key = args.hmac_key or os.environ.get("WM_CPR_HMAC_KEY", "").strip() or None
+        if args.cose:
+            print(json.dumps(to_cose_payload(rec), indent=2, ensure_ascii=False))
+        elif args.compact:
+            print(encode_compact(rec, hmac_key=key))
+        else:
+            sys.stdout.write(encode_wire(rec))
+        return 0
+
+    if args.cmd == "decode":
+        raw = _read_text_input(args.input).strip()
+        key = args.hmac_key or os.environ.get("WM_CPR_HMAC_KEY", "").strip() or None
+        if raw.startswith(f"{COMPACT_SCHEMA}:"):
+            out = decode_compact(raw, hmac_key=key)
+        else:
+            out = decode_wire(raw)
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "lint":
+        raw = _read_text_input(args.input)
+        res = lint_wire(raw, max_bytes=args.max_bytes)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res["valid"] else 2
+
+    if args.cmd == "fingerprint":
+        raw = _read_text_input(args.input).strip()
+        if not raw:
+            items: list[Any] = []
+        elif raw.startswith("["):
+            items = json.loads(raw)
+        elif raw.startswith("{"):
+            items = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        else:
+            items = [blk.strip() for blk in re.split(r"\n\s*\n", raw) if blk.strip()]
+        print(json.dumps(fingerprint_sequence(items), indent=2, ensure_ascii=False))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

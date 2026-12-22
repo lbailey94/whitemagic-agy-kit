@@ -89,6 +89,7 @@ except Exception:
 SOFT_ROLLOVER_TOK = 140_000
 HARD_ROLLOVER_TOK = 170_000
 TURN0_MAX_TOKENS = 2_200
+ACTION_ENVELOPE_CAP = 4_000
 L1_PIN_LIMIT = 10
 SHADOW_DRAFT_MAX_AGE_S = 30.0
 
@@ -2648,6 +2649,202 @@ def _build_epoch_spine(
     return "\n".join(lines)
 
 
+_POLICY_PIN_KEYS: tuple[str, ...] = ("NO_CLAUDE", "ZERO_EA", "NO_GROK", "RED_LANE")
+_POLICY_PIN_RE = re.compile(r"\b(NO_CLAUDE|ZERO_EA|NO_GROK|RED_LANE)\s*=\s*([A-Za-z0-9_-]+)")
+_REPORT_PATH_RE = re.compile(
+    r"(?:file://)?((?:/|~/)[^\s`'\")\],;]+(?:report|summary|audit|review|plan|brief|receipt|deck|analysis|bench|findings|notes)[^\s`'\")\],;]*\.(?:md|json|jsonl|txt|html|pdf))",
+    re.IGNORECASE,
+)
+
+
+def _auto_extract_invariants(
+    tpath: Path | None,
+    prev_ent: dict[str, Any],
+    raw_md: str = "",
+    extra_text: str = "",
+    prev_crystal_path: Path | None = None,
+    max_reports: int = 4,
+) -> list[str]:
+    """Auto-inherit active policy pins and recent report paths when explicit invariants are empty."""
+    chunks: list[str] = []
+    if extra_text:
+        chunks.append(extra_text)
+    if raw_md:
+        chunks.append(raw_md[-16_384:])
+    if prev_crystal_path and prev_crystal_path.is_file():
+        try:
+            chunks.append(prev_crystal_path.read_text(encoding="utf-8", errors="replace")[-16_384:])
+        except OSError:
+            pass
+    if prev_ent:
+        try:
+            chunks.append(json.dumps(prev_ent.get("next_action") or ""))
+        except Exception:
+            pass
+    if tpath and tpath.is_file():
+        try:
+            sz = tpath.stat().st_size
+            with open(tpath, "rb") as fh:
+                if sz > 65_536:
+                    fh.seek(sz - 65_536)
+                    fh.readline()
+                chunks.append(fh.read().decode("utf-8", errors="replace"))
+        except OSError:
+            pass
+
+    blob = "\n".join(chunks)
+    extracted: list[str] = []
+    seen_policies: dict[str, str] = {}
+
+    for m in _POLICY_PIN_RE.finditer(blob):
+        pk = m.group(1).upper()
+        pv = m.group(2).strip()
+        if pv:
+            seen_policies[pk] = pv
+
+    for pk in _POLICY_PIN_KEYS:
+        if pk not in seen_policies:
+            ev = (os.environ.get(pk) or "").strip()
+            if ev:
+                seen_policies[pk] = ev
+
+    for pk in _POLICY_PIN_KEYS:
+        if pk in seen_policies:
+            extracted.append(f"immutable:{pk}={seen_policies[pk]}")
+
+    # Extract recently referenced report/artifact paths (most recent first, deduped)
+    seen_reports: list[str] = []
+    for m in reversed(list(_REPORT_PATH_RE.finditer(blob))):
+        rp = m.group(1).rstrip(".,:;)")
+        if rp and rp not in seen_reports:
+            seen_reports.append(rp)
+            if len(seen_reports) >= max(0, max_reports):
+                break
+    for idx, rp in enumerate(seen_reports, start=1):
+        extracted.append(f"versioned:REPORT_REF_{idx}={rp}")
+
+    return extracted
+
+
+def _find_jj_root(cwd: str | None = None) -> Path | None:
+    try:
+        target = (Path(cwd).expanduser() if (cwd and str(cwd).strip()) else Path.cwd()).resolve()
+        if not target.is_dir():
+            return None
+        for parent in (target, *target.parents):
+            if (parent / ".jj").is_dir():
+                return parent
+    except Exception:
+        return None
+    return None
+
+
+def _snapshot_jj_status(cwd: str | None = None, timeout_s: float = 2.0) -> dict[str, Any]:
+    """Fail-open colocated jj status snapshot returning jj_change_id and jj_op_id."""
+    jj_root = _find_jj_root(cwd)
+    if jj_root is None:
+        return {"available": False, "reason": "no_jj_dir"}
+    jj_bin = shutil.which("jj")
+    if not jj_bin:
+        return {"available": False, "reason": "jj_not_in_path", "jj_root": str(jj_root)}
+
+    info: dict[str, Any] = {
+        "available": True,
+        "ok": False,
+        "jj_root": str(jj_root),
+        "jj_change_id": None,
+        "jj_op_id": None,
+    }
+    try:
+        proc = subprocess.run(
+            [jj_bin, "status"],
+            cwd=str(jj_root),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        info["returncode"] = proc.returncode
+        out = (proc.stdout or "").strip()
+        if proc.returncode == 0:
+            info["ok"] = True
+            for ln in out.splitlines():
+                m_wc = re.search(r"Working copy\s+\(@\)\s*:\s*([a-zA-Z0-9]+)", ln)
+                if m_wc:
+                    info["jj_change_id"] = m_wc.group(1)
+                    continue
+                m_ch = re.search(r"\bchange[_ ]id\s*[:=]\s*([a-zA-Z0-9]+)", ln, re.IGNORECASE)
+                if m_ch and not info["jj_change_id"]:
+                    info["jj_change_id"] = m_ch.group(1)
+                m_op = re.search(r"\bop(?:eration)?[_ ]id\s*[:=]\s*([a-fA-F0-9]+)", ln, re.IGNORECASE)
+                if m_op and not info["jj_op_id"]:
+                    info["jj_op_id"] = m_op.group(1)
+            info["summary"] = _cap_utf8_bytes(" | ".join(l.strip() for l in out.splitlines()[:3] if l.strip()), 200)
+        else:
+            info["error"] = _cap_utf8_bytes((proc.stderr or out or "").strip(), 160)
+    except Exception as exc:
+        info["error"] = _cap_utf8_bytes(str(exc), 160)
+
+    if not info["jj_op_id"]:
+        try:
+            heads_dir = jj_root / ".jj" / "repo" / "op_heads" / "heads"
+            if heads_dir.is_dir():
+                entries = sorted(p.name for p in heads_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+                if entries:
+                    info["jj_op_id"] = entries[-1]
+        except OSError:
+            pass
+    return info
+
+
+def _verify_receipt_with_cpr_bridge(rec_path: Path, timeout_s: float = 3.0) -> dict[str, Any]:
+    """Fail-open post-pour verification hook calling `wm-cpr-bridge verify`."""
+    if not rec_path.is_file():
+        return {"available": False, "verdict": "SKIPPED", "reason": "receipt_missing"}
+    bridge_bin = _resolve_tool("WM_CPR_BRIDGE_BIN", "wm-cpr-bridge")
+    if not bridge_bin.is_file():
+        return {"available": False, "verdict": "UNAVAILABLE", "reason": "bridge_missing"}
+
+    cmd = (
+        [str(bridge_bin), "verify", str(rec_path)]
+        if os.access(bridge_bin, os.X_OK)
+        else [sys.executable, str(bridge_bin), "verify", str(rec_path)]
+    )
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    except Exception as exc:
+        return {"available": True, "ok": False, "verdict": "ERROR", "error": _cap_utf8_bytes(str(exc), 160)}
+
+    raw_out = (proc.stdout or "").strip()
+    vdata: dict[str, Any] = {}
+    if raw_out.startswith("{"):
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                vdata = parsed
+        except Exception:
+            vdata = {}
+
+    if vdata.get("verdict"):
+        verdict = str(vdata["verdict"]).upper()
+    elif vdata.get("valid") is True:
+        verdict = "VALID"
+    elif vdata.get("valid") is False:
+        verdict = "INVALID"
+    else:
+        verdict = "VALID" if proc.returncode == 0 else "ERROR"
+
+    return {
+        "available": True,
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "verdict": verdict,
+        "sig_status": str(vdata.get("sig_status") or ""),
+        "schema": str(vdata.get("schema") or ""),
+        "error": str(vdata.get("error") or ""),
+        "bridge_bin": str(bridge_bin),
+    }
+
+
 def _build_turn0_crystal(
     track: str,
     pool_seq: int,
@@ -2664,6 +2861,7 @@ def _build_turn0_crystal(
     stale_pin_warnings: list[dict[str, Any]] | None = None,
     auto_superseded_gates: list[dict[str, Any]] | None = None,
     unlanded_work: str | None = None,
+    jj_info: dict[str, Any] | None = None,
 ) -> str:
     """Layer A (Immutable Spine) + Layer B (Sliding Pool Delta). Zero volatile live-log tails in Turn-0!"""
     lines: list[str] = [
@@ -2677,6 +2875,13 @@ def _build_turn0_crystal(
     ]
     if unlanded_work:
         lines.append(_cap_utf8_bytes(f"- **UNLANDED_WORK:** {unlanded_work}", 250))
+    if jj_info and (jj_info.get("jj_change_id") or jj_info.get("jj_op_id")):
+        jj_parts: list[str] = []
+        if jj_info.get("jj_change_id"):
+            jj_parts.append(f"change=`{jj_info['jj_change_id']}`")
+        if jj_info.get("jj_op_id"):
+            jj_parts.append(f"op=`{str(jj_info['jj_op_id'])[:16]}`")
+        lines.append(f"- **JJ Snapshot:** {' · '.join(jj_parts)}")
     lines.append("")
 
     if auto_superseded_gates:
@@ -3261,10 +3466,28 @@ def do_pour(
         **prev_l2_pins,
         **_normalize_invariants(prev_ent.get("invariants"), default_pool=max(1, pool_seq - 1)),
     }
+    effective_pins = list(pins)
+    auto_inherited_invariants: list[str] = []
+    if not effective_pins and not prev_all_invariants:
+        raw_hint = synthetic_raw_md or ""
+        if not raw_hint and raw_file and Path(raw_file).is_file():
+            try:
+                raw_hint = Path(raw_file).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                raw_hint = ""
+        auto_inherited_invariants = _auto_extract_invariants(
+            tpath=tpath,
+            prev_ent=prev_ent,
+            raw_md=raw_hint,
+            extra_text=next_action,
+            prev_crystal_path=tdir / "LATEST_TURN0_CRYSTAL.md",
+        )
+        effective_pins = list(auto_inherited_invariants)
+
     all_invariants, superseded_ledger, pruned_keys = _merge_typed_invariants(
         prev_all_invariants,
         prev_ent.get("superseded_ledger"),
-        pins,
+        effective_pins,
         probes or [],
         pool_seq,
         demote_pins=demote_pins,
@@ -3325,8 +3548,9 @@ def do_pour(
         )
     else:
         full_next = raw_next
-    capped_next = _smart_cap(full_next, 1600)
+    capped_next = _smart_cap(full_next, ACTION_ENVELOPE_CAP)
     unlanded_work = _check_unlanded_work(cwd)
+    jj_info = _snapshot_jj_status(cwd)
 
     if not force and chain:
         try:
@@ -3495,6 +3719,7 @@ def do_pour(
             stale_pin_warnings=stale_pin_warnings,
             auto_superseded_gates=auto_superseded_gates,
             unlanded_work=unlanded_work,
+            jj_info=jj_info,
         )
         raw_handoff_md, ap_dict, superseded_ledger, pruned_items, delta_tokens_saved = _prune_unused_lessons(
             raw_handoff_md=raw_handoff_md,
@@ -3533,6 +3758,7 @@ def do_pour(
         stale_pin_warnings=stale_pin_warnings,
         auto_superseded_gates=auto_superseded_gates,
         unlanded_work=unlanded_work,
+        jj_info=jj_info,
     )
     crystal_path = tdir / f"pool_{pool_seq:03d}_turn0_crystal.md"
     crystal_path.write_text(crystal_md, encoding="utf-8")
@@ -3677,16 +3903,18 @@ def do_pour(
         "action_envelope_path": str(envelope_path),
         "reality_probes": probe_report,
         "unlanded_work": unlanded_work,
+        "jj_change_id": jj_info.get("jj_change_id"),
+        "jj_op_id": jj_info.get("jj_op_id"),
+        "jj_snapshot": jj_info if jj_info.get("available") else None,
+        "auto_inherited_invariants": auto_inherited_invariants,
         "fts_index_ms": fts_index_ms,
         "gen3_checkpoint_ok": gen3_ok,
         "cpr_verified_status": rust_cpr_info["verified_status"],
         "rust_cpr_verifier": rust_cpr_info,
+        "cpr_verify_verdict": None,
         "pour_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
-    with open(tdir / "chain.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry) + "\n")
-
-    if prune_unused or rec_path.is_file():
+    if prune_unused or rec_path.is_file() or jj_info.get("available"):
         rec_data: dict[str, Any] = {}
         if rec_path.is_file():
             try:
@@ -3706,7 +3934,27 @@ def do_pour(
             "cpr_verified_status": rust_cpr_info["verified_status"],
             "rust_cpr_verifier": rust_cpr_info,
         })
+        if jj_info.get("available"):
+            rec_data["jj_change_id"] = jj_info.get("jj_change_id")
+            rec_data["jj_op_id"] = jj_info.get("jj_op_id")
+            rec_data["jj_snapshot"] = jj_info
         rec_path.write_text(json.dumps(rec_data, indent=2) + "\n", encoding="utf-8")
+
+    if rec_path.is_file():
+        bridge_res = _verify_receipt_with_cpr_bridge(rec_path)
+        entry["cpr_verify_verdict"] = bridge_res.get("verdict")
+        entry["cpr_bridge_verify"] = bridge_res
+        try:
+            rec_data_post = json.loads(rec_path.read_text(encoding="utf-8"))
+            if isinstance(rec_data_post, dict):
+                rec_data_post["cpr_verify_verdict"] = bridge_res.get("verdict")
+                rec_data_post["cpr_bridge_verify"] = bridge_res
+                rec_path.write_text(json.dumps(rec_data_post, indent=2) + "\n", encoding="utf-8")
+        except Exception:
+            pass
+
+    with open(tdir / "chain.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
 
     # Best-effort live Gan Ying v2 `pour` resonance emit (skip inside temp/bench runs)
     if (

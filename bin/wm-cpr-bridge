@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -20,6 +22,40 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 MAX_POINTER_BYTES = 600
+MAX_SUTRA_WIRE_BYTES = 350
+_SUTRA_MOD = None
+
+
+def _load_sutra_cpr():
+    global _SUTRA_MOD
+    if _SUTRA_MOD is not None:
+        return _SUTRA_MOD
+    mod_path = Path(__file__).resolve().parent / "wm-sutra-cpr"
+    if not mod_path.is_file():
+        return None
+    loader = importlib.machinery.SourceFileLoader("wm_sutra_cpr", str(mod_path))
+    spec = importlib.util.spec_from_loader("wm_sutra_cpr", loader)
+    if spec is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    loader.exec_module(mod)
+    _SUTRA_MOD = mod
+    return mod
+
+
+def _extract_jj(rec: dict) -> dict[str, str]:
+    return {
+        "jj_change_id": str(rec.get("jj_change_id") or "").strip(),
+        "jj_op_id": str(rec.get("jj_op_id") or "").strip(),
+    }
+
+
+def _format_jj_tag(rec: dict) -> str:
+    jj = _extract_jj(rec)
+    if not (jj["jj_change_id"] or jj["jj_op_id"]):
+        return ""
+    return f"jj:{(jj['jj_change_id'] or '-')[:8]}@{(jj['jj_op_id'] or '-')[:8]}"
 
 
 def _handoff_cache_dir() -> Path:
@@ -73,8 +109,51 @@ def _verify_with_rust_cpr(receipt_path: Path) -> dict:
 def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
     if not receipt_path.is_file():
         return {"valid": False, "schema": "", "digest": "", "sig_status": "error", "error": f"Receipt not found: {receipt_path}", "receipt": {}}
+    raw_text = receipt_path.read_text(encoding="utf-8", errors="replace")
+    stripped = raw_text.strip()
+
+    # Direct Sutra-CPR wire (cpr:1) or compact (cpr:1b:) file support
+    if stripped.startswith("cpr:1 ") or stripped.startswith("cpr:1b:"):
+        sutra = _load_sutra_cpr()
+        if sutra is None:
+            return {"valid": False, "schema": "sutra-cpr/1.0", "digest": "", "sig_status": "error", "error": "wm-sutra-cpr module unavailable", "receipt": {}}
+        if stripped.startswith("cpr:1b:"):
+            signing_key = (os.environ.get("WM_CPR_HMAC_KEY") or os.environ.get("WM_CONFINEMENT_SIGNING_KEY") or "").strip() or None
+            try:
+                decoded = sutra.decode_compact(stripped, hmac_key=signing_key)
+            except Exception as e:
+                return {"valid": False, "schema": "sutra-cpr/1.0", "digest": "", "sig_status": "tampered" if "HMAC" in str(e) else "error", "error": str(e), "receipt": {}}
+            wire_text = sutra.encode_wire(decoded)
+            sig_status = decoded.get("sig_status", "unsigned")
+            digest = "sha256:" + hashlib.sha256(stripped.encode("utf-8")).hexdigest()
+        else:
+            lint = sutra.lint_wire(raw_text, max_bytes=MAX_POINTER_BYTES)
+            if not lint["valid"]:
+                return {"valid": False, "schema": "sutra-cpr/1.0", "digest": "", "sig_status": "error", "error": "; ".join(lint["errors"]), "warnings": lint["warnings"], "receipt": {}}
+            decoded = lint["parsed"]
+            wire_text = raw_text
+            sig_status = "lexicon-verified"
+            digest = "sha256:" + hashlib.sha256(wire_text.encode("utf-8")).hexdigest()
+        byte_size = len(wire_text.encode("utf-8"))
+        warnings = []
+        if byte_size > MAX_SUTRA_WIRE_BYTES:
+            warnings.append(f"EXCEEDS_SUTRA_350B_TARGET: {byte_size}B > {MAX_SUTRA_WIRE_BYTES}B")
+        decoded["schema"] = "sutra-cpr/1.0"
+        decoded["wire"] = wire_text
+        return {
+            "valid": True,
+            "schema": "sutra-cpr/1.0",
+            "digest": digest,
+            "sig_status": sig_status,
+            "byte_size": byte_size,
+            "warnings": warnings,
+            **_extract_jj(decoded),
+            "error": "",
+            "receipt": decoded,
+        }
+
     try:
-        rec = json.loads(receipt_path.read_text(encoding="utf-8"))
+        rec = json.loads(raw_text)
     except Exception as e:
         return {"valid": False, "schema": "", "digest": "", "sig_status": "error", "error": f"Invalid JSON: {e}", "receipt": {}}
 
@@ -84,8 +163,48 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
     schema = str(rec.get("schema") or "")
     if not schema and rec.get("spec") == "continuity-receipt/0.5" and isinstance(rec.get("receipts"), list):
         schema = "continuity-receipt/0.5"
-    if schema not in ("wm-receipt/1.2", "wm-confinement-receipt/1.1", "mandala-cpr-pointer/0.5", "continuity-receipt/0.5"):
+    if schema not in ("wm-receipt/1.2", "wm-confinement-receipt/1.1", "mandala-cpr-pointer/0.5", "continuity-receipt/0.5", "sutra-cpr/1.0"):
         return {"valid": False, "schema": schema, "digest": "", "sig_status": "error", "error": f"Unsupported schema: {schema!r}", "receipt": rec}
+
+    if schema == "sutra-cpr/1.0":
+        sutra = _load_sutra_cpr()
+        if sutra is None:
+            return {"valid": False, "schema": schema, "digest": "", "sig_status": "error", "error": "wm-sutra-cpr module unavailable", "receipt": rec}
+        lex_sha = str(rec.get("lexicon_sha256") or "")
+        if lex_sha and lex_sha != sutra.LEXICON_SHA256:
+            return {"valid": False, "schema": schema, "digest": "", "sig_status": "tampered", "error": f"lexicon_sha256 mismatch (expected {sutra.LEXICON_SHA256[:12]}, got {lex_sha[:12]})", "receipt": rec}
+        try:
+            wire_text = str(rec.get("wire") or sutra.encode_wire(rec))
+        except Exception as e:
+            return {"valid": False, "schema": schema, "digest": "", "sig_status": "error", "error": f"Invalid sutra-cpr record: {e}", "receipt": rec}
+        lint = sutra.lint_wire(wire_text, max_bytes=MAX_POINTER_BYTES)
+        if not lint["valid"]:
+            return {"valid": False, "schema": schema, "digest": "", "sig_status": "error", "error": "; ".join(lint["errors"]), "warnings": lint["warnings"], "receipt": rec}
+        canon = json.dumps({k: v for k, v in rec.items() if k not in ("hmac_sha256", "signature")}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        digest = "sha256:" + hashlib.sha256(canon).hexdigest()
+        hmac_raw = str(rec.get("hmac_sha256") or "")
+        sig_status = "unsigned"
+        if hmac_raw:
+            signing_key = (os.environ.get("WM_CPR_HMAC_KEY") or os.environ.get("WM_CONFINEMENT_SIGNING_KEY") or "").strip()
+            if signing_key:
+                expected_hex = hmac.new(signing_key.encode("utf-8"), canon, hashlib.sha256).hexdigest()
+                given_hex = hmac_raw.removeprefix("hmac-sha256:")
+                if not hmac.compare_digest(given_hex, expected_hex):
+                    return {"valid": False, "schema": schema, "digest": digest, "sig_status": "tampered", "error": "hmac_sha256 signature mismatch", "receipt": rec}
+                sig_status = "verified"
+            else:
+                sig_status = "present"
+        return {
+            "valid": True,
+            "schema": schema,
+            "digest": digest,
+            "sig_status": sig_status,
+            "byte_size": lint["byte_size"],
+            "warnings": lint["warnings"],
+            **_extract_jj(rec),
+            "error": "",
+            "receipt": rec,
+        }
 
     if schema == "mandala-cpr-pointer/0.5":
         digest = str(rec.get("bundle_sha256") or rec.get("stdout_hash") or "")
@@ -105,7 +224,7 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
                 sig_status = "verified"
             else:
                 sig_status = "present"
-        return {"valid": True, "schema": schema, "digest": digest, "sig_status": sig_status, "error": "", "receipt": rec}
+        return {"valid": True, "schema": schema, "digest": digest, "sig_status": sig_status, **_extract_jj(rec), "error": "", "receipt": rec}
 
     if schema == "continuity-receipt/0.5":
         receipts_list = rec.get("receipts")
@@ -114,7 +233,8 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
         canon = json.dumps(rec, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         digest = "sha256:" + hashlib.sha256(canon).hexdigest()
         rust_res = _verify_with_rust_cpr(receipt_path)
-        if rust_res.get("available"):
+        rust_avail = bool(rust_res.get("available"))
+        if rust_avail:
             verdict = str(rust_res.get("verdict") or "").upper()
             if verdict == "UNTRUSTED":
                 errs = rust_res.get("errors") or []
@@ -124,7 +244,9 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
                     "digest": digest,
                     "sig_status": "rust-untrusted",
                     "verified_status": "untrusted",
+                    "rust_verifier_available": True,
                     "rust_cpr_verify": rust_res,
+                    **_extract_jj(rec),
                     "error": f"Rust CPR verifier returned UNTRUSTED: {errs[:2]}",
                     "receipt": rec,
                 }
@@ -135,7 +257,9 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
                 "digest": digest,
                 "sig_status": sig_status,
                 "verified_status": sig_status,
+                "rust_verifier_available": True,
                 "rust_cpr_verify": rust_res,
+                **_extract_jj(rec),
                 "error": "",
                 "receipt": rec,
             }
@@ -145,7 +269,9 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
             "digest": digest,
             "sig_status": "ed25519-bundle",
             "verified_status": "fallback_python",
+            "rust_verifier_available": False,
             "rust_cpr_verify": rust_res,
+            **_extract_jj(rec),
             "error": "",
             "receipt": rec,
         }
@@ -198,7 +324,7 @@ def verify_receipt(receipt_path: Path, check_crystal_file: bool = True) -> dict:
     elif isinstance(sig, dict) and sig.get("alg"):
         sig_status = "present"
 
-    return {"valid": True, "schema": schema, "digest": digest, "sig_status": sig_status, "error": "", "receipt": rec}
+    return {"valid": True, "schema": schema, "digest": digest, "sig_status": sig_status, **_extract_jj(rec), "error": "", "receipt": rec}
 
 
 def translate_to_wm_receipt(rec: dict, res: dict) -> dict:
@@ -232,6 +358,7 @@ def translate_to_wm_receipt(rec: dict, res: dict) -> dict:
         "sandbox_class": sandbox_class,
         "profile_id": profile_id,
         "verdict": verdict,
+        **_extract_jj(rec),
         "conv_id": (task_id or slot_id or "mandala")[:16],
         "model": f"mandala:{sandbox_class or 'unknown'}",
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -240,6 +367,17 @@ def translate_to_wm_receipt(rec: dict, res: dict) -> dict:
 
 def format_pointer(rec: dict, sig_status: str) -> str:
     schema = str(rec.get("schema") or rec.get("spec") or "wm-receipt/1.2")
+    if schema == "sutra-cpr/1.0":
+        sutra = _load_sutra_cpr()
+        if sutra is not None:
+            out = str(rec.get("wire") or sutra.encode_wire(rec))
+            if not out.endswith("\n"):
+                out += "\n"
+            raw = out.encode("utf-8")
+            if len(raw) > MAX_POINTER_BYTES:
+                out = raw[: MAX_POINTER_BYTES - 1].decode("utf-8", errors="ignore") + "\n"
+            return out
+    jj_tag = _format_jj_tag(rec)
     if schema in ("mandala-cpr-pointer/0.5", "continuity-receipt/0.5"):
         digest = str(rec.get("bundle_sha256") or rec.get("stdout_hash") or rec.get("crystal_sha256") or "?")[:24]
         task_id = str(rec.get("task_id") or "?")[:18]
@@ -247,7 +385,7 @@ def format_pointer(rec: dict, sig_status: str) -> str:
         sclass = str(rec.get("sandbox_class") or "?")
         verdict = str(rec.get("verdict") or ("TRUSTED" if schema == "continuity-receipt/0.5" else "?"))
         lines = [
-            f"[CPR {schema} | {sclass} | digest={digest} | sig={sig_status}]",
+            f"[CPR {schema} | {sclass} | digest={digest} | sig={sig_status}]" + (f" [{jj_tag}]" if jj_tag else ""),
             f"- Task: `{task_id}` | slot=`{slot_id}` | verdict=`{verdict}`",
         ]
         out = "\n".join(lines) + "\n"
@@ -266,7 +404,7 @@ def format_pointer(rec: dict, sig_status: str) -> str:
     cpath = _redact_home(str(rec.get("crystal_path") or ""))
 
     lines = [
-        f"[CPR {schema} | {kind} | sha256={digest} | sig={sig_status}]",
+        f"[CPR {schema} | {kind} | sha256={digest} | sig={sig_status}]" + (f" [{jj_tag}]" if jj_tag else ""),
         f"- Session: `{conv}` (`{surf}`) | model=`{model}` | ctx=`{last_ctx:,}` | flips=`{flips}` | branch=`{branch}`",
         f"- Files ({len(edited)}): `{top_files}`",
         f"- Pointer: `wm-reset --conv {conv}`" + (f" (`{cpath}`)" if cpath else ""),

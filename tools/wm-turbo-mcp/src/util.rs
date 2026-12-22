@@ -5,6 +5,7 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -969,6 +970,18 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     });
 }
 
+fn kill_process_group(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    if pid > 0 && pid <= i32::MAX as u32 {
+        unsafe {
+            let _ = kill(-(pid as i32), SIGKILL);
+        }
+    }
+}
+
 pub fn exec_binary(
     bin: &str,
     args: &[String],
@@ -984,6 +997,9 @@ pub fn exec_binary(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Spawn into a dedicated process group so timeout kills the entire subtree
+    // (including grandchildren holding stdout/stderr pipes open).
+    cmd.process_group(0);
     if let Some(envs) = extra_env {
         for (k, v) in envs {
             cmd.env(k, v);
@@ -1027,6 +1043,7 @@ pub fn exec_binary(
             Ok(None) => {
                 if t0.elapsed() >= eff_timeout {
                     timed_out = true;
+                    kill_process_group(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
