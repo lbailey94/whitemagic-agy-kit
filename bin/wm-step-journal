@@ -1,0 +1,875 @@
+#!/usr/bin/env python3
+"""
+wm-step-journal — Zero-cluster, single-file SQLite WAL durable step journal.
+
+Stdlib Python 3 only. Provides:
+  - Single-file SQLite WAL storage with FULL synchronous durability & busy_timeout
+  - Run-id scoping with lifecycle tracking (RUNNING -> COMPLETED|FAILED|ABORTED)
+  - Idempotent step recording keyed by (run_id, step_key, idempotency_key)
+  - Cache replay on crash recovery (completed steps replay without re-execution)
+  - Append-only event log for crash forensics and auditability
+  - Deterministic JSON status, replay plans, and SHA-256-sealed exports
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+JOURNAL_SCHEMA_VERSION = "wm-step-journal/1.0"
+VALID_RUN_STATUSES = ("RUNNING", "COMPLETED", "FAILED", "ABORTED")
+VALID_STEP_STATUSES = ("RUNNING", "COMPLETED", "FAILED", "CACHED", "SKIPPED")
+DEFAULT_BUSY_TIMEOUT_MS = 5000
+MAX_CAPTURED_STREAM_BYTES = 16 * 1024
+
+
+def default_db_path() -> Path:
+    env_p = os.environ.get("WM_STEP_JOURNAL_DB", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    return Path.home() / ".local" / "share" / "whitemagic" / "step_journal.db"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _canon_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def _sha256_hex(data: str | bytes) -> str:
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    return hashlib.sha256(raw).hexdigest()
+
+
+def compute_input_hash(input_data: Any) -> str:
+    if input_data is None:
+        return _sha256_hex("null")
+    return _sha256_hex(_canon_json(input_data))
+
+
+def derive_idempotency_key(step_key: str, input_hash: str, explicit: str | None = None) -> str:
+    if explicit and str(explicit).strip():
+        return str(explicit).strip()
+    return f"{step_key}:{input_hash[:16]}"
+
+
+def _bound_text(text: str, max_bytes: int = MAX_CAPTURED_STREAM_BYTES) -> str:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    tail = encoded[-max_bytes:].decode("utf-8", errors="replace")
+    return f"[truncated {len(encoded) - max_bytes}B]\n{tail}"
+
+
+def _parse_json_maybe(raw: str | None) -> Any:
+    if raw is None or raw == "":
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
+def _row_to_step(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "run_id": row["run_id"],
+        "step_key": row["step_key"],
+        "idempotency_key": row["idempotency_key"],
+        "input_hash": row["input_hash"],
+        "status": row["status"],
+        "exit_code": row["exit_code"],
+        "output": _parse_json_maybe(row["output_json"]),
+        "output_sha256": row["output_sha256"],
+        "error": row["error"],
+        "attempt": row["attempt"],
+        "duration_ms": row["duration_ms"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+    }
+
+
+def _row_to_run(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "run_id": row["run_id"],
+        "label": row["label"],
+        "metadata": _parse_json_maybe(row["metadata_json"]) or {},
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "run_id": row["run_id"],
+        "step_key": row["step_key"],
+        "event_type": row["event_type"],
+        "payload": _parse_json_maybe(row["payload_json"]) or {},
+        "created_at": row["created_at"],
+    }
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'RUNNING',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    step_key TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    exit_code INTEGER,
+    output_json TEXT,
+    output_sha256 TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    attempt INTEGER NOT NULL DEFAULT 1,
+    duration_ms REAL NOT NULL DEFAULT 0.0,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    UNIQUE(run_id, step_key, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    step_key TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_steps_run_status ON steps(run_id, status);
+CREATE INDEX IF NOT EXISTS idx_steps_idemp ON steps(run_id, step_key, idempotency_key);
+CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
+"""
+
+
+class StepJournal:
+    """Single-file SQLite WAL durable step journal."""
+
+    def __init__(self, db_path: str | Path | None = None, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS):
+        self.db_path = Path(db_path).expanduser() if db_path is not None else default_db_path()
+        self.busy_timeout_ms = max(100, int(busy_timeout_ms))
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=self.busy_timeout_ms / 1000.0,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=FULL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute(f"PRAGMA busy_timeout={self.busy_timeout_ms};")
+        return conn
+
+    @contextmanager
+    def _tx(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            if immediate:
+                conn.execute("BEGIN IMMEDIATE;")
+            yield conn
+            if immediate and conn.in_transaction:
+                conn.execute("COMMIT;")
+        except Exception:
+            if immediate and conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    def init_schema(self) -> dict[str, Any]:
+        with self._tx(immediate=False) as conn:
+            conn.executescript(SCHEMA_SQL)
+            mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            sync = conn.execute("PRAGMA synchronous;").fetchone()[0]
+        return {
+            "schema_version": JOURNAL_SCHEMA_VERSION,
+            "db_path": str(self.db_path),
+            "journal_mode": str(mode).lower(),
+            "synchronous": int(sync),
+        }
+
+    def _ensure_run_locked(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        *,
+        label: str = "",
+        metadata: dict[str, Any] | None = None,
+        now: str | None = None,
+    ) -> bool:
+        ts = now or _utc_now()
+        row = conn.execute("SELECT run_id FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if row is not None:
+            return False
+        meta_json = _canon_json(metadata or {})
+        conn.execute(
+            "INSERT INTO runs (run_id, label, metadata_json, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'RUNNING', ?, ?)",
+            (run_id, label, meta_json, ts, ts),
+        )
+        conn.execute(
+            "INSERT INTO events (run_id, step_key, event_type, payload_json, created_at) "
+            "VALUES (?, '', 'RUN_OPEN', ?, ?)",
+            (run_id, _canon_json({"label": label, "metadata": metadata or {}}), ts),
+        )
+        return True
+
+    def _append_event(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        step_key: str,
+        event_type: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        now: str | None = None,
+    ) -> None:
+        ts = now or _utc_now()
+        conn.execute(
+            "INSERT INTO events (run_id, step_key, event_type, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (run_id, step_key, event_type, _canon_json(payload or {}), ts),
+        )
+
+    def open_run(
+        self,
+        run_id: str | None = None,
+        *,
+        label: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        rid = (run_id or f"run-{uuid.uuid4().hex[:12]}").strip()
+        if not rid:
+            raise ValueError("run_id must be non-empty")
+        now = _utc_now()
+        with self._tx(immediate=True) as conn:
+            created = self._ensure_run_locked(conn, rid, label=label, metadata=metadata, now=now)
+            if not created and (label or metadata):
+                existing = conn.execute("SELECT label, metadata_json FROM runs WHERE run_id = ?", (rid,)).fetchone()
+                new_label = label or existing["label"]
+                merged_meta = dict(_parse_json_maybe(existing["metadata_json"]) or {})
+                if metadata:
+                    merged_meta.update(metadata)
+                conn.execute(
+                    "UPDATE runs SET label = ?, metadata_json = ?, updated_at = ? WHERE run_id = ?",
+                    (new_label, _canon_json(merged_meta), now, rid),
+                )
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (rid,)).fetchone()
+        return {"created": created, "run": _row_to_run(row)}
+
+    def close_run(
+        self,
+        run_id: str,
+        *,
+        status: str = "COMPLETED",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        st = status.upper().strip()
+        if st not in VALID_RUN_STATUSES:
+            raise ValueError(f"Invalid run status: {status!r} (expected one of {VALID_RUN_STATUSES})")
+        now = _utc_now()
+        with self._tx(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown run_id: {run_id}")
+            merged_meta = dict(_parse_json_maybe(row["metadata_json"]) or {})
+            if metadata:
+                merged_meta.update(metadata)
+            conn.execute(
+                "UPDATE runs SET status = ?, metadata_json = ?, updated_at = ? WHERE run_id = ?",
+                (st, _canon_json(merged_meta), now, run_id),
+            )
+            self._append_event(conn, run_id, "", "RUN_CLOSE", {"status": st}, now=now)
+            updated = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return {"run": _row_to_run(updated)}
+
+    def lookup(
+        self,
+        run_id: str,
+        step_key: str,
+        *,
+        input_data: Any = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        in_hash = compute_input_hash(input_data)
+        idemp = derive_idempotency_key(step_key, in_hash, idempotency_key)
+        with self._tx(immediate=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM steps WHERE run_id = ? AND step_key = ? AND idempotency_key = ?",
+                (run_id, step_key, idemp),
+            ).fetchone()
+        if row is None:
+            return {"found": False, "cache_hit": False, "idempotency_key": idemp, "input_hash": in_hash, "step": None}
+        step = _row_to_step(row)
+        return {
+            "found": True,
+            "cache_hit": step["status"] in ("COMPLETED", "SKIPPED"),
+            "idempotency_key": idemp,
+            "input_hash": in_hash,
+            "step": step,
+        }
+
+    def begin_step(
+        self,
+        run_id: str,
+        step_key: str,
+        *,
+        input_data: Any = None,
+        idempotency_key: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Start a step durably, or replay a cached COMPLETED step on recovery."""
+        if not run_id or not step_key:
+            raise ValueError("run_id and step_key must be non-empty")
+        in_hash = compute_input_hash(input_data)
+        idemp = derive_idempotency_key(step_key, in_hash, idempotency_key)
+        now = _utc_now()
+        with self._tx(immediate=True) as conn:
+            self._ensure_run_locked(conn, run_id, now=now)
+            existing = conn.execute(
+                "SELECT * FROM steps WHERE run_id = ? AND step_key = ? AND idempotency_key = ?",
+                (run_id, step_key, idemp),
+            ).fetchone()
+            if existing is not None:
+                if existing["status"] in ("COMPLETED", "SKIPPED") and not force:
+                    self._append_event(
+                        conn,
+                        run_id,
+                        step_key,
+                        "CACHE_HIT",
+                        {"idempotency_key": idemp, "input_hash": in_hash, "attempt": existing["attempt"]},
+                        now=now,
+                    )
+                    return {"replayed": True, "cached": True, "step": _row_to_step(existing)}
+                new_attempt = int(existing["attempt"]) + 1
+                evt_type = "REPLAY_RESET" if existing["status"] == "RUNNING" else "STEP_START"
+                conn.execute(
+                    "UPDATE steps SET status = 'RUNNING', attempt = ?, started_at = ?, finished_at = NULL, "
+                    "error = '', exit_code = NULL WHERE id = ?",
+                    (new_attempt, now, existing["id"]),
+                )
+                conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+                self._append_event(
+                    conn,
+                    run_id,
+                    step_key,
+                    evt_type,
+                    {"idempotency_key": idemp, "input_hash": in_hash, "attempt": new_attempt, "prev_status": existing["status"]},
+                    now=now,
+                )
+                row = conn.execute("SELECT * FROM steps WHERE id = ?", (existing["id"],)).fetchone()
+                return {"replayed": False, "cached": False, "step": _row_to_step(row)}
+
+            conn.execute(
+                "INSERT INTO steps (run_id, step_key, idempotency_key, input_hash, status, attempt, started_at) "
+                "VALUES (?, ?, ?, ?, 'RUNNING', 1, ?)",
+                (run_id, step_key, idemp, in_hash, now),
+            )
+            conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+            self._append_event(
+                conn,
+                run_id,
+                step_key,
+                "STEP_START",
+                {"idempotency_key": idemp, "input_hash": in_hash, "attempt": 1},
+                now=now,
+            )
+            row = conn.execute(
+                "SELECT * FROM steps WHERE run_id = ? AND step_key = ? AND idempotency_key = ?",
+                (run_id, step_key, idemp),
+            ).fetchone()
+        return {"replayed": False, "cached": False, "step": _row_to_step(row)}
+
+    def record_step(
+        self,
+        run_id: str,
+        step_key: str,
+        *,
+        status: str,
+        input_data: Any = None,
+        idempotency_key: str | None = None,
+        output: Any = None,
+        exit_code: int | None = 0,
+        error: str = "",
+        duration_ms: float = 0.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Idempotently record a step outcome. Completed keys replay without mutation unless force=True."""
+        st = status.upper().strip()
+        if st not in VALID_STEP_STATUSES:
+            raise ValueError(f"Invalid step status: {status!r} (expected one of {VALID_STEP_STATUSES})")
+        if not run_id or not step_key:
+            raise ValueError("run_id and step_key must be non-empty")
+
+        in_hash = compute_input_hash(input_data)
+        idemp = derive_idempotency_key(step_key, in_hash, idempotency_key)
+        out_json = None if output is None else _canon_json(output)
+        out_sha = _sha256_hex(out_json) if out_json is not None else ""
+        now = _utc_now()
+        finished = None if st == "RUNNING" else now
+        err_text = _bound_text(str(error or ""), max_bytes=4096)
+
+        with self._tx(immediate=True) as conn:
+            self._ensure_run_locked(conn, run_id, now=now)
+            existing = conn.execute(
+                "SELECT * FROM steps WHERE run_id = ? AND step_key = ? AND idempotency_key = ?",
+                (run_id, step_key, idemp),
+            ).fetchone()
+
+            if existing is not None:
+                if existing["status"] in ("COMPLETED", "SKIPPED") and not force:
+                    self._append_event(
+                        conn,
+                        run_id,
+                        step_key,
+                        "CACHE_HIT",
+                        {"idempotency_key": idemp, "input_hash": in_hash, "attempt": existing["attempt"]},
+                        now=now,
+                    )
+                    return {"replayed": True, "cached": True, "step": _row_to_step(existing)}
+
+                if existing["status"] == "RUNNING":
+                    attempt = int(existing["attempt"])
+                    started_at = existing["started_at"]
+                    evt_type = "STEP_COMPLETE" if st in ("COMPLETED", "SKIPPED", "CACHED") else ("STEP_FAIL" if st == "FAILED" else "STEP_START")
+                else:
+                    attempt = int(existing["attempt"]) + 1
+                    started_at = now
+                    evt_type = "STEP_COMPLETE" if st in ("COMPLETED", "SKIPPED", "CACHED") else ("STEP_FAIL" if st == "FAILED" else "STEP_START")
+
+                conn.execute(
+                    "UPDATE steps SET input_hash = ?, status = ?, exit_code = ?, output_json = ?, output_sha256 = ?, "
+                    "error = ?, attempt = ?, duration_ms = ?, started_at = ?, finished_at = ? WHERE id = ?",
+                    (in_hash, st, exit_code, out_json, out_sha, err_text, attempt, float(duration_ms), started_at, finished, existing["id"]),
+                )
+                conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+                self._append_event(
+                    conn,
+                    run_id,
+                    step_key,
+                    evt_type,
+                    {"idempotency_key": idemp, "status": st, "exit_code": exit_code, "output_sha256": out_sha[:16], "attempt": attempt},
+                    now=now,
+                )
+                row = conn.execute("SELECT * FROM steps WHERE id = ?", (existing["id"],)).fetchone()
+                return {"replayed": False, "cached": False, "step": _row_to_step(row)}
+
+            conn.execute(
+                "INSERT INTO steps (run_id, step_key, idempotency_key, input_hash, status, exit_code, output_json, "
+                "output_sha256, error, attempt, duration_ms, started_at, finished_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                (run_id, step_key, idemp, in_hash, st, exit_code, out_json, out_sha, err_text, float(duration_ms), now, finished),
+            )
+            conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+            evt_type = "STEP_COMPLETE" if st in ("COMPLETED", "SKIPPED", "CACHED") else ("STEP_FAIL" if st == "FAILED" else "STEP_START")
+            self._append_event(
+                conn,
+                run_id,
+                step_key,
+                evt_type,
+                {"idempotency_key": idemp, "status": st, "exit_code": exit_code, "output_sha256": out_sha[:16], "attempt": 1},
+                now=now,
+            )
+            row = conn.execute(
+                "SELECT * FROM steps WHERE run_id = ? AND step_key = ? AND idempotency_key = ?",
+                (run_id, step_key, idemp),
+            ).fetchone()
+        return {"replayed": False, "cached": False, "step": _row_to_step(row)}
+
+    def run_command_step(
+        self,
+        run_id: str,
+        step_key: str,
+        argv: list[str],
+        *,
+        cwd: str | Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: int = 120,
+        idempotency_key: str | None = None,
+        input_extra: Any = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Durably execute a command (shell=False) with crash-recovery cache replay."""
+        if not argv:
+            raise ValueError("argv must be non-empty")
+        input_data = {"argv": list(argv), "cwd": str(cwd or ""), "extra": input_extra}
+        begun = self.begin_step(run_id, step_key, input_data=input_data, idempotency_key=idempotency_key, force=force)
+        if begun["cached"]:
+            return begun
+
+        t0 = time.perf_counter()
+        rc = 1
+        stdout_txt = ""
+        stderr_txt = ""
+        err_msg = ""
+        try:
+            proc = subprocess.run(
+                list(argv),
+                cwd=str(cwd) if cwd else None,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+                shell=False,
+            )
+            rc = proc.returncode
+            stdout_txt = _bound_text(proc.stdout or "")
+            stderr_txt = _bound_text(proc.stderr or "")
+            if rc != 0:
+                err_msg = f"exit_code={rc}"
+        except subprocess.TimeoutExpired as exc:
+            rc = 124
+            stdout_txt = _bound_text((exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+            stderr_txt = _bound_text((exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))
+            err_msg = f"timeout after {timeout_sec}s"
+        except OSError as exc:
+            rc = 127
+            err_msg = str(exc)
+
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        output_payload = {"argv": list(argv), "stdout": stdout_txt, "stderr": stderr_txt, "exit_code": rc}
+        return self.record_step(
+            run_id,
+            step_key,
+            status="COMPLETED" if rc == 0 else "FAILED",
+            input_data=input_data,
+            idempotency_key=idempotency_key,
+            output=output_payload,
+            exit_code=rc,
+            error=err_msg,
+            duration_ms=duration_ms,
+            force=force,
+        )
+
+    def recover_stale(self, run_id: str, *, reason: str = "crash_recovery") -> dict[str, Any]:
+        """Mark dangling RUNNING steps as FAILED so replay can safely retry them."""
+        now = _utc_now()
+        recovered: list[dict[str, Any]] = []
+        with self._tx(immediate=True) as conn:
+            rows = conn.execute(
+                "SELECT * FROM steps WHERE run_id = ? AND status = 'RUNNING' ORDER BY id",
+                (run_id,),
+            ).fetchall()
+            for row in rows:
+                conn.execute(
+                    "UPDATE steps SET status = 'FAILED', error = ?, finished_at = ? WHERE id = ?",
+                    (f"recovered:{reason}", now, row["id"]),
+                )
+                self._append_event(
+                    conn,
+                    run_id,
+                    row["step_key"],
+                    "REPLAY_RESET",
+                    {"idempotency_key": row["idempotency_key"], "reason": reason, "attempt": row["attempt"]},
+                    now=now,
+                )
+                updated = conn.execute("SELECT * FROM steps WHERE id = ?", (row["id"],)).fetchone()
+                recovered.append(_row_to_step(updated))
+            if rows:
+                conn.execute("UPDATE runs SET updated_at = ? WHERE run_id = ?", (now, run_id))
+        return {"run_id": run_id, "recovered_count": len(recovered), "steps": recovered}
+
+    def replay_plan(self, run_id: str) -> dict[str, Any]:
+        """Summarize which steps replay from cache vs require re-execution."""
+        with self._tx(immediate=False) as conn:
+            run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                raise KeyError(f"Unknown run_id: {run_id}")
+            rows = conn.execute("SELECT * FROM steps WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+        replayable = []
+        retry_needed = []
+        for row in rows:
+            entry = {
+                "step_key": row["step_key"],
+                "idempotency_key": row["idempotency_key"],
+                "status": row["status"],
+                "attempt": row["attempt"],
+                "output_sha256": row["output_sha256"],
+            }
+            if row["status"] in ("COMPLETED", "SKIPPED"):
+                replayable.append(entry)
+            else:
+                retry_needed.append(entry)
+        return {
+            "run_id": run_id,
+            "run_status": run_row["status"],
+            "replayable_steps": replayable,
+            "retry_needed_steps": retry_needed,
+            "all_replayable": len(rows) > 0 and len(retry_needed) == 0,
+        }
+
+    def status(self, run_id: str | None = None) -> dict[str, Any]:
+        """Return JSON status summary for one run or the entire journal."""
+        with self._tx(immediate=False) as conn:
+            journal_mode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+            if run_id:
+                run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+                if run_row is None:
+                    raise KeyError(f"Unknown run_id: {run_id}")
+                counts_rows = conn.execute(
+                    "SELECT status, COUNT(*) AS n FROM steps WHERE run_id = ? GROUP BY status",
+                    (run_id,),
+                ).fetchall()
+                cache_hits = conn.execute(
+                    "SELECT COUNT(*) AS n FROM events WHERE run_id = ? AND event_type = 'CACHE_HIT'",
+                    (run_id,),
+                ).fetchone()["n"]
+                total_events = conn.execute(
+                    "SELECT COUNT(*) AS n FROM events WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()["n"]
+                counts = {r["status"]: int(r["n"]) for r in counts_rows}
+                return {
+                    "schema_version": JOURNAL_SCHEMA_VERSION,
+                    "db_path": str(self.db_path),
+                    "journal_mode": journal_mode,
+                    "run": _row_to_run(run_row),
+                    "step_counts": counts,
+                    "total_steps": sum(counts.values()),
+                    "cache_hits": int(cache_hits),
+                    "event_count": int(total_events),
+                }
+
+            run_counts_rows = conn.execute("SELECT status, COUNT(*) AS n FROM runs GROUP BY status").fetchall()
+            step_counts_rows = conn.execute("SELECT status, COUNT(*) AS n FROM steps GROUP BY status").fetchall()
+            cache_hits = conn.execute("SELECT COUNT(*) AS n FROM events WHERE event_type = 'CACHE_HIT'").fetchone()["n"]
+            run_counts = {r["status"]: int(r["n"]) for r in run_counts_rows}
+            step_counts = {r["status"]: int(r["n"]) for r in step_counts_rows}
+            return {
+                "schema_version": JOURNAL_SCHEMA_VERSION,
+                "db_path": str(self.db_path),
+                "journal_mode": journal_mode,
+                "run_counts": run_counts,
+                "total_runs": sum(run_counts.values()),
+                "step_counts": step_counts,
+                "total_steps": sum(step_counts.values()),
+                "cache_hits": int(cache_hits),
+            }
+
+    def list_runs(self, *, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit), 500))
+        with self._tx(immediate=False) as conn:
+            if status:
+                st = status.upper().strip()
+                rows = conn.execute(
+                    "SELECT * FROM runs WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
+                    (st, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM runs ORDER BY updated_at DESC LIMIT ?",
+                    (lim,),
+                ).fetchall()
+        return [_row_to_run(r) for r in rows]
+
+    def export_run(self, run_id: str, *, include_events: bool = True) -> dict[str, Any]:
+        """Deterministic JSON export sealed with a SHA-256 digest."""
+        with self._tx(immediate=False) as conn:
+            run_row = conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            if run_row is None:
+                raise KeyError(f"Unknown run_id: {run_id}")
+            step_rows = conn.execute("SELECT * FROM steps WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+            event_rows = (
+                conn.execute("SELECT * FROM events WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+                if include_events
+                else []
+            )
+        payload = {
+            "schema_version": JOURNAL_SCHEMA_VERSION,
+            "run": _row_to_run(run_row),
+            "steps": [_row_to_step(r) for r in step_rows],
+            "events": [_row_to_event(r) for r in event_rows],
+        }
+        digest = _sha256_hex(_canon_json(payload))
+        payload["export_sha256"] = digest
+        return payload
+
+
+def _parse_json_arg(raw: str | None, *, default: Any = None) -> Any:
+    if raw is None or raw == "":
+        return default
+    return json.loads(raw)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="wm-step-journal",
+        description="Zero-cluster single-file SQLite WAL durable step journal.",
+    )
+    ap.add_argument("--db", default=None, help="Path to SQLite WAL journal file (default: $WM_STEP_JOURNAL_DB)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init", help="Initialize journal schema and verify WAL mode")
+
+    p_open = sub.add_parser("open", help="Open or ensure a run")
+    p_open.add_argument("--run-id", default=None)
+    p_open.add_argument("--label", default="")
+    p_open.add_argument("--meta", default=None, help="JSON object metadata")
+
+    p_close = sub.add_parser("close", help="Close a run with terminal status")
+    p_close.add_argument("--run-id", required=True)
+    p_close.add_argument("--status", default="COMPLETED", choices=VALID_RUN_STATUSES)
+    p_close.add_argument("--meta", default=None, help="JSON object metadata to merge")
+
+    p_begin = sub.add_parser("begin", help="Begin a step or replay cached COMPLETED result")
+    p_begin.add_argument("--run-id", required=True)
+    p_begin.add_argument("--step", required=True)
+    p_begin.add_argument("--input", default=None, help="JSON input payload")
+    p_begin.add_argument("--idemp-key", default=None)
+    p_begin.add_argument("--force", action="store_true")
+
+    p_rec = sub.add_parser("record", help="Idempotently record a step outcome")
+    p_rec.add_argument("--run-id", required=True)
+    p_rec.add_argument("--step", required=True)
+    p_rec.add_argument("--status", required=True, choices=VALID_STEP_STATUSES)
+    p_rec.add_argument("--input", default=None, help="JSON input payload")
+    p_rec.add_argument("--idemp-key", default=None)
+    p_rec.add_argument("--output", default=None, help="JSON output payload")
+    p_rec.add_argument("--exit-code", type=int, default=0)
+    p_rec.add_argument("--error", default="")
+    p_rec.add_argument("--duration-ms", type=float, default=0.0)
+    p_rec.add_argument("--force", action="store_true")
+
+    p_lk = sub.add_parser("lookup", help="Look up a step by (run_id, step, idempotency_key)")
+    p_lk.add_argument("--run-id", required=True)
+    p_lk.add_argument("--step", required=True)
+    p_lk.add_argument("--input", default=None)
+    p_lk.add_argument("--idemp-key", default=None)
+
+    p_exec = sub.add_parser("exec", help="Durably run a command with crash-recovery cache replay")
+    p_exec.add_argument("--run-id", required=True)
+    p_exec.add_argument("--step", required=True)
+    p_exec.add_argument("--cwd", default=None)
+    p_exec.add_argument("--timeout", type=int, default=120)
+    p_exec.add_argument("--idemp-key", default=None)
+    p_exec.add_argument("--force", action="store_true")
+    p_exec.add_argument("command", nargs=argparse.REMAINDER)
+
+    p_recv = sub.add_parser("recover", help="Mark dangling RUNNING steps as FAILED for retry")
+    p_recv.add_argument("--run-id", required=True)
+    p_recv.add_argument("--reason", default="crash_recovery")
+
+    p_plan = sub.add_parser("replay-plan", help="Show cache-replayable vs retry-needed steps")
+    p_plan.add_argument("--run-id", required=True)
+
+    p_st = sub.add_parser("status", help="Show JSON status summary")
+    p_st.add_argument("--run-id", default=None)
+
+    p_exp = sub.add_parser("export", help="Export run, steps, and events as sealed JSON")
+    p_exp.add_argument("--run-id", required=True)
+    p_exp.add_argument("--no-events", action="store_true")
+    p_exp.add_argument("--out", default=None)
+
+    p_runs = sub.add_parser("runs", help="List runs in journal")
+    p_runs.add_argument("--status", default=None, choices=VALID_RUN_STATUSES)
+    p_runs.add_argument("--limit", type=int, default=50)
+
+    args = ap.parse_args(argv)
+    journal = StepJournal(args.db)
+
+    try:
+        if args.cmd == "init":
+            out = journal.init_schema()
+        elif args.cmd == "open":
+            out = journal.open_run(args.run_id, label=args.label, metadata=_parse_json_arg(args.meta))
+        elif args.cmd == "close":
+            out = journal.close_run(args.run_id, status=args.status, metadata=_parse_json_arg(args.meta))
+        elif args.cmd == "begin":
+            out = journal.begin_step(
+                args.run_id,
+                args.step,
+                input_data=_parse_json_arg(args.input),
+                idempotency_key=args.idemp_key,
+                force=args.force,
+            )
+        elif args.cmd == "record":
+            out = journal.record_step(
+                args.run_id,
+                args.step,
+                status=args.status,
+                input_data=_parse_json_arg(args.input),
+                idempotency_key=args.idemp_key,
+                output=_parse_json_arg(args.output),
+                exit_code=args.exit_code,
+                error=args.error,
+                duration_ms=args.duration_ms,
+                force=args.force,
+            )
+        elif args.cmd == "lookup":
+            out = journal.lookup(
+                args.run_id,
+                args.step,
+                input_data=_parse_json_arg(args.input),
+                idempotency_key=args.idemp_key,
+            )
+        elif args.cmd == "exec":
+            cmd_list = list(args.command)
+            if cmd_list and cmd_list[0] == "--":
+                cmd_list = cmd_list[1:]
+            out = journal.run_command_step(
+                args.run_id,
+                args.step,
+                cmd_list,
+                cwd=args.cwd,
+                timeout_sec=args.timeout,
+                idempotency_key=args.idemp_key,
+                force=args.force,
+            )
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+            rc = out["step"].get("exit_code")
+            return 0 if (rc is None or int(rc) == 0) else int(rc)
+        elif args.cmd == "recover":
+            out = journal.recover_stale(args.run_id, reason=args.reason)
+        elif args.cmd == "replay-plan":
+            out = journal.replay_plan(args.run_id)
+        elif args.cmd == "status":
+            out = journal.status(args.run_id)
+        elif args.cmd == "export":
+            out = journal.export_run(args.run_id, include_events=not args.no_events)
+            if args.out:
+                out_p = Path(args.out).expanduser()
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        elif args.cmd == "runs":
+            out = {"runs": journal.list_runs(status=args.status, limit=args.limit)}
+        else:
+            return 1
+    except (KeyError, ValueError, json.JSONDecodeError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 2
+
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
