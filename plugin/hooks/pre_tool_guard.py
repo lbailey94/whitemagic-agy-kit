@@ -38,11 +38,36 @@ DESTRUCTIVE_PATTERN_SPECS = (
     (r"\bgcloud\s+projects\s+delete\b", "Destructive gcloud project deletion detected"),
     (r"\b(?:gsutil|gcloud\s+storage)\s+rm\b", "Cloud Storage deletion command detected"),
     (r"\bgit\s+push\s+(?:--force|-f)\b.*\b(?:main|master)\b", "Force-push to main/master branch detected"),
+    (r"\bjj\s+git\s+push\b[^\n;|&]*(?:--all\b|(?:--bookmark|-b)\s+(?:main|master)\b)", "jj git push to main/master or --all detected"),
     (
         r"\bmkfs\.[a-z0-9]+\b|\bdd\s+if=.*\bof=/dev/|\bdiskutil\s+(?:eraseDisk|eraseVolume|partitionDisk)\b",
         "Raw disk/block device formatting or overwrite detected",
     ),
 )
+
+RED_LANE_PUSH_PATTERN = r"(?:^|[;&|\n]\s*)(?:env\s+)?(?:jj\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*git\s+push|git\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*push)\b([^;&|\n]*)"
+_RED_LANE_PUSH_RE_CACHE = None
+
+
+def check_red_lane_push_cmd(cmd: str):
+    """Return a force_ask reason when RED_LANE=HOLD is active and a git/jj push is attempted."""
+    global _RED_LANE_PUSH_RE_CACHE
+    env_hold = os.environ.get("RED_LANE", "").strip().upper() == "HOLD"
+    inline_hold = "RED_LANE=HOLD" in cmd.upper()
+    if not (env_hold or inline_hold):
+        return None
+    if _RED_LANE_PUSH_RE_CACHE is None:
+        import re
+        _RED_LANE_PUSH_RE_CACHE = re.compile(RED_LANE_PUSH_PATTERN, re.IGNORECASE)
+    for m in _RED_LANE_PUSH_RE_CACHE.finditer(cmd):
+        tail = m.group(1) or ""
+        if "--dry-run" in tail.split():
+            continue
+        return (
+            "[RED_LANE=HOLD Guard] git/jj push blocked while RED_LANE=HOLD is active "
+            "(covers run_command and fast_run_checks). Confirm explicitly before proceeding."
+        )
+    return None
 
 _DESTRUCTIVE_CACHE = None
 _JJ_GIT_PUSH_RE_CACHE = None
@@ -597,8 +622,8 @@ NEON_ESCALATE_TOK = 135_000
 RED_CLIFF_TOK = 185_000
 HYDROGEN_CEILING_TOK = 170_000
 HYDROGEN_CEILING_REASON = (
-    "[Hydrogen 170k Ceiling] Non-Neon context is >=170k. Hand off via `wm-fleet immortal` "
-    "or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff."
+    "[Non-Neon 170k Ceiling] Context is >=170k (pour before >180s idle pauses at >=80k to keep cache warm). "
+    "Hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff."
 )
 RETRY_OFFLOAD_REASON = (
     "[Retry Offload Rail] Normalized command retry_count >= 2. Offload via `wm-fleet immortal` "
@@ -620,12 +645,13 @@ def _neon_burst_message(ctx_tok: int, escalated: bool = False) -> str:
     if escalated:
         return (
             f"[Lakshmi Neon Burst Guard - ESCALATE {k}k] gemini-4-neon* mid-turn >=135k: "
-            "stop solo multi-file edits now — offload remaining work to fresh Hydrogen/Grok workers "
-            "(`swarm`/`wm-fleet`/`wm-grok-fleet`) and seal via `wm-sangha-dispatch self-rollover` at the next clean boundary."
+            "stop solo multi-file edits now — offload remaining <20r work to fresh Helium workers "
+            "(`swarm(model='gemini-helium-medium')` / `gemini-helium-low` verifier; `xhigh` opt-in; never flip tier mid-pool) "
+            "and seal via `wm-sangha-dispatch self-rollover` before any >180s pause."
         )
     return (
         f"[Lakshmi Neon Burst Guard - {k}k] gemini-4-neon* mid-turn >=115k: "
-        "offload heavy multi-file work to fresh Hydrogen/Grok workers (`swarm`/`wm-fleet`/`wm-grok-fleet`) "
+        "offload heavy <20r work to fresh Helium workers (`swarm(model='gemini-helium-medium')` / `gemini-helium-low` verifier) "
         "or seal via `wm-sangha-dispatch self-rollover` at the next clean boundary."
     )
 
@@ -3385,8 +3411,9 @@ def _inspect_transcript_headless(
                         sender_parent_id = _extract_parent_sender_id(line)
                     saw_non_sessionstart_system = True
 
-    # If initial prompt was an agentapi rollover/sangha spawn, check later lines for genuine human Hub GUI follow-up.
-    if saw_headless_spawn_input and not saw_human_user_input:
+    # If initial prompt was an agentapi rollover/sangha spawn or non-SessionStart system message,
+    # check later lines for a genuine non-empty human Hub GUI follow-up / takeover turn.
+    if (saw_headless_spawn_input or saw_non_sessionstart_system) and not saw_human_user_input:
         try:
             with open(transcript_path, "rb") as fh:
                 for idx, raw in enumerate(fh):
@@ -3411,7 +3438,7 @@ def _inspect_transcript_headless(
                                 content_txt = str(o.get("content") or "")
                         except Exception:
                             pass
-                    if not _classify_text_markers(content_txt):
+                    if content_txt.strip() and not _classify_text_markers(content_txt):
                         saw_human_user_input = True
                         break
         except Exception:
@@ -3586,7 +3613,7 @@ def handle_swarm_and_subagent(tool_name, args, payload):
                         "decision": "force_ask",
                         "reason": (
                             "[Swarm Model Guard] Coordinator is on Neon and `model` is omitted — spawned worker would inherit Neon (~3.1x burn). "
-                            "Pass `model: \"gemini-4-hydrogen-high\"` (or `xhigh` for complex debugging), or confirm to spawn on Neon."
+                            "Pass `model: \"gemini-helium-medium\"` (<20r builders), `\"gemini-helium-low\"` (verifiers), or `\"gemini-helium-high\"` (<100k warm coordinator; `xhigh` opt-in; never flip tier mid-pool), or confirm to spawn on Neon."
                         ),
                     }
             if len(brief_txt) > 6000:
@@ -3643,9 +3670,9 @@ def handle_swarm_and_subagent(tool_name, args, payload):
                     "decision": "deny",
                     "reason": (
                         f"[Neon Subagent Lock] Parent is on Neon and `invoke_subagent({tname}, Model='inherit')` "
-                        "would silently spawn a Neon worker (~3.1x burn; `invoke_subagent` has no `hydrogen` Model enum). "
-                        "Use `swarm(action='add', model='gemini-4-hydrogen-high', workspace='share')` or `wm-fleet` / `wm-grok-fleet` "
-                        "instead (set WM_ALLOW_NEON_SUBAGENT=1 to override)."
+                        "would silently spawn a Neon worker (~3.1x burn; `invoke_subagent` has no `helium`/`hydrogen` Model enum). "
+                        "Use `swarm(action='add', model='gemini-helium-medium', workspace='share')` (<20r builder) or "
+                        "`model='gemini-helium-low'` (verifier; `xhigh` opt-in) instead (set WM_ALLOW_NEON_SUBAGENT=1 to override)."
                     ),
                 }
         if tname == "research" and m_arg in ("", "inherit"):
@@ -3905,6 +3932,10 @@ def handle_non_agy_pretool(host: str, event: str, payload: dict):
                 if pattern.search(cmd):
                     _emit_host_ask(host, f"[Data-Loss Guard] {reason}. Confirm explicitly before proceeding.")
                     return
+            rl_reason = check_red_lane_push_cmd(cmd)
+            if rl_reason:
+                _emit_host_ask(host, rl_reason)
+                return
             kekkai_reason = check_huginn_kekkai_socket(cmd)
             if kekkai_reason:
                 _emit_host_ask(host, kekkai_reason)
@@ -3941,6 +3972,10 @@ def handle_non_agy_pretool(host: str, event: str, payload: dict):
                 if pattern.search(cmd):
                     _emit_host_ask(host, f"[Data-Loss Guard] {reason}. Confirm explicitly before proceeding.")
                     return
+            rl_reason = check_red_lane_push_cmd(cmd)
+            if rl_reason:
+                _emit_host_ask(host, rl_reason)
+                return
             kekkai_reason = check_huginn_kekkai_socket(cmd)
             if kekkai_reason:
                 _emit_host_ask(host, kekkai_reason)
@@ -3962,6 +3997,10 @@ def handle_non_agy_pretool(host: str, event: str, payload: dict):
                     if pattern.search(cmd_line):
                         _emit_host_ask(host, f"[Data-Loss Guard] {reason}. Confirm explicitly before proceeding.")
                         return
+                rl_reason = check_red_lane_push_cmd(cmd_line)
+                if rl_reason:
+                    _emit_host_ask(host, rl_reason)
+                    return
                 kekkai_reason = check_huginn_kekkai_socket(cmd_line)
                 if kekkai_reason:
                     _emit_host_ask(host, kekkai_reason)
@@ -4304,6 +4343,10 @@ def main():
                         "reason": f"[Data-Loss Guard] {reason}. Confirm explicitly before proceeding.",
                     })
                     return
+            rl_reason = check_red_lane_push_cmd(cmd)
+            if rl_reason:
+                emit({"decision": "force_ask", "reason": rl_reason})
+                return
             sec_label = check_secret_preflight_cmd(cmd)
             if sec_label:
                 emit({
