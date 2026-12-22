@@ -2833,13 +2833,22 @@ def _verify_receipt_with_cpr_bridge(rec_path: Path, timeout_s: float = 3.0) -> d
     else:
         verdict = "VALID" if proc.returncode == 0 else "ERROR"
 
+    air_lint = vdata.get("air_lint") if isinstance(vdata.get("air_lint"), dict) else {}
+    pointer_bytes = vdata.get("pointer_bytes") if vdata.get("pointer_bytes") is not None else air_lint.get("byte_size")
+    air_lint_ok = bool(air_lint.get("valid", vdata.get("valid") is True))
+    if isinstance(pointer_bytes, int) and pointer_bytes > 600:
+        air_lint_ok = False
+
     return {
         "available": True,
-        "ok": proc.returncode == 0,
+        "ok": proc.returncode == 0 and air_lint_ok,
         "returncode": proc.returncode,
         "verdict": verdict,
         "sig_status": str(vdata.get("sig_status") or ""),
         "schema": str(vdata.get("schema") or ""),
+        "air_lint": air_lint,
+        "air_lint_ok": air_lint_ok,
+        "pointer_bytes": pointer_bytes,
         "error": str(vdata.get("error") or ""),
         "bridge_bin": str(bridge_bin),
     }
@@ -3426,6 +3435,105 @@ def _invariants_equivalent(a: dict[str, dict[str, Any]], b: dict[str, dict[str, 
     return True
 
 
+class CatuskotiGateBlockedError(RuntimeError):
+    """Raised when the Catuṣkoṭi epistemic gate blocks a pour (fail-closed, rc=2)."""
+
+    def __init__(self, message: str, report: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.report = report or {}
+
+
+def _load_step_journal_module():
+    """Dynamically load `~/.local/bin/wm-step-journal` (or sibling bin/wm-step-journal)."""
+    import importlib.machinery
+    import importlib.util
+
+    candidates: list[Path] = []
+    env_bin = os.environ.get("WM_STEP_JOURNAL_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+    candidates.append(Path(__file__).resolve().parent / "wm-step-journal")
+    candidates.append(Path.home() / ".local" / "bin" / "wm-step-journal")
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        mod_name = "wm_step_journal_waterfall"
+        if mod_name in sys.modules:
+            return sys.modules[mod_name]
+        loader = importlib.machinery.SourceFileLoader(mod_name, str(path))
+        spec = importlib.util.spec_from_loader(mod_name, loader)
+        if spec is None or spec.loader is None:
+            continue
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    return None
+
+
+def _resolve_step_journal_db(journal_db: str | Path | None = None, *, no_journal: bool = False) -> Path | None:
+    if no_journal or os.environ.get("WM_STEP_JOURNAL_DISABLE") == "1":
+        return None
+    if journal_db is not None:
+        p = Path(journal_db).expanduser()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+    env_db = os.environ.get("WM_STEP_JOURNAL_DB", "").strip()
+    if env_db:
+        p = Path(env_db).expanduser()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+    if str(WF_ROOT).startswith("/tmp"):
+        p = WF_ROOT / "step_journal.db"
+    else:
+        p = Path.home() / ".local" / "share" / "whitemagic" / "step_journal.db"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _run_catuskoti_gate(quads_path: str | Path | None = None, timeout_s: float = 10.0) -> dict[str, Any]:
+    """Invoke `wm_catuskoti_gate.py` fail-closed; raises CatuskotiGateBlockedError on K3/K0a/K0b or failure."""
+    candidates: list[Path] = []
+    env_gate = os.environ.get("WM_CATUSKOTI_GATE_BIN", "").strip()
+    if env_gate:
+        candidates.append(Path(env_gate).expanduser())
+    candidates.append(Path(__file__).resolve().parent / "wm_catuskoti_gate.py")
+    candidates.append(Path.home() / ".local" / "bin" / "wm_catuskoti_gate.py")
+
+    gate_bin = next((c for c in candidates if c.is_file()), None)
+    if gate_bin is None:
+        raise CatuskotiGateBlockedError("wm_catuskoti_gate.py not found (fail-closed)")
+
+    cmd = [sys.executable, str(gate_bin), "--summary-only", "--json"]
+    if quads_path is not None:
+        cmd.extend(["--quads", str(Path(quads_path).expanduser())])
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+    except Exception as exc:
+        raise CatuskotiGateBlockedError(f"wm_catuskoti_gate.py execution failed: {exc}") from exc
+
+    raw_out = (proc.stdout or "").strip()
+    try:
+        report = json.loads(raw_out) if raw_out.startswith("{") else {}
+    except json.JSONDecodeError as exc:
+        raise CatuskotiGateBlockedError(f"wm_catuskoti_gate.py returned invalid JSON (rc={proc.returncode})") from exc
+
+    if not isinstance(report, dict) or not report:
+        raise CatuskotiGateBlockedError(f"wm_catuskoti_gate.py returned empty payload (rc={proc.returncode})")
+
+    blocked = bool(report.get("blocked")) or (not bool(report.get("gate_pass"))) or proc.returncode != 0
+    if blocked:
+        counts = report.get("counts") or {}
+        raise CatuskotiGateBlockedError(
+            f"Catuṣkoṭi gate blocked pour (rc={proc.returncode}, K3={counts.get('K3', 0)}, "
+            f"K0a={counts.get('K0a', 0)}, K0b={counts.get('K0b', 0)})",
+            report=report,
+        )
+    return report
+
+
 def do_pour(
     track: str,
     conv_prefix: str | None,
@@ -3449,8 +3557,18 @@ def do_pour(
     force: bool = False,
     distill: bool = False,
     force_distill: bool = False,
+    catuskoti_gate: bool = False,
+    catuskoti_quads: str | Path | None = None,
+    journal_db: str | Path | None = None,
+    run_id: str | None = None,
+    no_journal: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
+    gate_enabled = bool(catuskoti_gate or catuskoti_quads is not None or os.environ.get("WM_CATUSKOTI_GATE") == "1")
+    catuskoti_report: dict[str, Any] | None = None
+    if gate_enabled:
+        catuskoti_report = _run_catuskoti_gate(quads_path=catuskoti_quads)
+
     tdir = _track_dir(track)
     chain = _load_chain(tdir)
     pool_seq = len(chain) + 1
@@ -3808,150 +3926,258 @@ def do_pour(
         docs_to_index.append(("superseded", str(tdir / "chain.jsonl"), _sha256_text(sup_txt), sup_txt))
     fts_index_ms = _index_pool_docs(track, pool_seq, docs_to_index, ts_utc)
 
-    # Optional on-disk reality probe pass (covers both L1 and L2 pins)
-    probe_report = run_reality_probes(all_invariants)
-
-    gen3_ok = False
-    if save_gen3 and WM3.is_file():
-        summary = (
-            f"Waterfall v2 Pool #{pool_seq} sealed for track={track} (sha={crystal_sha[:16]}, "
-            f"spine={epoch_spine_sha[:12]}, invariants={len(invariants)}, l2_pins={len(l2_invariants)}, "
-            f"anti_patterns={len(ap_dict)}, turn0_tok={turn0_tok}). Crystal: {crystal_path}"
+    # Step Journal (SQLite WAL durable recording & CACHED replay on recovery)
+    sj_mod = _load_step_journal_module()
+    sj_db_path = _resolve_step_journal_db(journal_db, no_journal=no_journal)
+    sj_run_id = run_id or f"pour:{track}:pool_{pool_seq}"
+    sj = None
+    sj_steps: dict[str, str] = {}
+    sj_replayed: list[str] = []
+    if sj_mod is not None and sj_db_path is not None:
+        sj = sj_mod.StepJournal(sj_db_path)
+        sj.open_run(
+            sj_run_id,
+            label=f"wm-waterfall:pour:{track}",
+            metadata={"track": track, "pool_seq": pool_seq, "conv_id": cid_str, "crystal_sha256": crystal_sha},
         )
-        rc3, _, _ = _run_cmd([
-            str(WM3), "--store", str(GEN3_STORE), "session", "checkpoint",
-            "--session-id", cid_str,
-            "--agent-id", "wm-waterfall-v2",
-            "--checkpoint-type", "handoff",
-            "--track", track,
-            "--summary", summary,
-            "--next-queue", capped_next or f"Resume from {latest_path}",
-        ], timeout_s=20)
-        gen3_ok = (rc3 == 0)
 
-    rust_cpr_info = {"available": False, "verified_status": "fallback_python"}
-    cpr_bin_env = os.environ.get("WM_CPR_VERIFY_BIN", "").strip()
-    cpr_bin = None
-    if cpr_bin_env:
-        cand = Path(cpr_bin_env).expanduser()
-        if cand.is_file() and os.access(cand, os.X_OK):
-            cpr_bin = str(cand)
-    else:
-        cpr_bin = shutil.which("continuity-receipt-verify-rs")
-        if not cpr_bin:
-            cand = Path.home() / ".local" / "bin" / "continuity-receipt-verify-rs"
+    try:
+        # Optional on-disk reality probe pass (covers both L1 and L2 pins)
+        probe_specs = {k: m.get("probe") for k, m in sorted(all_invariants.items()) if m.get("probe")}
+        probe_idemp = f"probes:{_sha256_text(json.dumps(probe_specs, sort_keys=True))[:16]}"
+        if sj is not None:
+            begun_p = sj.begin_step(sj_run_id, "reality_probes", input_data={"track": track, "probe_idemp": probe_idemp}, idempotency_key=probe_idemp)
+            if begun_p["cached"] and isinstance(begun_p["step"].get("output"), dict):
+                probe_report = dict(begun_p["step"]["output"])
+                sj_steps["reality_probes"] = "CACHED"
+                sj_replayed.append("reality_probes")
+            else:
+                probe_report = run_reality_probes(all_invariants)
+                sj.record_step(sj_run_id, "reality_probes", status="COMPLETED", input_data={"track": track, "probe_idemp": probe_idemp}, idempotency_key=probe_idemp, output=probe_report)
+                sj_steps["reality_probes"] = "COMPLETED"
+        else:
+            probe_report = run_reality_probes(all_invariants)
+
+        gen3_ok = False
+        if save_gen3 and WM3.is_file():
+            gen3_idemp = f"gen3:{crystal_sha[:16]}"
+            if sj is not None:
+                begun_g = sj.begin_step(sj_run_id, "gen3_checkpoint", input_data={"crystal_sha": crystal_sha}, idempotency_key=gen3_idemp)
+                if begun_g["cached"] and isinstance(begun_g["step"].get("output"), dict):
+                    gen3_ok = bool(begun_g["step"]["output"].get("gen3_ok"))
+                    sj_steps["gen3_checkpoint"] = "CACHED"
+                    sj_replayed.append("gen3_checkpoint")
+                else:
+                    summary = (
+                        f"Waterfall v2 Pool #{pool_seq} sealed for track={track} (sha={crystal_sha[:16]}, "
+                        f"spine={epoch_spine_sha[:12]}, invariants={len(invariants)}, l2_pins={len(l2_invariants)}, "
+                        f"anti_patterns={len(ap_dict)}, turn0_tok={turn0_tok}). Crystal: {crystal_path}"
+                    )
+                    rc3, _, _ = _run_cmd([
+                        str(WM3), "--store", str(GEN3_STORE), "session", "checkpoint",
+                        "--session-id", cid_str,
+                        "--agent-id", "wm-waterfall-v2",
+                        "--checkpoint-type", "handoff",
+                        "--track", track,
+                        "--summary", summary,
+                        "--next-queue", capped_next or f"Resume from {latest_path}",
+                    ], timeout_s=20)
+                    gen3_ok = (rc3 == 0)
+                    sj.record_step(sj_run_id, "gen3_checkpoint", status="COMPLETED", input_data={"crystal_sha": crystal_sha}, idempotency_key=gen3_idemp, output={"gen3_ok": gen3_ok})
+                    sj_steps["gen3_checkpoint"] = "COMPLETED"
+            else:
+                summary = (
+                    f"Waterfall v2 Pool #{pool_seq} sealed for track={track} (sha={crystal_sha[:16]}, "
+                    f"spine={epoch_spine_sha[:12]}, invariants={len(invariants)}, l2_pins={len(l2_invariants)}, "
+                    f"anti_patterns={len(ap_dict)}, turn0_tok={turn0_tok}). Crystal: {crystal_path}"
+                )
+                rc3, _, _ = _run_cmd([
+                    str(WM3), "--store", str(GEN3_STORE), "session", "checkpoint",
+                    "--session-id", cid_str,
+                    "--agent-id", "wm-waterfall-v2",
+                    "--checkpoint-type", "handoff",
+                    "--track", track,
+                    "--summary", summary,
+                    "--next-queue", capped_next or f"Resume from {latest_path}",
+                ], timeout_s=20)
+                gen3_ok = (rc3 == 0)
+
+        rust_cpr_info = {"available": False, "verified_status": "fallback_python"}
+        cpr_bin_env = os.environ.get("WM_CPR_VERIFY_BIN", "").strip()
+        cpr_bin = None
+        if cpr_bin_env:
+            cand = Path(cpr_bin_env).expanduser()
             if cand.is_file() and os.access(cand, os.X_OK):
                 cpr_bin = str(cand)
+        else:
+            cpr_bin = shutil.which("continuity-receipt-verify-rs")
+            if not cpr_bin:
+                cand = Path.home() / ".local" / "bin" / "continuity-receipt-verify-rs"
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    cpr_bin = str(cand)
 
-    if cpr_bin:
-        rust_cpr_info["available"] = True
-        rust_cpr_info["verified_status"] = "verified_sha256"
-        if rec_path.is_file():
-            try:
-                raw_rec = json.loads(rec_path.read_text(encoding="utf-8"))
-            except Exception:
-                raw_rec = {}
-            if isinstance(raw_rec, dict) and (raw_rec.get("spec") == "continuity-receipt/0.5" or raw_rec.get("schema") == "continuity-receipt/0.5"):
+        if cpr_bin:
+            rust_cpr_info["available"] = True
+            rust_cpr_info["verified_status"] = "verified_sha256"
+            if rec_path.is_file():
                 try:
-                    proc = subprocess.run([cpr_bin, str(rec_path)], capture_output=True, text=True, timeout=3)
-                    vdata = json.loads(proc.stdout or "{}") if (proc.stdout or "").strip().startswith("{") else {}
-                    verdict = str(vdata.get("verdict") or ("TRUSTED" if proc.returncode == 0 else "UNTRUSTED"))
-                    rust_cpr_info["verdict"] = verdict
-                    rust_cpr_info["verified_status"] = f"rust-{verdict.lower()}"
+                    raw_rec = json.loads(rec_path.read_text(encoding="utf-8"))
                 except Exception:
-                    rust_cpr_info["verified_status"] = "fallback_python"
+                    raw_rec = {}
+                spec_val = str(raw_rec.get("spec") or raw_rec.get("schema") or "") if isinstance(raw_rec, dict) else ""
+                if spec_val.startswith("continuity-receipt/"):
+                    try:
+                        proc = subprocess.run([cpr_bin, str(rec_path)], capture_output=True, text=True, timeout=3)
+                        vdata = json.loads(proc.stdout or "{}") if (proc.stdout or "").strip().startswith("{") else {}
+                        verdict = str(vdata.get("verdict") or ("TRUSTED" if proc.returncode == 0 else "UNTRUSTED"))
+                        rust_cpr_info["verdict"] = verdict
+                        rust_cpr_info["verified_status"] = f"rust-{verdict.lower()}"
+                    except Exception:
+                        rust_cpr_info["verified_status"] = "fallback_python"
 
-    merged_logs = live_logs if (live_logs is not None and len(live_logs) > 0) else list(prev_ent.get("live_logs") or [])
-    entry = {
-        "schema_version": "waterfall/3.0" if prune_unused else "waterfall/2.0",
-        "pool_seq": pool_seq,
-        "timestamp_utc": ts_utc,
-        "track": track,
-        "conv_id": cid_str,
-        "source_conv": cid,
-        "prev_pool_sha256": prev_sha,
-        "epoch_spine_sha256": epoch_spine_sha,
-        "epoch_spine_unchanged": spine_unchanged,
-        "epoch_spine_tokens": spine_tok,
-        "crystal_sha256": crystal_sha,
-        "crystal_path": str(crystal_path),
-        "raw_handoff_path": str(raw_md_path),
-        "est_source_tokens": src_tokens,
-        "turn0_tokens": turn0_tok,
-        "compression_ratio_x": round(src_tokens / max(1, turn0_tok), 2),
-        "invariants": invariants,
-        "l1_pin_count": len(invariants),
-        "l2_pin_count": len(l2_invariants),
-        "archived_pins_path": str(archived_pins_path) if l2_invariants else None,
-        "reused_shadow_draft": reused_shadow_draft,
-        "distiller_status": distiller_status,
-        "pruned_ephemerals": pruned_keys,
-        "prune_unused": prune_unused,
-        "stale_pin_warnings": stale_pin_warnings,
-        "auto_superseded_gates": auto_superseded_gates,
-        "superseded_next_actions": superseded_next_actions,
-        "demoted_pins": [d.split("=", 1)[0].strip() for d in (demote_pins or [])],
-        "pruned_items": pruned_items,
-        "pruned_count": len(pruned_items),
-        "tokens_saved": tokens_saved,
-        "delta_tokens_saved": delta_tokens_saved,
-        "turn0_tokens_saved": turn0_tokens_saved,
-        "superseded_ledger": superseded_ledger,
-        "anti_patterns": ap_dict,
-        "live_logs": merged_logs,
-        "next_action": capped_next,
-        "action_envelope_path": str(envelope_path),
-        "reality_probes": probe_report,
-        "unlanded_work": unlanded_work,
-        "jj_change_id": jj_info.get("jj_change_id"),
-        "jj_op_id": jj_info.get("jj_op_id"),
-        "jj_snapshot": jj_info if jj_info.get("available") else None,
-        "auto_inherited_invariants": auto_inherited_invariants,
-        "fts_index_ms": fts_index_ms,
-        "gen3_checkpoint_ok": gen3_ok,
-        "cpr_verified_status": rust_cpr_info["verified_status"],
-        "rust_cpr_verifier": rust_cpr_info,
-        "cpr_verify_verdict": None,
-        "pour_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-    }
-    if prune_unused or rec_path.is_file() or jj_info.get("available"):
-        rec_data: dict[str, Any] = {}
-        if rec_path.is_file():
-            try:
-                rec_data = json.loads(rec_path.read_text(encoding="utf-8"))
-            except Exception:
-                rec_data = {}
-        rec_data.update({
-            "waterfall_schema": entry["schema_version"],
-            "track": track,
+        merged_logs = live_logs if (live_logs is not None and len(live_logs) > 0) else list(prev_ent.get("live_logs") or [])
+        entry = {
+            "schema_version": "waterfall/3.0" if prune_unused else "waterfall/2.0",
             "pool_seq": pool_seq,
-            "crystal_sha256": crystal_sha,
+            "timestamp_utc": ts_utc,
+            "track": track,
+            "conv_id": cid_str,
+            "source_conv": cid,
+            "prev_pool_sha256": prev_sha,
             "epoch_spine_sha256": epoch_spine_sha,
+            "epoch_spine_unchanged": spine_unchanged,
+            "epoch_spine_tokens": spine_tok,
+            "crystal_sha256": crystal_sha,
+            "crystal_path": str(crystal_path),
+            "raw_handoff_path": str(raw_md_path),
+            "est_source_tokens": src_tokens,
+            "turn0_tokens": turn0_tok,
+            "compression_ratio_x": round(src_tokens / max(1, turn0_tok), 2),
+            "invariants": invariants,
+            "l1_pin_count": len(invariants),
+            "l2_pin_count": len(l2_invariants),
+            "archived_pins_path": str(archived_pins_path) if l2_invariants else None,
+            "reused_shadow_draft": reused_shadow_draft,
+            "distiller_status": distiller_status,
+            "pruned_ephemerals": pruned_keys,
             "prune_unused": prune_unused,
+            "stale_pin_warnings": stale_pin_warnings,
+            "auto_superseded_gates": auto_superseded_gates,
+            "superseded_next_actions": superseded_next_actions,
+            "demoted_pins": [d.split("=", 1)[0].strip() for d in (demote_pins or [])],
             "pruned_items": pruned_items,
             "pruned_count": len(pruned_items),
             "tokens_saved": tokens_saved,
+            "delta_tokens_saved": delta_tokens_saved,
+            "turn0_tokens_saved": turn0_tokens_saved,
+            "superseded_ledger": superseded_ledger,
+            "anti_patterns": ap_dict,
+            "live_logs": merged_logs,
+            "next_action": capped_next,
+            "action_envelope_path": str(envelope_path),
+            "reality_probes": probe_report,
+            "unlanded_work": unlanded_work,
+            "jj_change_id": jj_info.get("jj_change_id"),
+            "jj_op_id": jj_info.get("jj_op_id"),
+            "jj_snapshot": jj_info if jj_info.get("available") else None,
+            "auto_inherited_invariants": auto_inherited_invariants,
+            "fts_index_ms": fts_index_ms,
+            "gen3_checkpoint_ok": gen3_ok,
             "cpr_verified_status": rust_cpr_info["verified_status"],
             "rust_cpr_verifier": rust_cpr_info,
-        })
-        if jj_info.get("available"):
-            rec_data["jj_change_id"] = jj_info.get("jj_change_id")
-            rec_data["jj_op_id"] = jj_info.get("jj_op_id")
-            rec_data["jj_snapshot"] = jj_info
-        rec_path.write_text(json.dumps(rec_data, indent=2) + "\n", encoding="utf-8")
+            "cpr_verify_verdict": None,
+            "cpr_air_lint": None,
+            "pour_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        }
+        if prune_unused or rec_path.is_file() or jj_info.get("available"):
+            rec_data: dict[str, Any] = {}
+            if rec_path.is_file():
+                try:
+                    rec_data = json.loads(rec_path.read_text(encoding="utf-8"))
+                except Exception:
+                    rec_data = {}
+            if not rec_data.get("schema") and not rec_data.get("spec"):
+                rec_data["schema"] = "wm-receipt/1.2"
+            if not rec_data.get("crystal_sha256"):
+                rec_data["crystal_sha256"] = crystal_sha[:12]
+                rec_data["crystal_path"] = str(crystal_path)
+            rec_data.update({
+                "waterfall_schema": entry["schema_version"],
+                "track": track,
+                "pool_seq": pool_seq,
+                "waterfall_crystal_sha256": crystal_sha,
+                "waterfall_crystal_path": str(crystal_path),
+                "epoch_spine_sha256": epoch_spine_sha,
+                "prune_unused": prune_unused,
+                "pruned_items": pruned_items,
+                "pruned_count": len(pruned_items),
+                "tokens_saved": tokens_saved,
+                "cpr_verified_status": rust_cpr_info["verified_status"],
+                "rust_cpr_verifier": rust_cpr_info,
+            })
+            if jj_info.get("available"):
+                rec_data["jj_change_id"] = jj_info.get("jj_change_id")
+                rec_data["jj_op_id"] = jj_info.get("jj_op_id")
+                rec_data["jj_snapshot"] = jj_info
+            rec_path.write_text(json.dumps(rec_data, indent=2) + "\n", encoding="utf-8")
 
-    if rec_path.is_file():
-        bridge_res = _verify_receipt_with_cpr_bridge(rec_path)
-        entry["cpr_verify_verdict"] = bridge_res.get("verdict")
-        entry["cpr_bridge_verify"] = bridge_res
-        try:
-            rec_data_post = json.loads(rec_path.read_text(encoding="utf-8"))
-            if isinstance(rec_data_post, dict):
-                rec_data_post["cpr_verify_verdict"] = bridge_res.get("verdict")
-                rec_data_post["cpr_bridge_verify"] = bridge_res
-                rec_path.write_text(json.dumps(rec_data_post, indent=2) + "\n", encoding="utf-8")
-        except Exception:
-            pass
+        if rec_path.is_file():
+            cpr_idemp = f"cpr:{_sha256_text(rec_path.read_text(encoding='utf-8'))[:16]}"
+            if sj is not None:
+                begun_c = sj.begin_step(sj_run_id, "cpr_verify", input_data={"rec_path": str(rec_path)}, idempotency_key=cpr_idemp)
+                if begun_c["cached"] and isinstance(begun_c["step"].get("output"), dict):
+                    bridge_res = dict(begun_c["step"]["output"])
+                    sj_steps["cpr_verify"] = "CACHED"
+                    sj_replayed.append("cpr_verify")
+                else:
+                    bridge_res = _verify_receipt_with_cpr_bridge(rec_path)
+                    sj.record_step(sj_run_id, "cpr_verify", status="COMPLETED", input_data={"rec_path": str(rec_path)}, idempotency_key=cpr_idemp, output=bridge_res)
+                    sj_steps["cpr_verify"] = "COMPLETED"
+            else:
+                bridge_res = _verify_receipt_with_cpr_bridge(rec_path)
+            entry["cpr_verify_verdict"] = bridge_res.get("verdict")
+            entry["cpr_bridge_verify"] = bridge_res
+            entry["cpr_air_lint"] = bridge_res.get("air_lint") or {
+                "valid": bool(bridge_res.get("air_lint_ok")),
+                "byte_size": bridge_res.get("pointer_bytes"),
+                "max_bytes": 600,
+            }
+            try:
+                rec_data_post = json.loads(rec_path.read_text(encoding="utf-8"))
+                if isinstance(rec_data_post, dict):
+                    rec_data_post["cpr_verify_verdict"] = bridge_res.get("verdict")
+                    rec_data_post["cpr_bridge_verify"] = bridge_res
+                    rec_data_post["cpr_air_lint"] = entry["cpr_air_lint"]
+                    rec_path.write_text(json.dumps(rec_data_post, indent=2) + "\n", encoding="utf-8")
+            except Exception:
+                pass
+            if os.environ.get("WM_WATERFALL_STRICT_CPR") == "1" and (
+                not bridge_res.get("ok") or not bridge_res.get("air_lint_ok", True)
+            ):
+                raise RuntimeError(f"CPR verification/lint failed: {bridge_res.get('error') or bridge_res.get('verdict')}")
+
+        if catuskoti_report is not None:
+            entry["catuskoti_gate"] = catuskoti_report
+
+        if sj is not None:
+            seal_idemp = f"seal:{crystal_sha[:16]}"
+            begun_s = sj.begin_step(sj_run_id, "pool_seal", input_data={"pool_seq": pool_seq, "crystal_sha": crystal_sha}, idempotency_key=seal_idemp)
+            if begun_s["cached"]:
+                sj_steps["pool_seal"] = "CACHED"
+                sj_replayed.append("pool_seal")
+            else:
+                sj.record_step(sj_run_id, "pool_seal", status="COMPLETED", input_data={"pool_seq": pool_seq, "crystal_sha": crystal_sha}, idempotency_key=seal_idemp, output={"pool_seq": pool_seq, "crystal_sha256": crystal_sha})
+                sj_steps["pool_seal"] = "COMPLETED"
+            entry["step_journal"] = {
+                "db": str(sj_db_path),
+                "run_id": sj_run_id,
+                "steps": sj_steps,
+                "replayed_steps": sj_replayed,
+            }
+        else:
+            entry["step_journal"] = None
+    finally:
+        pass
 
     with open(tdir / "chain.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
@@ -3988,29 +4214,38 @@ def do_pour(
 
 
 def cmd_pour(args: argparse.Namespace) -> int:
-    entry = do_pour(
-        track=args.track,
-        conv_prefix=args.conv,
-        pins=args.pin or [],
-        probes=args.probe or [],
-        anti_patterns=args.anti_pattern or [],
-        live_logs=args.live_log or [],
-        next_action=args.next or "",
-        cwd=args.cwd,
-        save_gen3=not args.no_gen3,
-        include_siblings=not args.no_siblings,
-        auto_sim_failures=args.auto_sim_failures,
-        synthetic_src_tokens=args.src_tokens,
-        raw_file=args.raw_file,
-        prune_unused=args.prune_unused,
-        demote_pins=args.demote_pin or [],
-        stale_pin_check=not args.no_stale_pin_check,
-        matrix_path=args.matrix_path,
-        auto_supersede_gates=not args.no_auto_supersede_gates,
-        force=bool(args.force),
-        distill=bool(args.distill),
-        force_distill=bool(args.force_distill),
-    )
+    try:
+        entry = do_pour(
+            track=args.track,
+            conv_prefix=args.conv,
+            pins=args.pin or [],
+            probes=args.probe or [],
+            anti_patterns=args.anti_pattern or [],
+            live_logs=args.live_log or [],
+            next_action=args.next or "",
+            cwd=args.cwd,
+            save_gen3=not args.no_gen3,
+            include_siblings=not args.no_siblings,
+            auto_sim_failures=args.auto_sim_failures,
+            synthetic_src_tokens=args.src_tokens,
+            raw_file=args.raw_file,
+            prune_unused=args.prune_unused,
+            demote_pins=args.demote_pin or [],
+            stale_pin_check=not args.no_stale_pin_check,
+            matrix_path=args.matrix_path,
+            auto_supersede_gates=not args.no_auto_supersede_gates,
+            force=bool(args.force),
+            distill=bool(args.distill),
+            force_distill=bool(args.force_distill),
+            catuskoti_gate=bool(args.catuskoti_gate),
+            catuskoti_quads=args.catuskoti_quads,
+            journal_db=args.journal_db,
+            run_id=args.run_id,
+            no_journal=bool(args.no_journal),
+        )
+    except CatuskotiGateBlockedError as exc:
+        print(json.dumps({"ok": False, "blocked": True, "error": str(exc), "catuskoti_gate": exc.report}, indent=2), file=sys.stderr)
+        return 2
     print(json.dumps(entry, indent=2))
     return 0
 
@@ -4939,6 +5174,11 @@ def main() -> int:
     p_pr.add_argument("--force", action="store_true", help="Bypass 90s pour deduplication guard")
     p_pr.add_argument("--distill", action="store_true", help="Opt-in $0 local CPU distillation via wm_distiller")
     p_pr.add_argument("--force-distill", action="store_true", help="Bypass thermal guard for local CPU distillation")
+    p_pr.add_argument("--catuskoti-gate", action="store_true", help="Run wm_catuskoti_gate.py fail-closed K3/K0a/K0b pre-pour gate (also WM_CATUSKOTI_GATE=1)")
+    p_pr.add_argument("--catuskoti-quads", default=None, help="Optional epistemic quadruples JSON/JSONL path for --catuskoti-gate")
+    p_pr.add_argument("--journal-db", default=None, help="SQLite WAL step_journal.db path (default: $WM_STEP_JOURNAL_DB or ~/.local/share/whitemagic/step_journal.db)")
+    p_pr.add_argument("--run-id", default=None, help="Explicit step_journal run_id for deterministic CACHED replay on recovery")
+    p_pr.add_argument("--no-journal", action="store_true", help="Disable wm-step-journal WAL recording for this pour")
 
     p_fs = sub.add_parser("fold-span", help="Apply NOOA model-curated span folding over [start, end] pools (Waterfall v3)")
     p_fs.add_argument("--track", default="nextgen_models_valkyrie_m4")

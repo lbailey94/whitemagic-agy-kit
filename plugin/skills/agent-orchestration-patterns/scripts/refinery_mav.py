@@ -826,7 +826,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-files", type=int, default=50)
     ap.add_argument("--max-retries", type=int, default=3)
     ap.add_argument("--timeout", type=int, default=120)
-    ap.add_argument("--journal-db", default=None)
+    ap.add_argument("--journal-db", default=None, help="SQLite WAL journal path (default: $WM_STEP_JOURNAL_DB or ~/.local/share/whitemagic/step_journal.db)")
+    ap.add_argument("--no-journal", action="store_true", help="Disable SQLite WAL step journaling")
     ap.add_argument("--run-id", default=None)
     ap.add_argument("--prev-hash", default="00000000")
     ap.add_argument("--ref-path", default="refinery_mav.py")
@@ -838,6 +839,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--emit-workflow", default=None)
     ap.add_argument("--cpr-only", action="store_true")
     ns = ap.parse_args(argv)
+
+    if ns.no_journal:
+        resolved_journal_db: Path | None = None
+    elif ns.journal_db:
+        resolved_journal_db = Path(ns.journal_db).expanduser()
+    else:
+        resolved_journal_db = Path(
+            os.environ.get("WM_STEP_JOURNAL_DB")
+            or str(Path.home() / ".local" / "share" / "whitemagic" / "step_journal.db")
+        ).expanduser()
+    if resolved_journal_db is not None:
+        resolved_journal_db.parent.mkdir(parents=True, exist_ok=True)
 
     cfg = RefineryConfig(
         worktree=Path(ns.worktree),
@@ -854,7 +867,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_push=ns.allow_push,
         allow_ea=ns.allow_ea,
         allow_emails=tuple(ns.allow_email),
-        journal_db=Path(ns.journal_db) if ns.journal_db else None,
+        journal_db=resolved_journal_db,
         run_id=ns.run_id,
         prev_hash=ns.prev_hash,
         ref_path=ns.ref_path,
