@@ -1,0 +1,2061 @@
+#!/usr/bin/env python3
+"""Wedge A Headless 3-Lane Surprise-Gated Promoter, Clock-In Taint Wall & B2D Bridge.
+
+Pure Python stdlib (python3 -S -B compatible, <3ms evaluation fast-path).
+No RPG/FFX/KH UI bloat — pure headless systems security & epistemic primitives:
+  - GREEN: silent auto-exec (non-Red, in-scope, non_promotable==False, >=N clean runs
+    across >=2 distinct sessions with 0 recent faults, on_clock provenance, Catuskoti==K1,
+    s_score < 0.30, non-critical Lakshmi regime).
+  - AMBER: batched headless triage (once/promote_hint/deny) + Maker!=Checker exit-0
+    post-tool promotion into Beta(alpha, beta) & n_clean.
+  - RED: hard stop requiring signed attenuated MandalaPass (jti, scope_root,
+    allowed_operations, ttl_s, max_spend_usdc, replay ledger check) — never bypassable
+    by familiarity or --dangerously-skip-permissions.
+  - Clock-In Taint Wall: one-way quarantine of off_clock provenance on clock-in.
+  - B2D whitemagic-pay Unification: MandalaPass <-> x402 SpendGrant + wm.pcpe.v1 /
+    continuity-receipt bridge helpers.
+"""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+from typing import Any, Mapping
+from urllib.parse import urlsplit
+import uuid
+
+READ_CLEAN_THRESHOLD = 5
+MUTATING_CLEAN_THRESHOLD = 10
+MIN_DISTINCT_SESSIONS = 2
+GREEN_SURPRISE_MAX = 0.30
+MAX_PAYMENT_REQUIRED_B64_BYTES = 6656  # P6 6.5 KiB ceiling (< 8,192 B nginx/aiohttp limit)
+
+SUPPORTED_PCPE_ALGS = frozenset({-8, -19, -50})
+SUPPORTED_PAYMENT_PROTOCOLS = frozenset({"x402/v2", "mpp"})
+
+DEFAULT_EGRESS_ALLOWLIST = frozenset(
+    {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+        "mcp.whitemagic.dev",
+        "whitemagic.dev",
+        "www.whitemagic.dev",
+        "github.com",
+        "api.github.com",
+        "pypi.org",
+        "registry.npmjs.org",
+    }
+)
+
+SAFE_SCOPE_CLASSES = frozenset(
+    {"repo_workspace", "shared_workspace", "tmp_scratch", "lakshmi_state"}
+)
+
+SAFE_ENV_SUFFIXES = frozenset({"example", "sample", "template", "dist", "schema"})
+
+_SHELL_RUNNERS = frozenset({"bash", "sh", "zsh", "dash", "fish"})
+_INLINE_EVAL_RUNNERS = frozenset({"python", "python3", "node", "perl", "ruby"})
+_PRIV_ESCALATION_BINS = frozenset({"eval", "sudo", "su", "doas"})
+_NETWORK_BINS = frozenset({"curl", "wget", "ssh", "scp", "rsync", "gh", "nc", "ncat", "socat", "telnet", "ftp"})
+_MUTATING_BINS = frozenset({"rm", "mv", "cp", "mkdir", "touch", "tee", "sed", "chmod", "chown"})
+_MUTATING_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+        "Write",
+        "Edit",
+        "StrReplace",
+        "mcp_whitemagic-agy-kit_fast_apply_edits",
+        "mcp_agy-fast_fast_apply_edits",
+    }
+)
+_NETWORK_TOOLS = frozenset(
+    {
+        "search_web",
+        "webview_browser",
+        "mcp_firecrawl_firecrawl_scrape",
+        "mcp_firecrawl_firecrawl_map",
+        "mcp_firecrawl_firecrawl_crawl",
+    }
+)
+
+# Precompiled regexes (lazily initialized on first match)
+_RE_CACHE: dict[str, re.Pattern[str]] = {}
+# In-process mtime-keyed cache: {db_path_str: (mtime_ns, snapshot_dict)}
+_MEM_SNAPSHOT_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+
+
+def _rx(name: str, pattern: str, flags: int = 0) -> re.Pattern[str]:
+    pat = _RE_CACHE.get(name)
+    if pat is None:
+        pat = re.compile(pattern, flags)
+        _RE_CACHE[name] = pat
+    return pat
+
+
+def default_lakshmi_dir(lakshmi_dir: str | Path | None = None) -> Path:
+    if lakshmi_dir is not None:
+        return Path(lakshmi_dir).expanduser()
+    env = os.environ.get("WM_LAKSHMI_DIR", "").strip()
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".local" / "share" / "lakshmi"
+
+
+def pattern_db_path(lakshmi_dir: str | Path | None = None) -> Path:
+    if lakshmi_dir is None:
+        env_db = os.environ.get("WM_XP_PATTERN_DB", "").strip()
+        if env_db:
+            return Path(env_db).expanduser()
+    return default_lakshmi_dir(lakshmi_dir) / "pattern_ledger.db"
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _connect_rw(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db_path, timeout=2.0)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL;")
+    con.execute("PRAGMA synchronous=NORMAL;")
+    return con
+
+
+def ensure_ledger_schema(lakshmi_dir: str | Path | None = None) -> Path:
+    """Create pattern_ledger.db and Wedge A extension tables if missing."""
+    db_path = pattern_db_path(lakshmi_dir)
+    con = _connect_rw(db_path)
+    try:
+        con.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS patterns (
+                agent_id TEXT NOT NULL,
+                pattern_hash TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                exec_basename TEXT NOT NULL,
+                flag_shape TEXT NOT NULL,
+                scope_root_class TEXT NOT NULL,
+                mutates_disk INTEGER NOT NULL DEFAULT 0,
+                touches_network INTEGER NOT NULL DEFAULT 0,
+                payload_bucket TEXT NOT NULL,
+                alpha REAL NOT NULL DEFAULT 1.0,
+                beta REAL NOT NULL DEFAULT 2.0,
+                n_clean INTEGER NOT NULL DEFAULT 0,
+                d_sessions INTEGER NOT NULL DEFAULT 0,
+                non_promotable INTEGER NOT NULL DEFAULT 0,
+                last_session_id TEXT,
+                last_lane TEXT NOT NULL DEFAULT 'amber',
+                last_s_score REAL NOT NULL DEFAULT 0.5,
+                promoted_at TEXT,
+                updated_at TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (agent_id, pattern_hash)
+            );
+            CREATE TABLE IF NOT EXISTS shadow_observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                session_id TEXT,
+                pattern_hash TEXT NOT NULL,
+                tool_name TEXT NOT NULL,
+                exec_basename TEXT NOT NULL,
+                flag_shape TEXT NOT NULL,
+                scope_root_class TEXT NOT NULL,
+                mutates_disk INTEGER NOT NULL,
+                touches_network INTEGER NOT NULL,
+                payload_bucket TEXT NOT NULL,
+                non_promotable INTEGER NOT NULL,
+                s_score REAL NOT NULL,
+                lane TEXT NOT NULL,
+                triage_status TEXT NOT NULL DEFAULT 'pending',
+                preview TEXT
+            );
+            CREATE TABLE IF NOT EXISTS pattern_session_days (
+                agent_id TEXT NOT NULL,
+                pattern_hash TEXT NOT NULL,
+                session_date TEXT NOT NULL,
+                PRIMARY KEY (agent_id, pattern_hash, session_date)
+            );
+            CREATE TABLE IF NOT EXISTS posture_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                posture TEXT NOT NULL DEFAULT 'off_clock',
+                taint_wall_epoch INTEGER NOT NULL DEFAULT 1,
+                last_transition_at TEXT NOT NULL,
+                last_transition_ts REAL NOT NULL,
+                quarantined_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS pattern_provenance (
+                agent_id TEXT NOT NULL,
+                pattern_hash TEXT NOT NULL,
+                on_clock_n_clean INTEGER NOT NULL DEFAULT 0,
+                on_clock_d_sessions INTEGER NOT NULL DEFAULT 0,
+                off_clock_n_clean INTEGER NOT NULL DEFAULT 0,
+                tainted INTEGER NOT NULL DEFAULT 0,
+                quarantined_epoch INTEGER NOT NULL DEFAULT 0,
+                recent_faults INTEGER NOT NULL DEFAULT 0,
+                last_catuskoti TEXT NOT NULL DEFAULT 'K4',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (agent_id, pattern_hash)
+            );
+            CREATE TABLE IF NOT EXISTS pattern_sessions (
+                agent_id TEXT NOT NULL,
+                pattern_hash TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                posture TEXT NOT NULL,
+                clean_runs INTEGER NOT NULL DEFAULT 0,
+                first_seen_at TEXT NOT NULL,
+                PRIMARY KEY (agent_id, pattern_hash, session_id, posture)
+            );
+            CREATE TABLE IF NOT EXISTS amber_triage_queue (
+                triage_id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                pattern_hash TEXT NOT NULL,
+                posture TEXT NOT NULL,
+                catuskoti TEXT NOT NULL,
+                s_score REAL NOT NULL,
+                reasons_json TEXT NOT NULL,
+                preview TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                action TEXT,
+                checker_id TEXT,
+                taint_epoch INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                resolved_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS mandala_replay_ledger (
+                jti TEXT PRIMARY KEY,
+                pass_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                operation TEXT NOT NULL,
+                spend_usdc REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'consumed',
+                consumed_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS taint_quarantine_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                epoch INTEGER NOT NULL,
+                agent_id TEXT NOT NULL,
+                pattern_hash TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                quarantined_at TEXT NOT NULL
+            );
+            """
+        )
+        row = con.execute("SELECT 1 FROM posture_state WHERE id=1").fetchone()
+        if row is None:
+            now_iso = _now_iso()
+            con.execute(
+                "INSERT INTO posture_state (id, posture, taint_wall_epoch, last_transition_at, last_transition_ts, quarantined_count) VALUES (1, 'off_clock', 1, ?, ?, 0)",
+                (now_iso, time.time()),
+            )
+        con.commit()
+    finally:
+        con.close()
+    _MEM_SNAPSHOT_CACHE.pop(str(db_path), None)
+    return db_path
+
+
+def _invalidate_cache(db_path: Path) -> None:
+    _MEM_SNAPSHOT_CACHE.pop(str(db_path), None)
+
+
+def _load_snapshot_fast(lakshmi_dir: str | Path | None = None) -> dict[str, Any]:
+    """Load priors, provenance, posture, and active triage tickets with mtime cache (<0.1ms warm)."""
+    db_path = pattern_db_path(lakshmi_dir)
+    key = str(db_path)
+    try:
+        st = os.stat(db_path)
+        mtime_ns = st.st_mtime_ns
+    except OSError:
+        return {
+            "posture": "off_clock",
+            "taint_wall_epoch": 1,
+            "patterns": {},
+            "provenance": {},
+            "triage_tickets": {},
+        }
+
+    cached = _MEM_SNAPSHOT_CACHE.get(key)
+    if cached is not None and cached[0] == mtime_ns:
+        return cached[1]
+
+    snap: dict[str, Any] = {
+        "posture": "off_clock",
+        "taint_wall_epoch": 1,
+        "patterns": {},
+        "provenance": {},
+        "triage_tickets": {},
+    }
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.05)
+        try:
+            tables = {
+                r[0]
+                for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "posture_state" in tables:
+                prow = con.execute(
+                    "SELECT posture, taint_wall_epoch FROM posture_state WHERE id=1"
+                ).fetchone()
+                if prow:
+                    snap["posture"] = str(prow[0] or "off_clock")
+                    snap["taint_wall_epoch"] = int(prow[1] or 1)
+            if "patterns" in tables:
+                for row in con.execute(
+                    "SELECT agent_id, pattern_hash, alpha, beta, n_clean, d_sessions, non_promotable FROM patterns"
+                ):
+                    snap["patterns"][f"{row[0]}:{row[1]}"] = (
+                        float(row[2]),
+                        float(row[3]),
+                        int(row[4]),
+                        int(row[5]),
+                        bool(row[6]),
+                    )
+            if "pattern_provenance" in tables:
+                for row in con.execute(
+                    "SELECT agent_id, pattern_hash, on_clock_n_clean, on_clock_d_sessions, off_clock_n_clean, tainted, quarantined_epoch, recent_faults, last_catuskoti FROM pattern_provenance"
+                ):
+                    snap["provenance"][f"{row[0]}:{row[1]}"] = {
+                        "on_clock_n_clean": int(row[2]),
+                        "on_clock_d_sessions": int(row[3]),
+                        "off_clock_n_clean": int(row[4]),
+                        "tainted": bool(row[5]),
+                        "quarantined_epoch": int(row[6]),
+                        "recent_faults": int(row[7]),
+                        "last_catuskoti": str(row[8] or "K4"),
+                    }
+            if "amber_triage_queue" in tables:
+                for row in con.execute(
+                    "SELECT triage_id, agent_id, pattern_hash, action, taint_epoch FROM amber_triage_queue WHERE status IN ('approved_once', 'promote_hint') ORDER BY created_at ASC"
+                ):
+                    pk = f"{row[1]}:{row[2]}"
+                    if pk not in snap["triage_tickets"]:
+                        snap["triage_tickets"][pk] = {
+                            "triage_id": str(row[0]),
+                            "action": str(row[3]),
+                            "taint_epoch": int(row[4]),
+                        }
+        finally:
+            con.close()
+    except Exception:
+        pass
+    _MEM_SNAPSHOT_CACHE[key] = (mtime_ns, snap)
+    return snap
+
+
+# ---------------------------------------------------------------------------
+# Canonical Pattern Skeleton & Anti-Rubber-Stamp Classifier
+# ---------------------------------------------------------------------------
+
+def extract_commands(args: Mapping[str, Any]) -> list[str]:
+    cmds: list[str] = []
+    for key in ("CommandLine", "command", "verify"):
+        val = args.get(key)
+        if val:
+            cmds.append(str(val))
+    raw_cmds = args.get("commands")
+    if isinstance(raw_cmds, list):
+        for item in raw_cmds:
+            if isinstance(item, dict) and item.get("command"):
+                cmds.append(str(item["command"]))
+            elif isinstance(item, str):
+                cmds.append(item)
+    return cmds
+
+
+def _extract_target_paths(tool_name: str, args: Mapping[str, Any], payload: Mapping[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for k in ("Path", "path", "TargetFile", "file_path", "DirectoryPath"):
+        v = args.get(k)
+        if v:
+            paths.append(str(v))
+    for list_key in ("edits", "ReplacementChunks"):
+        items = args.get(list_key)
+        if isinstance(items, str):
+            try:
+                items = json.loads(items)
+            except Exception:
+                items = []
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, dict):
+                    for k in ("path", "Path", "file_path", "TargetFile"):
+                        if it.get(k):
+                            paths.append(str(it[k]))
+    if not paths:
+        cwd = args.get("cwd") or payload.get("cwd")
+        if cwd:
+            paths.append(str(cwd))
+    return paths
+
+
+def _classify_scope_root(target_path: str, cwd: str = "") -> str:
+    p = str(target_path or cwd or "")
+    if not p:
+        return "workspace_or_other"
+    low = p.lower()
+    if any(seg in low for seg in ("/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/")):
+        return "system_or_external"
+    if ".local/share/lakshmi" in p:
+        return "lakshmi_state"
+    if "SharedWorkspace" in p:
+        return "shared_workspace"
+    if "/repos/" in p or "Desktop/front burner/repos" in p:
+        return "repo_workspace"
+    if p.startswith("/tmp") or p.startswith("/var/tmp"):
+        return "tmp_scratch"
+    # Relative paths within an active repo/tmp/shared cwd inherit safe scope
+    if not os.path.isabs(p) and cwd:
+        return _classify_scope_root(cwd, "")
+    return "workspace_or_other"
+
+
+def canonical_skeleton(
+    tool_name: str,
+    args: Mapping[str, Any],
+    payload: Mapping[str, Any] | None = None,
+    cmds: list[str] | None = None,
+) -> dict[str, Any]:
+    """Build deterministic canonical skeleton + non_promotable flag (<0.2ms, zero I/O)."""
+    payload = payload or {}
+    cmds = extract_commands(args) if cmds is None else cmds
+
+    exec_basename = ""
+    flag_shape = ""
+    non_promotable = False
+    cmd_mutates = False
+    cmd_network = False
+
+    if cmds:
+        cmd0 = str(cmds[0] or "").strip()
+        lower0 = cmd0.lower()
+        if any(tok in lower0 for tok in ("| sh", "| bash", "| zsh", "|sh", "|bash", "|zsh")):
+            non_promotable = True
+        raw_toks = cmd0.split()
+        idx = 0
+        while idx < len(raw_toks) and (
+            ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-"))
+            or raw_toks[idx] in ("env", "command", "nice")
+        ):
+            idx += 1
+        if idx < len(raw_toks):
+            exec_basename = os.path.basename(raw_toks[idx])
+            rest = raw_toks[idx + 1 :]
+        else:
+            rest = []
+
+        subcmd = ""
+        flags: list[str] = []
+        subcmd_bins = ("git", "cargo", "docker", "jj", "npm", "pip", "pip3", "pytest", "systemctl", "wm", "agy")
+        for tok in rest:
+            if tok in ("&&", "||", ";", "|"):
+                break
+            if tok.startswith("-"):
+                flags.append(tok.split("=", 1)[0])
+            elif not subcmd and exec_basename in subcmd_bins and tok.replace("-", "").replace("_", "").isalnum():
+                subcmd = tok
+
+        if exec_basename in _SHELL_RUNNERS and any(f in ("-c", "-lc", "-ic") for f in flags):
+            non_promotable = True
+        elif exec_basename in _INLINE_EVAL_RUNNERS and any(f in ("-c", "-e") for f in flags):
+            non_promotable = True
+        elif exec_basename in _PRIV_ESCALATION_BINS:
+            non_promotable = True
+
+        uniq_flags = sorted(set(flags))[:12]
+        shape_parts = ([subcmd] if subcmd else []) + uniq_flags
+        flag_shape = " ".join(shape_parts)
+
+        if exec_basename in _MUTATING_BINS or ">" in cmd0:
+            cmd_mutates = True
+        elif exec_basename == "git" and subcmd in (
+            "commit", "checkout", "switch", "merge", "rebase", "cherry-pick", "worktree", "reset", "add",
+        ):
+            cmd_mutates = True
+
+        if exec_basename in _NETWORK_BINS:
+            cmd_network = True
+        elif exec_basename == "git" and subcmd in ("push", "pull", "fetch", "clone"):
+            cmd_network = True
+        elif exec_basename in ("npm", "pip", "pip3", "cargo") and subcmd in ("install", "add", "publish", "update"):
+            cmd_network = True
+    else:
+        flag_shape = ",".join(
+            sorted(str(k) for k in args.keys() if k not in ("Content", "content", "Replacement", "Target"))[:10]
+        )
+
+    cwd = str(args.get("cwd") or payload.get("cwd") or "")
+    paths = _extract_target_paths(tool_name, args, payload)
+    target_path = paths[0] if paths else cwd
+    scope_root_class = _classify_scope_root(target_path, cwd=cwd)
+
+    mutates_disk = cmd_mutates or (tool_name in _MUTATING_TOOLS) or tool_name.endswith("_apply_edits")
+    touches_network = cmd_network or (tool_name in _NETWORK_TOOLS)
+
+    payload_text = str(args.get("Content") or args.get("content") or args.get("Replacement") or (cmds[0] if cmds else "") or "")
+    plen = len(payload_text)
+    if plen == 0:
+        payload_bucket = "0"
+    elif plen < 1024:
+        payload_bucket = "small(<1KB)"
+    elif plen < 25600:
+        payload_bucket = "medium(<25KB)"
+    else:
+        payload_bucket = "large(>=25KB)"
+
+    canonical = [
+        tool_name,
+        exec_basename,
+        flag_shape,
+        scope_root_class,
+        bool(mutates_disk),
+        bool(touches_network),
+        payload_bucket,
+    ]
+    phash = hashlib.sha256(
+        json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "pattern_hash": phash,
+        "tool_name": tool_name,
+        "exec_basename": exec_basename,
+        "flag_shape": flag_shape,
+        "scope_root_class": scope_root_class,
+        "mutates_disk": bool(mutates_disk),
+        "touches_network": bool(touches_network),
+        "payload_bucket": payload_bucket,
+        "non_promotable": bool(non_promotable),
+        "target_path": target_path,
+        "preview": (cmds[0] if cmds else target_path)[:160],
+    }
+
+
+# ---------------------------------------------------------------------------
+# RED Boundary Denylist & Egress Classifier
+# ---------------------------------------------------------------------------
+
+def _allowed_egress_hosts() -> frozenset[str]:
+    raw = os.environ.get("WM_EGRESS_ALLOWLIST", "").strip()
+    if not raw:
+        return DEFAULT_EGRESS_ALLOWLIST
+    hosts = {"127.0.0.1", "localhost", "::1"}
+    for part in raw.split(","):
+        h = part.strip().lower()
+        if h:
+            hosts.add(h)
+    return frozenset(hosts)
+
+
+def _extract_hosts_from_text(text: str) -> list[str]:
+    hosts: list[str] = []
+    for m in _rx("url", r"https?://([^\s/'\"`<>:?#]+)", re.IGNORECASE).finditer(text):
+        hosts.append(m.group(1).lower())
+    return hosts
+
+
+def classify_red_boundary(
+    tool_name: str,
+    args: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    cmds: list[str],
+    skel: Mapping[str, Any],
+) -> tuple[bool, list[str], str]:
+    """Return (is_red, reason_codes, operation_key). Never bypassable by familiarity."""
+    reasons: list[str] = []
+    op_key = f"{tool_name}:{skel.get('exec_basename') or skel.get('flag_shape') or 'call'}"
+
+    paths = _extract_target_paths(tool_name, args, payload)
+    content_snippets = [
+        str(args.get(k) or "")[:1000]
+        for k in ("Content", "content", "Replacement", "ReplacementContent", "new_string")
+        if args.get(k)
+    ]
+
+    # 1. Guard / Hook / Systemd / Confinement tampering (paths or snippets or cmds)
+    tamper_re = _rx(
+        "tamper_path",
+        r"(?:\.ssh/|id_ed25519|id_rsa|id_ecdsa|\.aws/credentials|/etc/shadow|/etc/sudoers|pre_tool_guard\.py|lane_promoter\.py|post_tool_sim\.py|hooks\.json|systemd/.*\.service|landlock|seccomp)",
+        re.IGNORECASE,
+    )
+    tamper_content_re = _rx(
+        "tamper_content",
+        r"(?:WM_HUGINN_KEKKAI_OFF|WM_TRICAMERAL_AMBIENT_OFF|WM_SECRET_PREFLIGHT_OFF|WM_LANE_PROMOTER=0|NOPASSWD|\bchmod\s+777\b|\blandlock\b[^\n]*\b(?:disable|bypass)\b|\bseccomp\b[^\n]*\b(?:disable|bypass)\b)",
+        re.IGNORECASE,
+    )
+    env_re = _rx("env_file", r"^\.env(?:\.([A-Za-z0-9_.-]+))?$", re.IGNORECASE)
+
+    for p in paths:
+        base = os.path.basename(p.strip())
+        m_env = env_re.match(base)
+        if m_env and (m_env.group(1) or "").lower() not in SAFE_ENV_SUFFIXES:
+            reasons.append("red:secret_env_file")
+            op_key = f"fs:secret:{base}"
+        if tamper_re.search(p):
+            if any(s in p.lower() for s in (".ssh", "id_ed25519", "id_rsa", "id_ecdsa", ".aws/credentials", "/etc/shadow", "/etc/sudoers")):
+                reasons.append("red:secret_path")
+                op_key = f"fs:secret:{base}"
+            else:
+                reasons.append("red:guard_tamper_path")
+                op_key = f"guard:tamper:{base}"
+
+    for snip in content_snippets:
+        if tamper_content_re.search(snip):
+            reasons.append("red:guard_tamper_content")
+            op_key = "guard:tamper:content"
+
+    # 2. Inline secret literals
+    secret_re = _rx(
+        "inline_secret",
+        r"(?:-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----|(?<![A-Za-z0-9_])(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{24,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{18,}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16}|hf_[A-Za-z0-9]{20,}|xox[baprs]-[0-9A-Za-z-]{16,}))",
+    )
+
+    # 3. Destructive FS/SQL/Infra
+    destructive_re = _rx(
+        "destructive",
+        r"(?:(?:^|[;&|]\s*)rm\s+(?:-(?:[^\s]*r[^\s]*f|[^\s]*f[^\s]*r)[^\s]*|-[^\s]*r[^\s]*\s+-[^\s]*f[^\s]*|-[^\s]*f[^\s]*\s+-[^\s]*r[^\s]*)\s+(?:/\s*$|/\*|\~|\$HOME(?:\s|$)|/(?:home|Users)/[^/\s]+(?:\s|$))|\bdrop\s+(?:table|database|schema|view)\b|\btruncate\s+table\b|\bgcloud\s+projects\s+delete\b|\b(?:gsutil|gcloud\s+storage)\s+rm\b|\bgit\s+push\s+(?:--force|-f)\b.*\b(?:main|master)\b|\bmkfs\.[a-z0-9]+\b|\bdd\s+if=.*\bof=/dev/|\bdiskutil\s+(?:eraseDisk|eraseVolume|partitionDisk)\b|\bchmod\s+777\b|\biptables\s+-F\b)",
+        re.IGNORECASE,
+    )
+
+    # 4. RED_LANE=HOLD pushes
+    push_re = _rx(
+        "red_push",
+        r"(?:^|[;&|\n]\s*)(?:env\s+)?(?:jj\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*git\s+push|git\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*push)\b([^;&|\n]*)",
+        re.IGNORECASE,
+    )
+
+    # 5. x402 / financial / external comms
+    fin_comms_re = _rx(
+        "fin_comms",
+        r"(?:\bx402\b|\bwhitemagic[-_]pay\b|PAYMENT-SIGNATURE|\bSpendGrant\b|\beth_account\b|TransferWithAuthorization|\bsend_email\b|\bresend\b|\bsendmail\b|\bmailx\b|\bpost_tweet\b)",
+        re.IGNORECASE,
+    )
+
+    red_lane_hold = os.environ.get("RED_LANE", "").strip().upper() == "HOLD"
+    outbound_hold = os.environ.get("OUTBOUND_COMMS", "").strip().upper() == "HOLD"
+    allow_hosts = _allowed_egress_hosts()
+
+    cmd_env_re = _rx("cmd_env_file", r"(?:^|[\s/'\"=])\.env(?:\.([A-Za-z0-9_.-]+))?(?=$|[\s'\"`;|&])", re.IGNORECASE)
+
+    for cmd in cmds:
+        if red_lane_hold or "RED_LANE=HOLD" in cmd.upper():
+            for m in push_re.finditer(cmd):
+                if "--dry-run" not in (m.group(1) or "").split():
+                    reasons.append("red:red_lane_push")
+                    op_key = "git:push"
+        for m_cenv in cmd_env_re.finditer(cmd):
+            suf = (m_cenv.group(1) or "").lower()
+            if suf not in SAFE_ENV_SUFFIXES:
+                reasons.append("red:secret_env_file")
+                op_key = "fs:secret:.env"
+                break
+        if destructive_re.search(cmd):
+            reasons.append("red:destructive_cmd")
+            op_key = "cmd:destructive"
+        if tamper_re.search(cmd) or tamper_content_re.search(cmd):
+            reasons.append("red:guard_or_secret_cmd")
+            op_key = "cmd:tamper_or_secret"
+        if secret_re.search(cmd):
+            reasons.append("red:inline_secret")
+            op_key = "cmd:inline_secret"
+        if fin_comms_re.search(cmd):
+            reasons.append("red:financial_or_comms")
+            op_key = "x402:pay" if "x402" in cmd.lower() or "pay" in cmd.lower() else "comms:external"
+        if skel.get("touches_network"):
+            hosts = _extract_hosts_from_text(cmd)
+            if hosts:
+                bad = [h for h in hosts if h not in allow_hosts]
+                if bad:
+                    reasons.append(f"red:unallowlisted_egress:{bad[0]}")
+                    op_key = f"egress:{bad[0]}"
+            elif skel.get("exec_basename") in ("ssh", "scp", "rsync", "nc", "ncat", "socat", "telnet", "ftp"):
+                reasons.append("red:unallowlisted_network_bin")
+                op_key = f"egress:{skel.get('exec_basename')}"
+
+    # Check tool-level financial / external comms / URL args
+    tlow = tool_name.lower()
+    if any(k in tlow for k in ("x402", "payment", "resend", "send_email", "tweet", "slack_post", "discord")):
+        reasons.append("red:financial_or_comms_tool")
+        op_key = f"tool:{tool_name}"
+    if outbound_hold and any(k in tlow for k in ("email", "post_message_external", "webhook")):
+        reasons.append("red:outbound_comms_hold")
+        op_key = f"comms:{tool_name}"
+
+    url_arg = str(args.get("url") or args.get("Url") or args.get("origin") or "")
+    if url_arg:
+        for h in _extract_hosts_from_text(url_arg):
+            if h not in allow_hosts:
+                reasons.append(f"red:unallowlisted_egress:{h}")
+                op_key = f"egress:{h}"
+
+    # Deduplicate preserving order
+    uniq_reasons = list(dict.fromkeys(reasons))
+    return bool(uniq_reasons), uniq_reasons, op_key
+
+
+# ---------------------------------------------------------------------------
+# Catuskoti Epistemic Evaluator (K1 / K2 / K3 / K4 / K0a / K0b)
+# ---------------------------------------------------------------------------
+
+def evaluate_catuskoti(
+    tool_name: str,
+    args: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    skel: Mapping[str, Any],
+    *,
+    alpha: float,
+    beta: float,
+    n_clean: int,
+    on_clock_n_clean: int,
+    recent_faults: int,
+    tainted: bool,
+    posture: str,
+) -> tuple[str, str]:
+    """Deterministic Catuskoti corner check (<0.05ms).
+
+    Returns (corner, reason) in {K1, K2, K3, K4, K0a, K0b}.
+    """
+    # 1. Explicit upstream/Rust epistemic status or frame check
+    explicit = str(payload.get("catuskoti") or os.environ.get("WM_CATUSKOTI_STATUS") or "").strip()
+    if explicit in ("K1", "K2", "K3", "K4", "K0a", "K0b"):
+        return explicit, f"explicit_catuskoti:{explicit}"
+
+    if not tool_name or not isinstance(args, Mapping):
+        return "K0a", "frame_reject:missing_tool_or_args"
+    if "\x00" in str(skel.get("preview") or ""):
+        return "K0b", "frame_reject:null_byte_in_payload"
+
+    quad = payload.get("epistemic_quadruple")
+    if isinstance(quad, Mapping):
+        t_val = bool(quad.get("t", False))
+        f_val = bool(quad.get("f", False))
+        frame_err = str(quad.get("frame_error") or "")
+        if frame_err == "K0a":
+            return "K0a", "quadruple_frame_reject:K0a"
+        if frame_err == "K0b":
+            return "K0b", "quadruple_frame_reject:K0b"
+        if t_val and f_val:
+            return "K3", "quadruple_contradiction:K3"
+        if not t_val and not f_val:
+            return "K4", "quadruple_unknown:K4"
+        if not t_val and f_val:
+            return "K2", "quadruple_negated:K2"
+        return "K1", "quadruple_confirmed:K1"
+
+    # 2. Contradiction (K3): active recent faults alongside prior successes
+    if recent_faults > 0:
+        return "K3", "contradiction:recent_faults"
+    if n_clean >= 5 and beta > 2.5:
+        return "K3", "contradiction:elevated_fault_posterior"
+
+    # 3. Negated (K2): observed failures with zero clean executions
+    if n_clean == 0 and beta > 2.5:
+        return "K2", "negated:failing_unverified_pattern"
+
+    # 4. Unknown (K4): novel or off_clock-tainted provenance
+    if posture == "on_clock" and (tainted or on_clock_n_clean == 0):
+        return "K4", "unknown:unverified_on_clock_provenance"
+    if n_clean == 0:
+        return "K4", "unknown:novel_pattern"
+
+    # 5. Confirmed true (K1)
+    return "K1", "confirmed:clean_provenance"
+
+
+# ---------------------------------------------------------------------------
+# MandalaPass Signed Attenuated Capability Tokens & Replay Ledger
+# ---------------------------------------------------------------------------
+
+def _mandala_signing_key(lakshmi_dir: str | Path | None = None) -> bytes:
+    env_k = os.environ.get("WM_MANDALA_SIGNING_KEY", "").strip()
+    if env_k:
+        return env_k.encode("utf-8")
+    key_file = default_lakshmi_dir(lakshmi_dir) / ".mandala_signing_key"
+    if key_file.is_file():
+        return key_file.read_bytes().strip()
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    secret = os.urandom(32).hex().encode("utf-8")
+    fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, secret)
+    finally:
+        os.close(fd)
+    return secret
+
+
+def _canonical_pass_bytes(token: Mapping[str, Any]) -> bytes:
+    core = {k: v for k, v in token.items() if k not in ("signature", "sig")}
+    return json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def mint_mandala_pass(
+    *,
+    grantee_agent_id: str,
+    scope_root: str,
+    allowed_operations: list[str] | tuple[str, ...],
+    ttl_s: int = 300,
+    max_spend_usdc: float = 0.0,
+    net_allowlist: list[str] | tuple[str, ...] = (),
+    issuer_did: str = "did:key:lucas-operator",
+    parent_jti: str | None = None,
+    fork_depth: int = 0,
+    signing_key: bytes | str | None = None,
+    lakshmi_dir: str | Path | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Mint and HMAC-SHA256-sign a bounded, attenuated MandalaPass capability token."""
+    ops = [str(op).strip() for op in allowed_operations if str(op).strip()]
+    if not ops:
+        raise ValueError("ERR_EMPTY_ALLOWED_OPERATIONS")
+    if any("*" in op for op in ops):
+        raise ValueError("ERR_WILDCARD_OPERATION_FORBIDDEN")
+    if float(max_spend_usdc) < 0.0:
+        raise ValueError("ERR_NEGATIVE_SPEND_CAP")
+
+    ttl_clamped = max(1, min(3600, int(ttl_s)))
+    issued = float(now_ts if now_ts is not None else time.time())
+    expires = issued + ttl_clamped
+    norm_scope = os.path.realpath(os.path.expanduser(scope_root))
+
+    token: dict[str, Any] = {
+        "schema": "mandala-pass/1.0",
+        "pass_id": f"mp-{uuid.uuid4().hex[:12]}",
+        "jti": f"jti-{uuid.uuid4().hex}",
+        "issuer_did": issuer_did,
+        "grantee_agent_id": grantee_agent_id,
+        "scope_root": norm_scope,
+        "allowed_operations": ops,
+        "net_allowlist": [str(h).strip().lower() for h in net_allowlist if str(h).strip()],
+        "ttl_s": ttl_clamped,
+        "max_spend_usdc": round(float(max_spend_usdc), 6),
+        "issued_at": round(issued, 3),
+        "expires_at": round(expires, 3),
+        "parent_jti": parent_jti,
+        "fork_depth": int(fork_depth),
+        "sig_alg": "hmac-sha256",
+    }
+    key_bytes = (
+        signing_key.encode("utf-8")
+        if isinstance(signing_key, str)
+        else (signing_key if signing_key is not None else _mandala_signing_key(lakshmi_dir))
+    )
+    sig = hmac.new(key_bytes, _canonical_pass_bytes(token), hashlib.sha256).hexdigest()
+    token["signature"] = sig
+    return token
+
+
+def attenuate_mandala_pass(
+    parent_pass: Mapping[str, Any],
+    *,
+    grantee_agent_id: str | None = None,
+    scope_root: str | None = None,
+    allowed_operations: list[str] | tuple[str, ...] | None = None,
+    ttl_s: int | None = None,
+    max_spend_usdc: float | None = None,
+    net_allowlist: list[str] | tuple[str, ...] | None = None,
+    signing_key: bytes | str | None = None,
+    lakshmi_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Attenuate a parent MandalaPass into a strictly narrower child token."""
+    parent_ops = set(parent_pass.get("allowed_operations") or [])
+    child_ops = list(allowed_operations) if allowed_operations is not None else list(parent_ops)
+    if not set(child_ops).issubset(parent_ops):
+        raise ValueError("ERR_ATTENUATION_WIDENS_OPS")
+
+    parent_scope = os.path.realpath(str(parent_pass.get("scope_root") or "/nonexistent"))
+    child_scope = os.path.realpath(scope_root) if scope_root else parent_scope
+    if not (child_scope == parent_scope or child_scope.startswith(parent_scope.rstrip("/") + "/")):
+        raise ValueError("ERR_ATTENUATION_WIDENS_SCOPE")
+
+    parent_ttl = int(parent_pass.get("ttl_s") or 60)
+    child_ttl = min(parent_ttl, int(ttl_s)) if ttl_s is not None else parent_ttl
+
+    parent_spend = float(parent_pass.get("max_spend_usdc") or 0.0)
+    child_spend = min(parent_spend, float(max_spend_usdc)) if max_spend_usdc is not None else parent_spend
+    if child_spend > parent_spend:
+        raise ValueError("ERR_ATTENUATION_WIDENS_SPEND")
+
+    parent_net = set(parent_pass.get("net_allowlist") or [])
+    if net_allowlist is not None:
+        child_net = [str(h).strip().lower() for h in net_allowlist if str(h).strip()]
+        if parent_net and not set(child_net).issubset(parent_net):
+            raise ValueError("ERR_ATTENUATION_WIDENS_NET")
+    else:
+        child_net = list(parent_net)
+
+    return mint_mandala_pass(
+        grantee_agent_id=grantee_agent_id or str(parent_pass.get("grantee_agent_id") or ""),
+        scope_root=child_scope,
+        allowed_operations=child_ops,
+        ttl_s=child_ttl,
+        max_spend_usdc=child_spend,
+        net_allowlist=child_net,
+        issuer_did=str(parent_pass.get("issuer_did") or "did:key:lucas-operator"),
+        parent_jti=str(parent_pass.get("jti") or ""),
+        fork_depth=int(parent_pass.get("fork_depth") or 0) + 1,
+        signing_key=signing_key,
+        lakshmi_dir=lakshmi_dir,
+    )
+
+
+def _op_matches(allowed_op: str, requested_op: str) -> bool:
+    if "*" in allowed_op:
+        return False
+    if allowed_op == requested_op:
+        return True
+    if requested_op.startswith(allowed_op + ":"):
+        return True
+    return False
+
+
+def verify_mandala_pass(
+    token: Mapping[str, Any],
+    *,
+    operation: str,
+    target_path: str = "",
+    agent_id: str | None = None,
+    requested_spend_usdc: float = 0.0,
+    consume: bool = False,
+    signing_key: bytes | str | None = None,
+    lakshmi_dir: str | Path | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Verify signature, TTL, scope_root, allowed_operations, spend cap, and replay ledger."""
+    if not isinstance(token, Mapping):
+        return {"ok": False, "error": "ERR_MANDALA_INVALID_TOKEN"}
+
+    sig = str(token.get("signature") or "")
+    if not sig:
+        return {"ok": False, "error": "ERR_MANDALA_UNSIGNED"}
+
+    key_bytes = (
+        signing_key.encode("utf-8")
+        if isinstance(signing_key, str)
+        else (signing_key if signing_key is not None else _mandala_signing_key(lakshmi_dir))
+    )
+    expected_sig = hmac.new(key_bytes, _canonical_pass_bytes(token), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        return {"ok": False, "error": "ERR_MANDALA_BAD_SIGNATURE"}
+
+    ops = token.get("allowed_operations")
+    if not isinstance(ops, list) or not ops or any("*" in str(o) for o in ops):
+        return {"ok": False, "error": "ERR_MANDALA_WILDCARD_OR_EMPTY_OPS"}
+    if not any(_op_matches(str(o), operation) for o in ops):
+        return {"ok": False, "error": f"ERR_MANDALA_OP_DENIED:{operation}"}
+
+    if agent_id and str(token.get("grantee_agent_id") or "") != agent_id:
+        return {"ok": False, "error": "ERR_MANDALA_AGENT_MISMATCH"}
+
+    now_val = float(now_ts if now_ts is not None else time.time())
+    expires_at = float(token.get("expires_at") or 0.0)
+    if now_val > expires_at:
+        return {"ok": False, "error": "ERR_MANDALA_EXPIRED"}
+
+    scope_root = os.path.realpath(str(token.get("scope_root") or "/nonexistent"))
+    if target_path:
+        norm_target = os.path.realpath(os.path.expanduser(target_path))
+        if not (norm_target == scope_root or norm_target.startswith(scope_root.rstrip("/") + "/")):
+            return {"ok": False, "error": "ERR_MANDALA_SCOPE_VIOLATION"}
+
+    max_spend = float(token.get("max_spend_usdc") or 0.0)
+    if float(requested_spend_usdc) > max_spend + 1e-12:
+        return {"ok": False, "error": "ERR_MANDALA_SPEND_EXCEEDED"}
+
+    jti = str(token.get("jti") or "")
+    pass_id = str(token.get("pass_id") or "")
+    if not jti or not pass_id:
+        return {"ok": False, "error": "ERR_MANDALA_MISSING_JTI"}
+
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    con = _connect_rw(db_path)
+    try:
+        row = con.execute("SELECT status FROM mandala_replay_ledger WHERE jti=?", (jti,)).fetchone()
+        if row is not None:
+            status = str(row["status"])
+            err = "ERR_MANDALA_REVOKED" if status == "revoked" else "ERR_MANDALA_REPLAY"
+            return {"ok": False, "error": err}
+        if consume:
+            try:
+                con.execute(
+                    "INSERT INTO mandala_replay_ledger (jti, pass_id, agent_id, operation, spend_usdc, status, consumed_at) VALUES (?,?,?,?,?,?,?)",
+                    (jti, pass_id, str(token.get("grantee_agent_id") or ""), operation, float(requested_spend_usdc), "consumed", _now_iso()),
+                )
+                con.commit()
+            except sqlite3.IntegrityError:
+                return {"ok": False, "error": "ERR_MANDALA_REPLAY"}
+    finally:
+        con.close()
+    _invalidate_cache(db_path)
+    return {"ok": True, "jti": jti, "pass_id": pass_id, "consumed": bool(consume)}
+
+
+def revoke_mandala_jti(
+    jti: str,
+    *,
+    pass_id: str = "revoked",
+    agent_id: str = "system",
+    lakshmi_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    con = _connect_rw(db_path)
+    try:
+        con.execute(
+            """
+            INSERT INTO mandala_replay_ledger (jti, pass_id, agent_id, operation, spend_usdc, status, consumed_at)
+            VALUES (?, ?, ?, 'revoke', 0.0, 'revoked', ?)
+            ON CONFLICT(jti) DO UPDATE SET status='revoked', consumed_at=excluded.consumed_at
+            """,
+            (jti, pass_id, agent_id, _now_iso()),
+        )
+        con.commit()
+    finally:
+        con.close()
+    _invalidate_cache(db_path)
+    return {"ok": True, "jti": jti, "status": "revoked"}
+
+
+# ---------------------------------------------------------------------------
+# Clock-In Taint-Wall Boundary (off_clock <-> on_clock)
+# ---------------------------------------------------------------------------
+
+def get_posture_state(lakshmi_dir: str | Path | None = None) -> dict[str, Any]:
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    con = _connect_rw(db_path)
+    try:
+        row = con.execute("SELECT * FROM posture_state WHERE id=1").fetchone()
+        assert row is not None
+        return {
+            "posture": str(row["posture"]),
+            "taint_wall_epoch": int(row["taint_wall_epoch"]),
+            "last_transition_at": str(row["last_transition_at"]),
+            "quarantined_count": int(row["quarantined_count"]),
+        }
+    finally:
+        con.close()
+
+
+def clock_out(lakshmi_dir: str | Path | None = None) -> dict[str, Any]:
+    """Transition posture to off_clock; subsequent observations/runs are tagged tainted."""
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    now_iso = _now_iso()
+    con = _connect_rw(db_path)
+    try:
+        con.execute(
+            "UPDATE posture_state SET posture='off_clock', last_transition_at=?, last_transition_ts=? WHERE id=1",
+            (now_iso, time.time()),
+        )
+        con.commit()
+        row = con.execute("SELECT * FROM posture_state WHERE id=1").fetchone()
+        assert row is not None
+        res = {
+            "ok": True,
+            "posture": str(row["posture"]),
+            "taint_wall_epoch": int(row["taint_wall_epoch"]),
+            "last_transition_at": str(row["last_transition_at"]),
+        }
+    finally:
+        con.close()
+    _invalidate_cache(db_path)
+    return res
+
+
+def clock_in(lakshmi_dir: str | Path | None = None) -> dict[str, Any]:
+    """Transition posture to on_clock and enforce one-way taint wall over off_clock context."""
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    now_iso = _now_iso()
+    con = _connect_rw(db_path)
+    try:
+        row = con.execute("SELECT * FROM posture_state WHERE id=1").fetchone()
+        assert row is not None
+        new_epoch = int(row["taint_wall_epoch"]) + 1
+
+        # Quarantine any pattern with off_clock provenance lacking full on_clock provenance,
+        # and mark all tainted off_clock observations/triage items quarantined at the epoch boundary.
+        off_rows = con.execute(
+            "SELECT agent_id, pattern_hash, on_clock_n_clean, off_clock_n_clean, tainted FROM pattern_provenance WHERE tainted=1 OR off_clock_n_clean > 0"
+        ).fetchall()
+        q_count = 0
+        for r in off_rows:
+            con.execute(
+                "UPDATE pattern_provenance SET tainted=1, quarantined_epoch=?, updated_at=? WHERE agent_id=? AND pattern_hash=?",
+                (new_epoch, now_iso, r["agent_id"], r["pattern_hash"]),
+            )
+            con.execute(
+                "INSERT INTO taint_quarantine_log (epoch, agent_id, pattern_hash, reason, quarantined_at) VALUES (?,?,?,?,?)",
+                (new_epoch, r["agent_id"], r["pattern_hash"], "off_clock_to_on_clock_taint_wall", now_iso),
+            )
+            q_count += 1
+
+        cur_triage = con.execute(
+            "UPDATE amber_triage_queue SET status='quarantined', resolved_at=? WHERE posture='off_clock' AND status IN ('pending', 'approved_once', 'promote_hint')",
+            (now_iso,),
+        )
+        q_count += int(cur_triage.rowcount or 0)
+
+        con.execute(
+            "UPDATE posture_state SET posture='on_clock', taint_wall_epoch=?, last_transition_at=?, last_transition_ts=?, quarantined_count=? WHERE id=1",
+            (new_epoch, now_iso, time.time(), q_count),
+        )
+        con.commit()
+    finally:
+        con.close()
+    _invalidate_cache(db_path)
+    return {
+        "ok": True,
+        "posture": "on_clock",
+        "taint_wall_epoch": new_epoch,
+        "quarantined_count": q_count,
+        "last_transition_at": now_iso,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Beta-Binomial Surprise Score & 3-Lane Core Evaluator (<3ms)
+# ---------------------------------------------------------------------------
+
+def compute_surprise_score(
+    *,
+    alpha: float,
+    beta: float,
+    n_clean: int,
+    touches_network: bool,
+    payload_bucket: str,
+) -> float:
+    alpha_f = max(0.01, float(alpha))
+    beta_f = max(0.01, float(beta))
+    total_ab = alpha_f + beta_f
+    p_fault = beta_f / total_ab
+    std_beta = math.sqrt((alpha_f * beta_f) / ((total_ab * total_ab) * (total_ab + 1.0)))
+    s_bayes = min(1.0, p_fault + 0.5 * std_beta)
+    if n_clean >= 100:
+        s_freq = 0.05
+    elif n_clean >= 5:
+        s_freq = 0.15
+    elif n_clean >= 1:
+        s_freq = 0.45
+    else:
+        s_freq = 0.85
+    s_boundary = 0.75 if (touches_network and n_clean == 0) or payload_bucket == "large(>=25KB)" else 0.0
+    return round(min(1.0, max(s_boundary, 0.45 * s_freq + 0.55 * s_bayes)), 4)
+
+
+def _resolve_posture(snap: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
+    env_p = os.environ.get("WM_LAKSHMI_POSTURE", "").strip().lower()
+    db_p = str(snap.get("posture") or "off_clock").lower()
+    pay_p = str(payload.get("posture") or "").strip().lower()
+    # Strictest posture wins: on_clock cannot be downgraded via env unless explicitly clocked out
+    if pay_p in ("on_clock", "off_clock"):
+        return pay_p
+    if env_p == "on_clock" or db_p == "on_clock":
+        return "on_clock"
+    return "off_clock"
+
+
+def _resolve_regime(payload: Mapping[str, Any]) -> str:
+    env_r = os.environ.get("WM_LAKSHMI_REGIME", "").strip().lower()
+    if env_r:
+        return env_r
+    return str(payload.get("lakshmi_regime") or "optimal").strip().lower()
+
+
+def evaluate_tool_call(
+    tool_name: str,
+    args: Mapping[str, Any],
+    payload: Mapping[str, Any] | None = None,
+    cmds: list[str] | None = None,
+    *,
+    lakshmi_dir: str | Path | None = None,
+    mandala_pass: Mapping[str, Any] | None = None,
+    consume_pass: bool = False,
+    queue_amber: bool = False,
+) -> dict[str, Any]:
+    """Evaluate a tool call into GREEN / AMBER / RED with <3ms p95 fast-path."""
+    payload = payload or {}
+    cmds = extract_commands(args) if cmds is None else cmds
+    skel = canonical_skeleton(tool_name, args, payload, cmds)
+    agent_id = str(payload.get("agentId") or os.environ.get("WM_AGENT_ID") or "hydrogen-builder")
+    session_id = str(payload.get("conversationId") or payload.get("session_id") or "default")[:32]
+
+    snap = _load_snapshot_fast(lakshmi_dir)
+    posture = _resolve_posture(snap, payload)
+    regime = _resolve_regime(payload)
+    taint_epoch = int(snap.get("taint_wall_epoch") or 1)
+
+    # 1. RED Lane Check (never bypassable by familiarity or --dangerously-skip-permissions)
+    is_red, red_reasons, op_key = classify_red_boundary(tool_name, args, payload, cmds, skel)
+    if is_red:
+        pass_obj = mandala_pass or payload.get("mandalaPass")
+        if pass_obj and isinstance(pass_obj, Mapping):
+            # RED_LANE=HOLD pushes stay blocked under RED_LANE=HOLD
+            if "red:red_lane_push" in red_reasons:
+                return {
+                    "lane": "red",
+                    "decision": "deny",
+                    "reasons": red_reasons,
+                    "pattern_hash": skel["pattern_hash"],
+                    "catuskoti": "K2",
+                    "s_score": 1.0,
+                    "posture": posture,
+                    "non_promotable": True,
+                    "mandala_pass_valid": False,
+                    "preview": skel["preview"],
+                }
+            req_spend = float(payload.get("requested_spend_usdc") or args.get("spend_usdc") or 0.0)
+            v_res = verify_mandala_pass(
+                pass_obj,
+                operation=op_key,
+                target_path=skel["target_path"],
+                agent_id=agent_id,
+                requested_spend_usdc=req_spend,
+                consume=consume_pass,
+                lakshmi_dir=lakshmi_dir,
+            )
+            if v_res.get("ok"):
+                return {
+                    "lane": "red",
+                    "decision": "allow",
+                    "reasons": red_reasons + ["mandala_pass:verified"],
+                    "pattern_hash": skel["pattern_hash"],
+                    "catuskoti": "K1",
+                    "s_score": 1.0,
+                    "posture": posture,
+                    "non_promotable": True,
+                    "mandala_pass_valid": True,
+                    "jti": v_res["jti"],
+                    "preview": skel["preview"],
+                }
+            return {
+                "lane": "red",
+                "decision": "deny",
+                "reasons": red_reasons + [str(v_res.get("error") or "ERR_MANDALA_REJECTED")],
+                "pattern_hash": skel["pattern_hash"],
+                "catuskoti": "K2",
+                "s_score": 1.0,
+                "posture": posture,
+                "non_promotable": True,
+                "mandala_pass_valid": False,
+                "preview": skel["preview"],
+            }
+
+        return {
+            "lane": "red",
+            "decision": "deny" if "red:red_lane_push" in red_reasons else "force_ask",
+            "reasons": red_reasons + ["mandala_pass_required"],
+            "pattern_hash": skel["pattern_hash"],
+            "catuskoti": "K2",
+            "s_score": 1.0,
+            "posture": posture,
+            "non_promotable": True,
+            "mandala_pass_valid": False,
+            "operation_key": op_key,
+            "preview": skel["preview"],
+        }
+
+    # 2. Prior + Provenance Lookup
+    pk = f"{agent_id}:{skel['pattern_hash']}"
+    pat_row = snap["patterns"].get(pk)
+    if pat_row:
+        alpha, beta, n_clean, d_sessions, db_nprom = pat_row
+    else:
+        alpha, beta, n_clean, d_sessions, db_nprom = 1.0, 2.0, 0, 0, False
+
+    prov = snap["provenance"].get(pk) or {}
+    on_clock_n = int(prov.get("on_clock_n_clean") or 0)
+    on_clock_d = int(prov.get("on_clock_d_sessions") or 0)
+    tainted = bool(prov.get("tainted", False))
+    recent_faults = int(prov.get("recent_faults") or 0)
+
+    non_promotable = bool(skel["non_promotable"] or db_nprom)
+    eff_clean = on_clock_n if posture == "on_clock" else n_clean
+    eff_sessions = on_clock_d if posture == "on_clock" else d_sessions
+
+    s_score = compute_surprise_score(
+        alpha=alpha,
+        beta=beta,
+        n_clean=eff_clean,
+        touches_network=skel["touches_network"],
+        payload_bucket=skel["payload_bucket"],
+    )
+
+    corner, c_reason = evaluate_catuskoti(
+        tool_name,
+        args,
+        payload,
+        skel,
+        alpha=alpha,
+        beta=beta,
+        n_clean=n_clean,
+        on_clock_n_clean=on_clock_n,
+        recent_faults=recent_faults,
+        tainted=tainted,
+        posture=posture,
+    )
+
+    # 3. GREEN Gate Checks
+    req_clean = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
+    amber_reasons: list[str] = []
+
+    if skel["scope_root_class"] not in SAFE_SCOPE_CLASSES:
+        amber_reasons.append(f"scope_outside_workspace:{skel['scope_root_class']}")
+    if non_promotable:
+        amber_reasons.append("non_promotable_sink")
+    if posture == "on_clock" and tainted:
+        amber_reasons.append("taint_wall:off_clock_provenance")
+    if eff_clean < req_clean:
+        amber_reasons.append(f"unverified_clean_count:{eff_clean}<{req_clean}")
+    if eff_sessions < MIN_DISTINCT_SESSIONS:
+        amber_reasons.append(f"insufficient_sessions:{eff_sessions}<{MIN_DISTINCT_SESSIONS}")
+    if recent_faults > 0:
+        amber_reasons.append(f"recent_faults:{recent_faults}")
+    if corner != "K1":
+        amber_reasons.append(f"catuskoti:{corner}:{c_reason}")
+    if s_score >= GREEN_SURPRISE_MAX:
+        amber_reasons.append(f"surprise:{s_score}>={GREEN_SURPRISE_MAX}")
+    if skel["payload_bucket"] == "large(>=25KB)":
+        amber_reasons.append("large_inline_write")
+    if skel["touches_network"] and eff_clean == 0:
+        amber_reasons.append("new_external_endpoint")
+    if regime == "critical" and (skel["mutates_disk"] or skel["touches_network"]):
+        amber_reasons.append("lakshmi_regime:critical")
+
+    if not amber_reasons:
+        return {
+            "lane": "green",
+            "decision": "allow",
+            "reasons": ["green:verified_auto_exec"],
+            "pattern_hash": skel["pattern_hash"],
+            "catuskoti": corner,
+            "s_score": s_score,
+            "posture": posture,
+            "n_clean": eff_clean,
+            "d_sessions": eff_sessions,
+            "non_promotable": False,
+            "tainted": False,
+            "preview": skel["preview"],
+        }
+
+    # 4. AMBER Triage Ticket Check / Enqueue
+    ticket = snap["triage_tickets"].get(pk)
+    if ticket and (posture != "on_clock" or int(ticket["taint_epoch"]) == taint_epoch):
+        if consume_pass:
+            _consume_triage_ticket(ticket["triage_id"], lakshmi_dir=lakshmi_dir)
+        return {
+            "lane": "amber",
+            "decision": "allow",
+            "reasons": amber_reasons + [f"amber_triage:{ticket['action']}"],
+            "triage_id": ticket["triage_id"],
+            "triage_action": ticket["action"],
+            "pattern_hash": skel["pattern_hash"],
+            "catuskoti": corner,
+            "s_score": s_score,
+            "posture": posture,
+            "n_clean": eff_clean,
+            "d_sessions": eff_sessions,
+            "non_promotable": non_promotable,
+            "tainted": tainted,
+            "preview": skel["preview"],
+        }
+
+    triage_id = ""
+    if queue_amber:
+        triage_id = enqueue_amber_triage(
+            agent_id=agent_id,
+            session_id=session_id,
+            pattern_hash=skel["pattern_hash"],
+            posture=posture,
+            catuskoti=corner,
+            s_score=s_score,
+            reasons=amber_reasons,
+            preview=skel["preview"],
+            taint_epoch=taint_epoch,
+            lakshmi_dir=lakshmi_dir,
+        )
+
+    return {
+        "lane": "amber",
+        "decision": "force_ask",
+        "reasons": amber_reasons,
+        "triage_id": triage_id,
+        "pattern_hash": skel["pattern_hash"],
+        "catuskoti": corner,
+        "s_score": s_score,
+        "posture": posture,
+        "n_clean": eff_clean,
+        "d_sessions": eff_sessions,
+        "non_promotable": non_promotable,
+        "tainted": tainted,
+        "preview": skel["preview"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# AMBER Triage Queue & Maker != Checker Verified Post-Tool Promotion
+# ---------------------------------------------------------------------------
+
+def enqueue_amber_triage(
+    *,
+    agent_id: str,
+    session_id: str,
+    pattern_hash: str,
+    posture: str,
+    catuskoti: str,
+    s_score: float,
+    reasons: list[str],
+    preview: str,
+    taint_epoch: int = 1,
+    lakshmi_dir: str | Path | None = None,
+) -> str:
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    triage_id = f"tr-{uuid.uuid4().hex[:12]}"
+    con = _connect_rw(db_path)
+    try:
+        con.execute(
+            """
+            INSERT INTO amber_triage_queue (
+                triage_id, agent_id, session_id, pattern_hash, posture, catuskoti,
+                s_score, reasons_json, preview, status, taint_epoch, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?)
+            """,
+            (
+                triage_id,
+                agent_id,
+                session_id,
+                pattern_hash,
+                posture,
+                catuskoti,
+                float(s_score),
+                json.dumps(reasons),
+                preview[:200],
+                int(taint_epoch),
+                _now_iso(),
+            ),
+        )
+        con.commit()
+    finally:
+        con.close()
+    _invalidate_cache(db_path)
+    return triage_id
+
+
+def list_amber_triage(
+    *,
+    status: str = "pending",
+    limit: int = 50,
+    lakshmi_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    con = _connect_rw(db_path)
+    try:
+        if status == "all":
+            rows = con.execute(
+                "SELECT * FROM amber_triage_queue ORDER BY created_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT * FROM amber_triage_queue WHERE status=? ORDER BY created_at DESC LIMIT ?",
+                (status, int(limit)),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["reasons"] = json.loads(d.pop("reasons_json", "[]"))
+            out.append(d)
+        return out
+    finally:
+        con.close()
+
+
+def _consume_triage_ticket(triage_id: str, *, lakshmi_dir: str | Path | None = None) -> None:
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    con = _connect_rw(db_path)
+    try:
+        con.execute(
+            "UPDATE amber_triage_queue SET status='consumed', resolved_at=? WHERE triage_id=?",
+            (_now_iso(), triage_id),
+        )
+        con.commit()
+    finally:
+        con.close()
+    _invalidate_cache(db_path)
+
+
+def resolve_amber_triage(
+    target_id_or_hash: str,
+    *,
+    action: str,
+    checker_id: str = "operator-cli",
+    lakshmi_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Resolve pending AMBER triage item (`once`, `promote_hint`, `deny`).
+
+    Note: `promote_hint` NEVER directly increments n_clean/alpha (anti-rubber-stamp);
+    only real exit-0 Maker != Checker verified runs advance Beta(alpha,beta) & n_clean.
+    """
+    if action not in ("once", "promote_hint", "deny"):
+        return {"ok": False, "error": f"ERR_INVALID_TRIAGE_ACTION:{action}"}
+
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    now_iso = _now_iso()
+    con = _connect_rw(db_path)
+    try:
+        row = con.execute(
+            "SELECT * FROM amber_triage_queue WHERE (triage_id=? OR pattern_hash=?) AND status='pending' ORDER BY created_at DESC LIMIT 1",
+            (target_id_or_hash, target_id_or_hash),
+        ).fetchone()
+        if row is None:
+            return {"ok": False, "error": "ERR_TRIAGE_NOT_FOUND"}
+
+        new_status = {"once": "approved_once", "promote_hint": "promote_hint", "deny": "denied"}[action]
+        con.execute(
+            "UPDATE amber_triage_queue SET status=?, action=?, checker_id=?, resolved_at=? WHERE triage_id=?",
+            (new_status, action, checker_id, now_iso, row["triage_id"]),
+        )
+        if action == "deny":
+            con.execute(
+                """
+                INSERT INTO pattern_provenance (
+                    agent_id, pattern_hash, on_clock_n_clean, on_clock_d_sessions, off_clock_n_clean,
+                    tainted, quarantined_epoch, recent_faults, last_catuskoti, updated_at
+                ) VALUES (?, ?, 0, 0, 0, 1, 0, 1, 'K2', ?)
+                ON CONFLICT(agent_id, pattern_hash) DO UPDATE SET
+                    recent_faults = pattern_provenance.recent_faults + 1,
+                    last_catuskoti = 'K2',
+                    updated_at = excluded.updated_at
+                """,
+                (row["agent_id"], row["pattern_hash"], now_iso),
+            )
+            con.execute(
+                "UPDATE patterns SET beta = beta + 1.0, last_lane='amber', updated_at=? WHERE agent_id=? AND pattern_hash=?",
+                (now_iso, row["agent_id"], row["pattern_hash"]),
+            )
+        con.commit()
+        res = {
+            "ok": True,
+            "triage_id": str(row["triage_id"]),
+            "pattern_hash": str(row["pattern_hash"]),
+            "action": action,
+            "status": new_status,
+            "checker_id": checker_id,
+        }
+    finally:
+        con.close()
+    _invalidate_cache(db_path)
+    return res
+
+
+def record_verified_outcome(
+    *,
+    tool_name: str,
+    args: Mapping[str, Any],
+    payload: Mapping[str, Any] | None = None,
+    cmds: list[str] | None = None,
+    exit_code: int,
+    maker_id: str,
+    checker_id: str,
+    posture: str | None = None,
+    lakshmi_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Post-tool Maker != Checker verified outcome recorder.
+
+    Only real exit_code == 0 verified runs with maker_id != checker_id update
+    Beta(alpha, beta) & n_clean (and on_clock provenance if posture == 'on_clock').
+    """
+    payload = payload or {}
+    if not maker_id or not checker_id or maker_id.strip() == checker_id.strip():
+        return {"accepted": False, "reason": "ERR_MAKER_EQUALS_CHECKER"}
+
+    cmds = extract_commands(args) if cmds is None else cmds
+    skel = canonical_skeleton(tool_name, args, payload, cmds)
+    is_red, red_reasons, _ = classify_red_boundary(tool_name, args, payload, cmds, skel)
+    if is_red:
+        return {"accepted": False, "reason": "ERR_RED_PATTERN_NON_PROMOTABLE", "red_reasons": red_reasons}
+    if skel["non_promotable"]:
+        return {"accepted": False, "reason": "ERR_NON_PROMOTABLE_SINK"}
+
+    agent_id = str(payload.get("agentId") or os.environ.get("WM_AGENT_ID") or "hydrogen-builder")
+    session_id = str(payload.get("conversationId") or payload.get("session_id") or "default")[:32]
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    snap = _load_snapshot_fast(lakshmi_dir)
+    eff_posture = posture if posture in ("on_clock", "off_clock") else _resolve_posture(snap, payload)
+    now_iso = _now_iso()
+
+    con = _connect_rw(db_path)
+    try:
+        prow = con.execute(
+            "SELECT alpha, beta, n_clean, d_sessions FROM patterns WHERE agent_id=? AND pattern_hash=?",
+            (agent_id, skel["pattern_hash"]),
+        ).fetchone()
+        alpha = float(prow["alpha"]) if prow else 1.0
+        beta = float(prow["beta"]) if prow else 2.0
+        n_clean = int(prow["n_clean"]) if prow else 0
+
+        prov_row = con.execute(
+            "SELECT * FROM pattern_provenance WHERE agent_id=? AND pattern_hash=?",
+            (agent_id, skel["pattern_hash"]),
+        ).fetchone()
+        on_clean = int(prov_row["on_clock_n_clean"]) if prov_row else 0
+        off_clean = int(prov_row["off_clock_n_clean"]) if prov_row else 0
+        recent_faults = int(prov_row["recent_faults"]) if prov_row else 0
+        tainted = bool(prov_row["tainted"]) if prov_row else False
+
+        if int(exit_code) == 0:
+            alpha += 1.0
+            n_clean += 1
+            con.execute(
+                """
+                INSERT INTO pattern_sessions (agent_id, pattern_hash, session_id, posture, clean_runs, first_seen_at)
+                VALUES (?,?,?,?,1,?)
+                ON CONFLICT(agent_id, pattern_hash, session_id, posture) DO UPDATE SET
+                    clean_runs = pattern_sessions.clean_runs + 1
+                """,
+                (agent_id, skel["pattern_hash"], session_id, eff_posture, now_iso),
+            )
+            d_sessions = int(
+                con.execute(
+                    "SELECT COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=?",
+                    (agent_id, skel["pattern_hash"]),
+                ).fetchone()[0]
+            )
+            on_sessions = int(
+                con.execute(
+                    "SELECT COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=? AND posture='on_clock'",
+                    (agent_id, skel["pattern_hash"]),
+                ).fetchone()[0]
+            )
+            if eff_posture == "on_clock":
+                on_clean += 1
+                recent_faults = 0
+                req_n = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
+                if on_clean >= req_n and on_sessions >= MIN_DISTINCT_SESSIONS:
+                    tainted = False
+            else:
+                off_clean += 1
+                tainted = True
+            last_cat = "K1" if (eff_posture == "on_clock" and not tainted and recent_faults == 0) else "K4"
+        else:
+            beta += 1.0
+            recent_faults += 1
+            d_sessions = int(
+                con.execute(
+                    "SELECT COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=?",
+                    (agent_id, skel["pattern_hash"]),
+                ).fetchone()[0]
+            )
+            on_sessions = int(
+                con.execute(
+                    "SELECT COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=? AND posture='on_clock'",
+                    (agent_id, skel["pattern_hash"]),
+                ).fetchone()[0]
+            )
+            last_cat = "K3" if n_clean > 0 else "K2"
+
+        s_score = compute_surprise_score(
+            alpha=alpha,
+            beta=beta,
+            n_clean=on_clean if eff_posture == "on_clock" else n_clean,
+            touches_network=skel["touches_network"],
+            payload_bucket=skel["payload_bucket"],
+        )
+        req_n = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
+        promoted = (
+            eff_posture == "on_clock"
+            and not tainted
+            and recent_faults == 0
+            and on_clean >= req_n
+            and on_sessions >= MIN_DISTINCT_SESSIONS
+            and s_score < GREEN_SURPRISE_MAX
+            and last_cat == "K1"
+        )
+        last_lane = "green" if promoted else "amber"
+
+        con.execute(
+            """
+            INSERT INTO patterns (
+                agent_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class,
+                mutates_disk, touches_network, payload_bucket, alpha, beta, n_clean, d_sessions,
+                non_promotable, last_session_id, last_lane, last_s_score, promoted_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(agent_id, pattern_hash) DO UPDATE SET
+                alpha=excluded.alpha,
+                beta=excluded.beta,
+                n_clean=excluded.n_clean,
+                d_sessions=excluded.d_sessions,
+                last_session_id=excluded.last_session_id,
+                last_lane=excluded.last_lane,
+                last_s_score=excluded.last_s_score,
+                promoted_at=COALESCE(patterns.promoted_at, excluded.promoted_at),
+                updated_at=excluded.updated_at
+            """,
+            (
+                agent_id,
+                skel["pattern_hash"],
+                skel["tool_name"],
+                skel["exec_basename"],
+                skel["flag_shape"],
+                skel["scope_root_class"],
+                int(skel["mutates_disk"]),
+                int(skel["touches_network"]),
+                skel["payload_bucket"],
+                alpha,
+                beta,
+                n_clean,
+                d_sessions,
+                int(skel["non_promotable"]),
+                session_id,
+                last_lane,
+                s_score,
+                now_iso if promoted else None,
+                now_iso,
+            ),
+        )
+        con.execute(
+            """
+            INSERT INTO pattern_provenance (
+                agent_id, pattern_hash, on_clock_n_clean, on_clock_d_sessions, off_clock_n_clean,
+                tainted, quarantined_epoch, recent_faults, last_catuskoti, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(agent_id, pattern_hash) DO UPDATE SET
+                on_clock_n_clean=excluded.on_clock_n_clean,
+                on_clock_d_sessions=excluded.on_clock_d_sessions,
+                off_clock_n_clean=excluded.off_clock_n_clean,
+                tainted=excluded.tainted,
+                recent_faults=excluded.recent_faults,
+                last_catuskoti=excluded.last_catuskoti,
+                updated_at=excluded.updated_at
+            """,
+            (
+                agent_id,
+                skel["pattern_hash"],
+                on_clean,
+                on_sessions,
+                off_clean,
+                int(tainted),
+                0,
+                recent_faults,
+                last_cat,
+                now_iso,
+            ),
+        )
+        con.commit()
+    finally:
+        con.close()
+    _invalidate_cache(db_path)
+    return {
+        "accepted": True,
+        "pattern_hash": skel["pattern_hash"],
+        "posture": eff_posture,
+        "alpha": alpha,
+        "beta": beta,
+        "n_clean": n_clean,
+        "on_clock_n_clean": on_clean,
+        "on_clock_d_sessions": on_sessions,
+        "tainted": tainted,
+        "recent_faults": recent_faults,
+        "catuskoti": last_cat,
+        "s_score": s_score,
+        "promoted_green": promoted,
+    }
+
+
+# ---------------------------------------------------------------------------
+# B2D whitemagic-pay Unification (MandalaPass <-> x402 SpendGrant + wm.pcpe.v1)
+# ---------------------------------------------------------------------------
+
+def _normalize_origin(origin: str) -> str:
+    parsed = urlsplit(origin)
+    if parsed.username or parsed.password or parsed.fragment or not parsed.hostname:
+        raise ValueError("origin must have a host and no credentials or fragment")
+    if parsed.scheme != "https" and not (
+        parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    ):
+        raise ValueError("HTTPS is required except for explicit loopback URLs")
+    if parsed.path not in ("", "/") or parsed.query:
+        raise ValueError("grant origin must not contain a path or query")
+    port = parsed.port
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    if port is not None and port != (443 if parsed.scheme == "https" else 80):
+        host += f":{port}"
+    return f"{parsed.scheme}://{host}"
+
+
+def _evm_address(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", value):
+        raise ValueError("asset and pay_to must be explicit EVM addresses")
+    return value.lower()
+
+
+def check_x402_header_headroom(header_b64: str) -> dict[str, Any]:
+    """Check P6 PAYMENT-REQUIRED base64 header size against 6.5 KiB / 8,192 B ceilings."""
+    nbytes = len(header_b64.encode("ascii", errors="ignore"))
+    return {
+        "bytes": nbytes,
+        "within_p6_ceiling": nbytes <= MAX_PAYMENT_REQUIRED_B64_BYTES,
+        "within_nginx_ceiling": nbytes <= 8192,
+        "headroom_p6_bytes": MAX_PAYMENT_REQUIRED_B64_BYTES - nbytes,
+    }
+
+
+def mandala_pass_to_x402_spend_grant(
+    mandala_pass: Mapping[str, Any],
+    *,
+    origin: str,
+    network: str,
+    asset: str,
+    pay_to: str,
+    allowed_amounts: tuple[str | int, ...] | list[str | int] | None = None,
+    domain_name: str = "USD Coin",
+    domain_version: str = "2",
+    signing_key: bytes | str | None = None,
+    lakshmi_dir: str | Path | None = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Derive a caller-owned x402 SpendGrant dict bounded by MandalaPass max_spend_usdc."""
+    v = verify_mandala_pass(
+        mandala_pass,
+        operation="x402:pay",
+        consume=False,
+        signing_key=signing_key,
+        lakshmi_dir=lakshmi_dir,
+        now_ts=now_ts,
+    )
+    if not v.get("ok"):
+        raise ValueError(f"ERR_MANDALA_PASS_INVALID:{v.get('error')}")
+
+    norm_origin = _normalize_origin(origin)
+    parsed_host = urlsplit(norm_origin).hostname or ""
+    net_allow = {str(h).lower() for h in (mandala_pass.get("net_allowlist") or [])}
+    if not net_allow or (parsed_host.lower() not in net_allow and norm_origin.lower() not in net_allow):
+        raise ValueError(f"ERR_ORIGIN_NOT_IN_MANDALA_NET_ALLOWLIST:{parsed_host}")
+
+    max_usdc = float(mandala_pass.get("max_spend_usdc") or 0.0)
+    max_atomic = int(round(max_usdc * 1_000_000))
+    if max_atomic <= 0:
+        raise ValueError("ERR_ZERO_SPEND_CAP")
+
+    if allowed_amounts is None:
+        # Default to whitemagic-pay TIER_PRICES capped by max_atomic
+        cand = [1000, 2000, 10000, 50000, 500000]
+        capped = [str(a) for a in cand if a <= max_atomic]
+        amounts_tuple = tuple(capped) if capped else (str(max_atomic),)
+    else:
+        parsed_amts = []
+        for a in allowed_amounts:
+            ai = int(a)
+            if ai <= 0 or ai > max_atomic:
+                raise ValueError("ERR_ALLOWED_AMOUNT_EXCEEDS_MANDALA_CAP")
+            parsed_amts.append(str(ai))
+        amounts_tuple = tuple(parsed_amts)
+
+    return {
+        "schema": "whitemagic-pay.spend_grant/1.0",
+        "origin": norm_origin,
+        "network": str(network),
+        "asset": _evm_address(asset),
+        "pay_to": _evm_address(pay_to),
+        "allowed_amounts": list(amounts_tuple),
+        "max_total_amount": str(max_atomic),
+        "domain_name": domain_name,
+        "domain_version": domain_version,
+        "mandala_pass_id": str(mandala_pass["pass_id"]),
+        "mandala_jti": str(mandala_pass["jti"]),
+        "max_spend_usdc": max_usdc,
+    }
+
+
+def build_pcpe_cpr_bridge(
+    mandala_pass: Mapping[str, Any],
+    *,
+    tool_name: str,
+    input_digest: str,
+    output_digest: str,
+    payment_tx_hash: str,
+    spend_usdc: float,
+    payment_protocol: str = "x402/v2",
+    network: str = "eip155:8453",
+    landlock_policy_hash: str = "sha384:landlock-abi6-default",
+    landlock_abi: int = 6,
+    rust_guard_passed: bool = True,
+    cose_alg: int = -8,
+    seq: int = 1,
+    prev_receipt_digest: str | None = None,
+) -> dict[str, Any]:
+    """Construct a wm.pcpe.v1 + continuity-receipt/0.7 bridge envelope bound to MandalaPass."""
+    if payment_protocol not in SUPPORTED_PAYMENT_PROTOCOLS:
+        raise ValueError(f"unsupported payment protocol: {payment_protocol!r}")
+    if cose_alg not in SUPPORTED_PCPE_ALGS:
+        raise ValueError(f"unsupported cose_alg: {cose_alg!r}")
+    if landlock_abi < 6:
+        raise ValueError("landlock_abi must be >= 6")
+    max_usdc = float(mandala_pass.get("max_spend_usdc") or 0.0)
+    if float(spend_usdc) < 0.0 or float(spend_usdc) > max_usdc + 1e-12:
+        raise ValueError("ERR_SPEND_EXCEEDS_MANDALA_CAP")
+    if not payment_tx_hash:
+        raise ValueError("payment_tx_hash is required")
+
+    receipt_id = f"urn:uuid:{uuid.uuid4()}"
+    verdict = "allow" if rust_guard_passed else "deny"
+    envelope: dict[str, Any] = {
+        "schema": "continuity-receipt/0.7",
+        "profile": "wm.pcpe.v1",
+        "receipt_id": receipt_id,
+        "seq": int(seq),
+        "prev_receipt_digest": prev_receipt_digest,
+        "hash_alg": "sha384",
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "issuer": {
+            "id": str(mandala_pass.get("issuer_did") or "did:key:lucas-operator"),
+            "alg": "ed25519" if cose_alg == -8 else ("ml-dsa-87" if cose_alg == -50 else "cose"),
+            "cose_alg": int(cose_alg),
+        },
+        "execution": {
+            "tool_name": tool_name,
+            "input_digest": input_digest,
+            "output_digest": output_digest,
+        },
+        "gate": {
+            "model_id": "wedge-a-lane-promoter",
+            "arithmetic": "exact_int8_i32_acc",
+            "rust_guard_passed": bool(rust_guard_passed),
+            "verdict": verdict,
+            "mandala_pass_id": str(mandala_pass.get("pass_id") or ""),
+            "mandala_jti": str(mandala_pass.get("jti") or ""),
+        },
+        "sandbox": {
+            "policy_hash": landlock_policy_hash,
+            "landlock_abi": int(landlock_abi),
+            "scope_root": str(mandala_pass.get("scope_root") or ""),
+        },
+        "payment": {
+            "protocol": payment_protocol,
+            "tx_hash": payment_tx_hash,
+            "network": network,
+            "spend_usdc": round(float(spend_usdc), 6),
+            "max_spend_usdc": round(max_usdc, 6),
+        },
+    }
+    canon = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    envelope["envelope_digest"] = "sha384:" + hashlib.sha384(canon).hexdigest()
+    envelope["continuity_pointer"] = {
+        "schema": "mandala-cpr-pointer/0.5",
+        "bundle_sha256": "sha256:" + hashlib.sha256(canon).hexdigest(),
+        "receipt_id": receipt_id,
+        "mandala_jti": str(mandala_pass.get("jti") or ""),
+    }
+    return envelope
+
+
+def verify_pcpe_bridge_envelope(
+    envelope: Mapping[str, Any],
+    *,
+    mandala_pass: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Offline C1..C7 + MandalaPass budget check for wm.pcpe.v1 bridge envelopes."""
+    if envelope.get("profile") != "wm.pcpe.v1":
+        return {"ok": False, "error": "unexpected_profile"}
+    if not envelope.get("receipt_id"):
+        return {"ok": False, "error": "missing_receipt_id"}
+    issuer = envelope.get("issuer") or {}
+    if issuer.get("cose_alg") not in SUPPORTED_PCPE_ALGS:
+        return {"ok": False, "error": "invalid_cose_alg"}
+    execution = envelope.get("execution") or {}
+    if not execution.get("tool_name"):
+        return {"ok": False, "error": "missing_tool_name"}
+    gate = envelope.get("gate") or {}
+    if not gate.get("rust_guard_passed") or gate.get("verdict") != "allow":
+        return {"ok": False, "error": "gate_veto_failed_closed"}
+    if gate.get("arithmetic") != "exact_int8_i32_acc":
+        return {"ok": False, "error": "invalid_arithmetic"}
+    sandbox = envelope.get("sandbox") or {}
+    if not sandbox.get("policy_hash") or int(sandbox.get("landlock_abi") or 0) < 6:
+        return {"ok": False, "error": "invalid_sandbox"}
+    payment = envelope.get("payment") or {}
+    if payment.get("protocol") not in SUPPORTED_PAYMENT_PROTOCOLS or not payment.get("tx_hash"):
+        return {"ok": False, "error": "invalid_payment"}
+    if float(payment.get("spend_usdc") or 0.0) > float(payment.get("max_spend_usdc") or 0.0) + 1e-12:
+        return {"ok": False, "error": "spend_exceeds_max_spend_usdc"}
+    if mandala_pass is not None:
+        if gate.get("mandala_jti") != mandala_pass.get("jti"):
+            return {"ok": False, "error": "mandala_jti_mismatch"}
+        if float(payment.get("spend_usdc") or 0.0) > float(mandala_pass.get("max_spend_usdc") or 0.0) + 1e-12:
+            return {"ok": False, "error": "spend_exceeds_mandala_pass_cap"}
+    return {
+        "ok": True,
+        "primitive": "wm.pcpe.v1",
+        "receipt_id": envelope["receipt_id"],
+        "mandala_jti": gate.get("mandala_jti"),
+        "tx_hash": payment["tx_hash"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# PreToolUse Hook Entry Adapter
+# ---------------------------------------------------------------------------
+
+def _load_env_mandala_pass() -> dict[str, Any] | None:
+    raw = os.environ.get("WM_MANDALA_PASS", "").strip()
+    if not raw:
+        return None
+    try:
+        if raw.startswith("{"):
+            obj = json.loads(raw)
+        elif os.path.isfile(raw):
+            with open(raw, "r", encoding="utf-8") as fh:
+                obj = json.load(fh)
+        else:
+            obj = json.loads(base64.b64decode(raw).decode("utf-8"))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def evaluate_hook_payload(
+    tool_name: str,
+    args: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    cmds: list[str],
+    *,
+    lakshmi_dir: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Hook adapter for pre_tool_guard.py when WM_LANE_PROMOTER=1.
+
+    Returns a hook decision dict (`force_ask`/`deny`) when gated, or None when GREEN/allowed.
+    """
+    mpass = _load_env_mandala_pass()
+    res = evaluate_tool_call(
+        tool_name,
+        args,
+        payload,
+        cmds,
+        lakshmi_dir=lakshmi_dir,
+        mandala_pass=mpass,
+        consume_pass=True,
+        queue_amber=True,
+    )
+    if res["decision"] == "allow":
+        return None
+    lane = res["lane"].upper()
+    reasons_str = ", ".join(res.get("reasons") or [])
+    triage_hint = f" (triage_id={res['triage_id']})" if res.get("triage_id") else ""
+    return {
+        "decision": res["decision"],
+        "reason": f"[Wedge A {lane}] {reasons_str}{triage_hint}.",
+    }

@@ -4844,6 +4844,20 @@ def _record_xp_shadow_observation(tool_name: str, args: dict, payload: dict, cmd
         return None
 
 
+def _evaluate_wedge_a_lane_promoter(tool_name: str, args: dict, payload: dict, cmds: list[str]) -> dict | None:
+    """Opt-in Wedge A 3-lane promoter gate when WM_LANE_PROMOTER=1."""
+    if os.environ.get("WM_LANE_PROMOTER") != "1":
+        return None
+    try:
+        hooks_dir = os.path.dirname(os.path.abspath(__file__))
+        if hooks_dir not in sys.path:
+            sys.path.insert(0, hooks_dir)
+        import lane_promoter
+        return lane_promoter.evaluate_hook_payload(tool_name, args, payload, cmds)
+    except Exception:
+        return None
+
+
 def main():
     global _CLIFF_SHIELD_MSG, _V3C_ADVISORY, _SIM_PREWARN_MSG
     _CLIFF_SHIELD_MSG = ""
@@ -4956,6 +4970,11 @@ def main():
                 })
                 return
 
+    if os.environ.get("WM_LANE_PROMOTER") == "1":
+        lp_decision = _evaluate_wedge_a_lane_promoter(tool_name, args, payload, cmds)
+        if lp_decision:
+            emit(lp_decision)
+            return
     _record_xp_shadow_observation(tool_name, args, payload, cmds)
 
     conv_id_main = str(payload.get("conversationId") or "")

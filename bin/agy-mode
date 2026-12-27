@@ -5,18 +5,19 @@ Never mutates ~/.gemini/antigravity-cli/settings.json; uses `--settings` / `--mo
 so you can switch between credit-longevity, orchestrator, and turbo-burst sessions cleanly.
 
 Profiles (grounded in local 40-session telemetry):
-  longevity    -> Gemini 4 Hydrogen (XHigh)  [94.7% cache hit, ~11k uncached/turn, 3.15x longevity]
+  longevity    -> Gemini 4 Hydrogen (High)   [WM_LANE_PROMOTER=1, WM_LAKSHMI_POSTURE=on_clock, no --dangerously-skip-permissions]
   orchestrator -> agy 1.5.14 Orchestrator    [Frontier Planner + high-cache Executor via /model]
   deep         -> Gemini 4 Argon (High)      [97.7% cache hit even at 30-60s gaps]
-  turbo        -> Gemini 4 Neon (XHigh)      [Fast <15s coding bursts]
+  turbo        -> Gemini 4 Neon (High)       [Fast <15s coding bursts]
   status       -> Print live per-model cache & uncached-burn telemetry from recent sessions
+  sync         -> Check or sync bin/agy-mode <-> ~/.local/bin/agy-mode
 """
-import argparse
 import glob
+import hashlib
 import json
 import os
+import shlex
 import shutil
-import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -24,11 +25,21 @@ from pathlib import Path
 PROFILES = {
     "longevity": {
         "model": "Gemini 4 Hydrogen (High)",
-        "desc": "Session-pinned high-cache builder (89-95% hit, ~10-13k unc/turn, universal Hydrogen default)",
+        "desc": "Session-pinned high-cache builder with Wedge A lane promoter (on_clock, zero --dangerously-skip-permissions)",
+        "env": {
+            "WM_LANE_PROMOTER": "1",
+            "WM_LAKSHMI_POSTURE": "on_clock",
+        },
+        "forbid_skip_permissions": True,
     },
     "longevity-xhigh": {
         "model": "Gemini 4 Hydrogen (XHigh)",
-        "desc": "Extended-thinking Hydrogen builder when deeper reasoning outweighs higher uncached/turn",
+        "desc": "Extended-thinking Hydrogen builder with Wedge A lane promoter (on_clock)",
+        "env": {
+            "WM_LANE_PROMOTER": "1",
+            "WM_LAKSHMI_POSTURE": "on_clock",
+        },
+        "forbid_skip_permissions": True,
     },
     "orchestrator": {
         "model": "Orchestrator",
@@ -54,6 +65,50 @@ SURFACE_BRAINS = {
     "ide": Path.home() / ".gemini" / "antigravity" / "brain",
     "cli": Path.home() / ".gemini" / "antigravity-cli" / "brain",
 }
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_or_sync_local_bin(check_only: bool = False) -> int:
+    kit_root = Path(
+        os.environ.get("WM_AGY_KIT_ROOT")
+        or "/home/lucas/Desktop/front burner/repos/whitemagic-agy-kit"
+    )
+    repo_bin = kit_root / "bin" / "agy-mode"
+    local_bin = Path(os.environ.get("WM_LOCAL_AGY_MODE") or (Path.home() / ".local" / "bin" / "agy-mode"))
+
+    if not repo_bin.is_file():
+        sys.stderr.write(f"agy-mode sync: repo script not found at {repo_bin}\n")
+        return 2
+
+    repo_sha = _sha256_file(repo_bin)
+    local_sha = _sha256_file(local_bin) if local_bin.is_file() else ""
+    in_sync = repo_sha == local_sha
+
+    if check_only:
+        print(json.dumps({
+            "in_sync": in_sync,
+            "repo_bin": str(repo_bin),
+            "local_bin": str(local_bin),
+            "repo_sha256": repo_sha[:16],
+            "local_sha256": local_sha[:16] if local_sha else None,
+        }))
+        return 0 if in_sync else 1
+
+    if not in_sync:
+        local_bin.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo_bin, local_bin)
+        os.chmod(local_bin, 0o755)
+    print(json.dumps({
+        "synced": True,
+        "was_in_sync": in_sync,
+        "repo_bin": str(repo_bin),
+        "local_bin": str(local_bin),
+        "sha256": repo_sha[:16],
+    }))
+    return 0
 
 
 def print_status(recent=30, surface="all"):
@@ -113,15 +168,13 @@ def main():
     dry_run = False
     cleaned = []
     for a in argv:
-        if a == "--dry-run" and not cleaned:
-            dry_run = True
-        elif a == "--dry-run" and len(cleaned) == 1:
+        if a == "--dry-run" and "--" not in cleaned:
             dry_run = True
         else:
             cleaned.append(a)
 
     if not cleaned or cleaned[0] in ("-h", "--help"):
-        print("Usage: agy-mode <longevity|orchestrator|carbon|deep|turbo|status> [--surface all|app|ide|cli] [--dry-run] [agy args...]")
+        print("Usage: agy-mode <longevity|orchestrator|carbon|deep|turbo|status|sync> [--surface all|app|ide|cli] [--dry-run] [--check] [agy args...]")
         return
 
     profile = cleaned[0]
@@ -133,18 +186,35 @@ def main():
                 surf = cleaned[idx + 1]
         print_status(surface=surf)
         return
+    if profile == "sync":
+        sys.exit(check_or_sync_local_bin(check_only="--check" in cleaned[1:]))
     if profile not in PROFILES:
-        sys.stderr.write(f"agy-mode: unknown profile '{profile}'. Choose: {', '.join(PROFILES)} or status\n")
+        sys.stderr.write(f"agy-mode: unknown profile '{profile}'. Choose: {', '.join(PROFILES)}, status, or sync\n")
         sys.exit(2)
 
     agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
     p = PROFILES[profile]
-    extra = [a for a in cleaned[1:] if a != "--"]
+    raw_extra = [a for a in cleaned[1:] if a != "--"]
+    if p.get("forbid_skip_permissions"):
+        extra = []
+        for a in raw_extra:
+            if a == "--dangerously-skip-permissions":
+                sys.stderr.write("agy-mode: stripped forbidden --dangerously-skip-permissions (Wedge A lane promoter active)\n")
+                continue
+            extra.append(a)
+    else:
+        extra = raw_extra
+
+    env_overrides = dict(p.get("env") or {})
     cmd = [agy_bin, "--model", p["model"]] + extra
     if dry_run:
-        print(" ".join(cmd))
+        prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env_overrides.items())
+        cmd_str = " ".join(shlex.quote(c) for c in cmd)
+        print(f"{prefix} {cmd_str}".strip())
         return
-    os.execvp(agy_bin, cmd)
+    child_env = os.environ.copy()
+    child_env.update(env_overrides)
+    os.execvpe(agy_bin, cmd, child_env)
 
 
 if __name__ == "__main__":

