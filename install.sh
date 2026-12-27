@@ -478,9 +478,13 @@ done
 if [ -f "${LOCAL_BIN}/wm_system0.py" ]; then
     ln -sf "${LOCAL_BIN}/wm_system0.py" "${LOCAL_BIN}/wm-system0"
 fi
+if [ -f "${KIT_DIR}/bin/wm-refinery" ]; then
+    chmod +x "${KIT_DIR}/bin/wm-refinery"
+    ln -sf "${KIT_DIR}/bin/wm-refinery" "${LOCAL_BIN}/wm-refinery"
+fi
 if [ -f "${KIT_DIR}/plugin/skills/agent-orchestration-patterns/scripts/refinery_mav.py" ]; then
     chmod +x "${KIT_DIR}/plugin/skills/agent-orchestration-patterns/scripts/refinery_mav.py"
-    ln -sf "${KIT_DIR}/plugin/skills/agent-orchestration-patterns/scripts/refinery_mav.py" "${LOCAL_BIN}/wm-refinery"
+    ln -sf "${KIT_DIR}/plugin/skills/agent-orchestration-patterns/scripts/refinery_mav.py" "${LOCAL_BIN}/wm-refinery-mav"
 fi
 if [ -d "${KIT_DIR}/schemas" ]; then
     mkdir -p "${HOME}/.local/share/whitemagic/schemas"

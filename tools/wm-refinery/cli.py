@@ -105,37 +105,40 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ganying-db", default=None, help="Override Gan Ying v2 SQLite DB path")
     ap.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
 
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit machine-readable JSON")
+
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_enq = sub.add_parser("enqueue", help="Enqueue a branch/bookmark for refinery verification and landing")
+    p_enq = sub.add_parser("enqueue", parents=[sub_common], help="Enqueue a branch/bookmark for refinery verification and landing")
     p_enq.add_argument("branch", help="Branch or jj bookmark name")
     p_enq.add_argument("--lane", default="", help="Optional lane label (e.g. lane2)")
     p_enq.add_argument("--verify-cmd", default="", help="Default $0 verifier command for this branch")
     p_enq.add_argument("--cpr", default="", help="Optional CPR receipt path for this branch")
 
-    p_st = sub.add_parser("status", help="Show refinery queue, backend, and recent landings")
+    p_st = sub.add_parser("status", parents=[sub_common], help="Show refinery queue, backend, and recent landings")
     p_st.add_argument("--limit", type=int, default=10)
 
-    p_dry = sub.add_parser("dry-run", help="Run full 6-stage pipeline in isolated staging without mutating base")
+    p_dry = sub.add_parser("dry-run", parents=[sub_common], help="Run full 6-stage pipeline in isolated staging without mutating base")
     _add_pipeline_flags(p_dry)
 
-    p_land = sub.add_parser("land", help="Run full 6-stage pipeline and land locally onto base branch")
+    p_land = sub.add_parser("land", parents=[sub_common], help="Run full 6-stage pipeline and land locally onto base branch")
     _add_pipeline_flags(p_land)
     p_land.add_argument("--allow-push", action="store_true", help="Explicit push opt-in (blocked when NO_PUSH=1)")
 
-    p_rb = sub.add_parser("rollback", help="One-command rollback via jj op restore / git backup ref")
+    p_rb = sub.add_parser("rollback", parents=[sub_common], help="One-command rollback via jj op restore / git backup ref")
     p_rb.add_argument("--landing-id", default=None, help="Specific landing_id to roll back (default: latest LANDED)")
 
-    p_cpr = sub.add_parser("cpr-lint", help="Lint <=600B cpr-v1 / sutra-cpr / continuity-receipt & verify SHA-256/Rust")
+    p_cpr = sub.add_parser("cpr-lint", parents=[sub_common], help="Lint <=600B cpr-v1 / sutra-cpr / continuity-receipt & verify SHA-256/Rust")
     p_cpr.add_argument("receipt", help="Receipt file path, JSON string, or cpr:1 wire string")
     p_cpr.add_argument("--max-bytes", type=int, default=600)
     p_cpr.add_argument("--require-rust", action="store_true")
 
-    p_man = sub.add_parser("manifest", help="Gen1: Build content-addressed worktree constellation manifest")
+    p_man = sub.add_parser("manifest", parents=[sub_common], help="Gen1: Build content-addressed worktree constellation manifest")
     p_man.add_argument("--branch", "-b", action="append")
     p_man.add_argument("--no-write", action="store_true")
 
-    p_cmp = sub.add_parser("compost", help="Gen2 Water: Prune stale refinery staging worktrees/workspaces")
+    p_cmp = sub.add_parser("compost", parents=[sub_common], help="Gen2 Water: Prune stale refinery staging worktrees/workspaces")
     p_cmp.add_argument("--dry-run", action="store_true")
 
     return ap
