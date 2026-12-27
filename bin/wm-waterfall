@@ -3136,6 +3136,23 @@ def cmd_pulse(args: argparse.Namespace) -> int:
     return 0
 
 
+_TOOL_WRAPPER_LINE_RE = re.compile(r"^(?:Created At:|Completed At:)\s*", re.IGNORECASE)
+
+
+def _strip_tool_wrapper_noise(rtype: str, content: str) -> str:
+    """Strip raw Created At / Completed At tool-wrapper lines from transcript step content."""
+    kept: list[str] = []
+    for raw_ln in (content or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or _TOOL_WRAPPER_LINE_RE.match(ln):
+            continue
+        kept.append(ln)
+    cleaned = " ".join(kept).strip()
+    if rtype.upper() == "GENERIC" and cleaned in ("", "OK", "ok"):
+        return ""
+    return cleaned
+
+
 def _extract_transcript_tail_steps(tpath: Path | None, max_steps: int = 12) -> list[str]:
     """Read bounded tail (<=64KB) of transcript JSONL and extract concise step lines."""
     extracted: list[str] = []
@@ -3156,7 +3173,7 @@ def _extract_transcript_tail_steps(tpath: Path | None, max_steps: int = 12) -> l
                 except json.JSONDecodeError:
                     continue
                 rtype = str(rec.get("type") or rec.get("source") or "STEP")
-                content = str(rec.get("content") or "").strip()
+                content = _strip_tool_wrapper_noise(rtype, str(rec.get("content") or "").strip())
                 if content:
                     snippet = _smart_cap(re.sub(r"\s+", " ", content), 240)
                     extracted.append(f"- [{rtype}] {snippet}")

@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""wm-lane-promoter — Headless CLI for Wedge A 3-Lane Promoter, Clock-In Taint Wall & MandalaPass."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+HOOKS_DIR = REPO_ROOT / "plugin" / "hooks"
+if str(HOOKS_DIR) not in sys.path:
+    sys.path.insert(0, str(HOOKS_DIR))
+
+import lane_promoter as lp  # noqa: E402
+
+
+def _emit(obj: object, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(obj, indent=2, ensure_ascii=False))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            print(f"{k}: {v}")
+    elif isinstance(obj, list):
+        if not obj:
+            print("(empty)")
+        for item in obj:
+            if isinstance(item, dict):
+                tid = item.get("triage_id", "")
+                st = item.get("status", "")
+                cat = item.get("catuskoti", "")
+                sc = item.get("s_score", "")
+                prev = item.get("preview", "")
+                print(f"[{st}] {tid} cat={cat} s={sc} | {prev}")
+            else:
+                print(item)
+    else:
+        print(obj)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="wm-lane-promoter",
+        description="Wedge A headless 3-lane promoter, clock-in taint-wall, and MandalaPass CLI.",
+    )
+    parser.add_argument("--lakshmi-dir", default=None, help="Override WM_LAKSHMI_DIR state directory")
+    sub = parser.add_subparsers(dest="subcmd", required=True)
+
+    p_stat = sub.add_parser("status", help="Show current posture, taint-wall epoch, and pending triage count")
+    p_stat.add_argument("--json", action="store_true")
+
+    p_in = sub.add_parser("clock-in", help="Transition to on_clock and quarantine off_clock context")
+    p_in.add_argument("--json", action="store_true")
+
+    p_out = sub.add_parser("clock-out", help="Transition to off_clock (tags subsequent context tainted)")
+    p_out.add_argument("--json", action="store_true")
+
+    p_tri = sub.add_parser("triage", help="Batched headless AMBER triage (list or resolve once/promote_hint/deny)")
+    p_tri.add_argument("target", nargs="?", default=None, help="'list' or triage_id / pattern_hash")
+    p_tri.add_argument("--action", choices=("once", "promote_hint", "deny"), default=None)
+    p_tri.add_argument("--status", default="pending", choices=("pending", "all", "approved_once", "promote_hint", "denied", "quarantined"))
+    p_tri.add_argument("--limit", type=int, default=50)
+    p_tri.add_argument("--checker", default="operator-cli")
+    p_tri.add_argument("--json", action="store_true")
+
+    p_ver = sub.add_parser("verify-outcome", help="Record real Maker != Checker verified post-tool outcome")
+    p_ver.add_argument("--tool", required=True)
+    p_ver.add_argument("--cmd", default="")
+    p_ver.add_argument("--path", default="")
+    p_ver.add_argument("--exit-code", type=int, required=True)
+    p_ver.add_argument("--maker", required=True)
+    p_ver.add_argument("--checker", required=True)
+    p_ver.add_argument("--session", default="cli-session")
+    p_ver.add_argument("--agent", default="hydrogen-builder")
+    p_ver.add_argument("--posture", choices=("on_clock", "off_clock"), default=None)
+    p_ver.add_argument("--json", action="store_true")
+
+    p_mint = sub.add_parser("mint-pass", help="Mint signed attenuated MandalaPass capability token")
+    p_mint.add_argument("--agent", default="hydrogen-builder")
+    p_mint.add_argument("--scope", required=True)
+    p_mint.add_argument("--ops", required=True, help="Comma-separated allowed operations (wildcards forbidden)")
+    p_mint.add_argument("--ttl", type=int, default=300)
+    p_mint.add_argument("--max-spend-usdc", type=float, default=0.0)
+    p_mint.add_argument("--net-allowlist", default="")
+    p_mint.add_argument("--json", action="store_true")
+
+    p_vpass = sub.add_parser("verify-pass", help="Verify (and optionally consume) a MandalaPass")
+    p_vpass.add_argument("--pass-json", required=True, help="JSON string or file path")
+    p_vpass.add_argument("--op", required=True)
+    p_vpass.add_argument("--path", default="")
+    p_vpass.add_argument("--agent", default=None)
+    p_vpass.add_argument("--spend-usdc", type=float, default=0.0)
+    p_vpass.add_argument("--consume", action="store_true")
+    p_vpass.add_argument("--json", action="store_true")
+
+    p_rev = sub.add_parser("revoke-pass", help="Revoke a MandalaPass JTI in replay ledger")
+    p_rev.add_argument("--jti", required=True)
+    p_rev.add_argument("--json", action="store_true")
+
+    p_eval = sub.add_parser("eval", help="Evaluate a tool call into GREEN/AMBER/RED")
+    p_eval.add_argument("--tool", required=True)
+    p_eval.add_argument("--cmd", default="")
+    p_eval.add_argument("--path", default="")
+    p_eval.add_argument("--session", default="cli-session")
+    p_eval.add_argument("--agent", default="hydrogen-builder")
+    p_eval.add_argument("--queue-amber", action="store_true")
+    p_eval.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    ldir = args.lakshmi_dir
+    subcmd = args.subcmd
+
+    if subcmd == "status":
+        st = lp.get_posture_state(ldir)
+        pending = lp.list_amber_triage(status="pending", limit=200, lakshmi_dir=ldir)
+        st["pending_amber_count"] = len(pending)
+        _emit(st, args.json)
+        return 0
+
+    if subcmd == "clock-in":
+        res = lp.clock_in(ldir)
+        _emit(res, args.json)
+        return 0
+
+    if subcmd == "clock-out":
+        res = lp.clock_out(ldir)
+        _emit(res, args.json)
+        return 0
+
+    if subcmd == "triage":
+        if args.action is not None:
+            if not args.target or args.target == "list":
+                sys.stderr.write("triage resolve requires a triage_id or pattern_hash target\n")
+                return 2
+            res = lp.resolve_amber_triage(
+                args.target,
+                action=args.action,
+                checker_id=args.checker,
+                lakshmi_dir=ldir,
+            )
+            _emit(res, args.json)
+            return 0 if res.get("ok") else 1
+        items = lp.list_amber_triage(status=args.status, limit=args.limit, lakshmi_dir=ldir)
+        _emit(items, args.json)
+        return 0
+
+    if subcmd == "verify-outcome":
+        t_args: dict[str, object] = {}
+        if args.cmd:
+            t_args["CommandLine"] = args.cmd
+        if args.path:
+            t_args["Path"] = args.path
+        res = lp.record_verified_outcome(
+            tool_name=args.tool,
+            args=t_args,
+            payload={"conversationId": args.session, "agentId": args.agent, "cwd": os.getcwd()},
+            exit_code=args.exit_code,
+            maker_id=args.maker,
+            checker_id=args.checker,
+            posture=args.posture,
+            lakshmi_dir=ldir,
+        )
+        _emit(res, args.json)
+        return 0 if res.get("accepted") else 1
+
+    if subcmd == "mint-pass":
+        ops = [x.strip() for x in args.ops.split(",") if x.strip()]
+        net_allow = [x.strip() for x in args.net_allowlist.split(",") if x.strip()]
+        tok = lp.mint_mandala_pass(
+            grantee_agent_id=args.agent,
+            scope_root=args.scope,
+            allowed_operations=ops,
+            ttl_s=args.ttl,
+            max_spend_usdc=args.max_spend_usdc,
+            net_allowlist=net_allow,
+            lakshmi_dir=ldir,
+        )
+        _emit(tok, args.json or True)
+        return 0
+
+    if subcmd == "verify-pass":
+        raw = args.pass_json
+        if os.path.isfile(raw):
+            raw = Path(raw).read_text(encoding="utf-8")
+        tok = json.loads(raw)
+        res = lp.verify_mandala_pass(
+            tok,
+            operation=args.op,
+            target_path=args.path,
+            agent_id=args.agent,
+            requested_spend_usdc=args.spend_usdc,
+            consume=args.consume,
+            lakshmi_dir=ldir,
+        )
+        _emit(res, args.json)
+        return 0 if res.get("ok") else 1
+
+    if subcmd == "revoke-pass":
+        res = lp.revoke_mandala_jti(args.jti, lakshmi_dir=ldir)
+        _emit(res, args.json)
+        return 0
+
+    if subcmd == "eval":
+        t_args = {}
+        if args.cmd:
+            t_args["CommandLine"] = args.cmd
+        if args.path:
+            t_args["Path"] = args.path
+        res = lp.evaluate_tool_call(
+            args.tool,
+            t_args,
+            {"conversationId": args.session, "agentId": args.agent, "cwd": os.getcwd()},
+            queue_amber=args.queue_amber,
+            lakshmi_dir=ldir,
+        )
+        _emit(res, args.json)
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

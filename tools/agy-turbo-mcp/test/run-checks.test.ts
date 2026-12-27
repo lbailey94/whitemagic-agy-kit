@@ -361,6 +361,28 @@ describe("run_checks", () => {
     assert.match(setsidRes.text, /unredirected `setsid`/i);
   });
 
+  it("truncates echoed command headers to <=160 chars for long inline scripts", async () => {
+    const longBody = "console.log('ok'); " + "/* " + "x".repeat(600) + " */";
+    const longCmd = `${nodeBin} -e "${longBody}"`;
+    const resFull = await runChecks({
+      outputMode: "full",
+      commands: [{ name: "long-inline", command: longCmd }],
+    });
+    assert.equal(resFull.isError, false);
+    const echoLine = resFull.text.split("\n").find((ln) => ln.startsWith("$ "));
+    assert.ok(echoLine, "Expected echoed '$ ...' line in full output");
+    assert.ok(echoLine.length <= 160, `Expected echoed '$ <cmd>' <=160 chars, got ${echoLine.length}`);
+    assert.ok(echoLine.endsWith("..."), "Expected truncated command header to end with '...'");
+
+    const resCompact = await runChecks({
+      outputMode: "compact",
+      noSqueeze: true,
+      commands: [{ name: "long-inline-compact", command: longCmd }],
+    });
+    assert.equal(resCompact.isError, false);
+    assert.ok(resCompact.text.length < 500, `Expected compact output <500 chars, got ${resCompact.text.length}`);
+  });
+
   if (process.platform === "win32") {
     it("executes PowerShell $env: variables, UTF-8 Unicode output, and cmdlets cleanly on Windows", async () => {
       const prev = process.env.AGY_FAST_PWSH_TEST;

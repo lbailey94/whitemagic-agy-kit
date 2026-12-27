@@ -235,6 +235,20 @@ def _kekkai_receipt_path() -> str:
     return os.path.join(os.path.expanduser("~"), ".local", "share", "whitemagic", "kekkai_trinity_receipts.jsonl")
 
 
+def _is_kekkai_test_fixture(payload_txt: str, ioc: str) -> bool:
+    if os.environ.get("WM_TEST_MODE") == "1":
+        return True
+    combined = f"{payload_txt or ''}\n{ioc or ''}"
+    return "evil-c2.example.org" in combined
+
+
+def _is_live_kekkai_receipt_path(rp: str) -> bool:
+    default_live = os.path.realpath(
+        os.path.join(os.path.expanduser("~"), ".local", "share", "whitemagic", "kekkai_trinity_receipts.jsonl")
+    )
+    return os.path.realpath(rp) == default_live
+
+
 def _append_kekkai_receipt(tool_name: str, decision: str, veto: bool, reason_code: str, payload_txt: str, ioc: str = "", wall_ms: float = 0.0) -> None:
     if os.environ.get("WM_KEKKAI_RECEIPTS_OFF") == "1":
         return
@@ -243,6 +257,8 @@ def _append_kekkai_receipt(tool_name: str, decision: str, veto: bool, reason_cod
         import time
 
         rp = _kekkai_receipt_path()
+        if _is_live_kekkai_receipt_path(rp) and _is_kekkai_test_fixture(payload_txt, ioc):
+            return
         os.makedirs(os.path.dirname(rp), exist_ok=True)
         ts_unix = int(time.time())
         input_sha = hashlib.sha256(str(payload_txt or "").encode("utf-8", errors="replace")).hexdigest()
@@ -387,17 +403,17 @@ def check_citadel_ioc_cmd(cmd: str):
 
 
 def _ambient_timeout_s() -> float:
-    """Return ambient tricameral socket timeout strictly <50ms (default 45ms)."""
-    raw = os.environ.get("WM_AMBIENT_TIMEOUT_MS", "45").strip()
+    """Return ambient tricameral socket timeout (default 220ms, clamped to [5ms, 500ms])."""
+    raw = os.environ.get("WM_AMBIENT_TIMEOUT_MS", "220").strip()
     try:
         ms = float(raw)
     except Exception:
-        ms = 45.0
-    return max(0.005, min(0.049, ms / 1000.0))
+        ms = 220.0
+    return max(0.005, min(0.500, ms / 1000.0))
 
 
 def _query_tricameral_socket(sock_path: str, req: dict, timeout_s: float | None = None):
-    """Non-blocking (<50ms) UNIX-socket query to resident Huginn/Muninn daemon; fails open on timeout/error.
+    """Non-blocking UNIX-socket query to resident Huginn/Muninn daemon; fails open on timeout/error.
 
     Returns (row_dict, timed_out_bool).
     """
@@ -406,7 +422,7 @@ def _query_tricameral_socket(sock_path: str, req: dict, timeout_s: float | None 
     import socket
     import time
 
-    t_lim = _ambient_timeout_s() if timeout_s is None else max(0.005, min(0.049, float(timeout_s)))
+    t_lim = _ambient_timeout_s() if timeout_s is None else max(0.005, min(0.500, float(timeout_s)))
     deadline = time.monotonic() + t_lim
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -2979,21 +2995,48 @@ def _collect_mutation_paths(tool_name, args):
     return paths
 
 
+def _is_reversible_draft_path(raw_path: str) -> bool:
+    """Return True for .md/.json drafts under SharedWorkspace/drafts/ or antigravity/brain/*/scratch/."""
+    import re
+
+    norm = str(raw_path or "").replace("\\", "/").strip()
+    if not norm:
+        return False
+    low = norm.lower()
+    if not (low.endswith(".md") or low.endswith(".json")):
+        return False
+    if "/sharedworkspace/drafts/" in low or low.startswith("sharedworkspace/drafts/"):
+        return True
+    return bool(re.search(r"(?:^|/)antigravity/brain/[^/]+/scratch/", low))
+
+
 def check_large_write_guard(tool_name, args):
-    """force_ask when an inline write_file payload exceeds WM_MAX_WRITE_BYTES (default 25 KB)."""
+    """force_ask when an inline write_file payload exceeds the byte cap (25 KB code/config, 64 KB reversible drafts)."""
     if tool_name != "write_file" or os.environ.get("WM_ALLOW_LARGE_WRITE") == "1":
         return None
     try:
         nbytes = len(str(args.get("Content") or args.get("content") or "").encode("utf-8"))
-        max_bytes = int(os.environ.get("WM_MAX_WRITE_BYTES", "25600"))
+        target_path = str(
+            args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("file_path") or args.get("target_file") or ""
+        )
+        is_draft = _is_reversible_draft_path(target_path)
+        env_cap = os.environ.get("WM_MAX_WRITE_BYTES", "").strip()
+        if env_cap:
+            max_bytes = int(env_cap)
+        else:
+            max_bytes = 65536 if is_draft else 25600
     except Exception:
         return None
     if nbytes > max_bytes:
+        cap_kb = max_bytes // 1024
+        kind = "reversible .md/.json draft" if is_draft else "code/config"
         return {
             "decision": "force_ask",
             "reason": (
-                f"[Large Write Guard] Inline write_file payload is {nbytes / 1024:.1f} KB (>25 KB), causing context spills. "
-                "Generate via a compact local script in run_command instead, or confirm to write inline."
+                f"[Large Write Guard] Inline write_file payload is {nbytes / 1024:.1f} KB (>{cap_kb} KB cap for {kind}), "
+                "causing context spills. Script-first fix: write via a short python3/cat heredoc in run_command "
+                "(e.g. `cat <<'EOF' > <path>` or `python3 -c \"from pathlib import Path; Path(...).write_text(...)\"`), "
+                "or confirm to write inline."
             ),
         }
     return None
@@ -4645,23 +4688,60 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
         elif exec_basename in ("npm", "pip", "pip3", "cargo") and subcmd in ("install", "add", "publish", "update"):
             cmd_network = True
     else:
-        flag_shape = ",".join(sorted(str(k) for k in args.keys() if k not in ("Content", "Replacement", "Target"))[:10])
+        if tool_name == "call_mcp_tool":
+            srv = str(args.get("ServerName") or "").strip()
+            t_sub = str(args.get("ToolName") or "").strip()
+            exec_basename = f"{srv}:{t_sub}" if (srv or t_sub) else tool_name
+        elif args.get("action") or args.get("Action"):
+            exec_basename = str(args.get("action") or args.get("Action") or "").strip()
+        elif tool_name in (
+            "edit_file",
+            "write_file",
+            "read_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "write_to_file",
+            "Read",
+            "Write",
+            "Edit",
+            "StrReplace",
+        ):
+            p = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
+            ext = os.path.splitext(p)[1].lower().lstrip(".") if p else ""
+            exec_basename = f"{tool_name}:{ext}" if ext else tool_name
+        else:
+            exec_basename = tool_name
+        flag_shape = ",".join(sorted(str(k) for k in args.keys() if k not in ("Content", "content", "Replacement", "Target"))[:10])
 
     target_path = str(
         args.get("Path")
         or args.get("TargetFile")
         or args.get("DirectoryPath")
+        or args.get("path")
+        or args.get("file_path")
         or args.get("cwd")
+        or args.get("Cwd")
         or payload.get("cwd")
         or ""
     )
+    if not target_path and isinstance(args.get("edits"), list) and args["edits"]:
+        first_ed = args["edits"][0]
+        if isinstance(first_ed, dict):
+            target_path = str(first_ed.get("path") or "")
+
     if ".local/share/lakshmi" in target_path:
         scope_root_class = "lakshmi_state"
+    elif "SharedWorkspace/drafts" in target_path:
+        scope_root_class = "shared_drafts"
+    elif "SharedWorkspace/board" in target_path:
+        scope_root_class = "shared_board"
     elif "SharedWorkspace" in target_path:
         scope_root_class = "shared_workspace"
+    elif ("antigravity/brain/" in target_path and "/scratch" in target_path) or ".gemini/antigravity/scratch" in target_path:
+        scope_root_class = "agy_scratch"
     elif "/repos/" in target_path or "Desktop/front burner/repos" in target_path:
         scope_root_class = "repo_workspace"
-    elif target_path.startswith("/tmp"):
+    elif target_path.startswith("/tmp") or target_path.startswith("/var/tmp"):
         scope_root_class = "tmp_scratch"
     elif any(seg in target_path for seg in ("/.ssh", "/etc/", "/usr/")):
         scope_root_class = "system_or_external"
@@ -4844,6 +4924,20 @@ def _record_xp_shadow_observation(tool_name: str, args: dict, payload: dict, cmd
         return None
 
 
+def _evaluate_wedge_a_lane_promoter(tool_name: str, args: dict, payload: dict, cmds: list[str]) -> dict | None:
+    """Opt-in Wedge A 3-lane promoter gate when WM_LANE_PROMOTER=1."""
+    if os.environ.get("WM_LANE_PROMOTER") != "1":
+        return None
+    try:
+        hooks_dir = os.path.dirname(os.path.abspath(__file__))
+        if hooks_dir not in sys.path:
+            sys.path.insert(0, hooks_dir)
+        import lane_promoter
+        return lane_promoter.evaluate_hook_payload(tool_name, args, payload, cmds)
+    except Exception:
+        return None
+
+
 def main():
     global _CLIFF_SHIELD_MSG, _V3C_ADVISORY, _SIM_PREWARN_MSG
     _CLIFF_SHIELD_MSG = ""
@@ -4956,6 +5050,11 @@ def main():
                 })
                 return
 
+    if os.environ.get("WM_LANE_PROMOTER") == "1":
+        lp_decision = _evaluate_wedge_a_lane_promoter(tool_name, args, payload, cmds)
+        if lp_decision:
+            emit(lp_decision)
+            return
     _record_xp_shadow_observation(tool_name, args, payload, cmds)
 
     conv_id_main = str(payload.get("conversationId") or "")

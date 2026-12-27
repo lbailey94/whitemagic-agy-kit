@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+"""wm-refinery — WhiteMagic Local Worktree Refinery (Jujutsu + Git Worktree)."""
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+_TOOLS_PKG = Path(__file__).resolve().parents[1] / "tools" / "wm-refinery"
+if str(_TOOLS_PKG.parent) not in sys.path:
+    sys.path.insert(0, str(_TOOLS_PKG.parent))
+
+# Load package from hyphenated directory `tools/wm-refinery` as `wm_refinery`
+_SPEC = importlib.util.spec_from_file_location(
+    "wm_refinery",
+    str(_TOOLS_PKG / "__init__.py"),
+    submodule_search_locations=[str(_TOOLS_PKG)],
+)
+assert _SPEC is not None and _SPEC.loader is not None
+_PKG = importlib.util.module_from_spec(_SPEC)
+sys.modules["wm_refinery"] = _PKG
+_SPEC.loader.exec_module(_PKG)
+
+from wm_refinery.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())
