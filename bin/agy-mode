@@ -23,12 +23,28 @@ from pathlib import Path
 
 PROFILES = {
     "longevity": {
+        "model": "Gemini 4 Hydrogen (Medium)",
+        "desc": "Default worker/build/execution/refactor/fix builder ($2.06/100r, high cache)",
+    },
+    "worker": {
+        "model": "Gemini 4 Hydrogen (Medium)",
+        "desc": "Alias for longevity: execution/build/refactor/fix worker ($2.06/100r)",
+    },
+    "longevity-high": {
         "model": "Gemini 4 Hydrogen (High)",
-        "desc": "Session-pinned high-cache builder (89-95% hit, ~10-13k unc/turn, universal Hydrogen default)",
+        "desc": "Heavy multi-file Hydrogen builder ($3.51/100r, 89-95% hit)",
     },
     "longevity-xhigh": {
         "model": "Gemini 4 Hydrogen (XHigh)",
         "desc": "Extended-thinking Hydrogen builder when deeper reasoning outweighs higher uncached/turn",
+    },
+    "verifier": {
+        "model": "Gemini 4 Hydrogen (Low)",
+        "desc": "Low-tier verifier/audit/triage/scout profile ($0.97/100r)",
+    },
+    "coordinator": {
+        "model": "Gemini 4 Neon (High)",
+        "desc": "Coordinator/review/discussion/deep-research profile ($5.62/100r; keep <=30% stops, rollover <=135k)",
     },
     "orchestrator": {
         "model": "Orchestrator",
@@ -140,6 +156,20 @@ def main():
     agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
     p = PROFILES[profile]
     extra = [a for a in cleaned[1:] if a != "--"]
+    target_model = p["model"]
+    for idx, tok in enumerate(extra):
+        if tok == "--model" and idx + 1 < len(extra):
+            target_model = extra[idx + 1]
+        elif tok.startswith("--model="):
+            target_model = tok.split("=", 1)[1]
+    if any(b in target_model.lower() for b in ("claude", "grok")):
+        sys.stderr.write(f"agy-mode: policy violation (NO_CLAUDE=1, NO_GROK=1): disallowed model '{target_model}'\n")
+        sys.exit(2)
+    active_model = os.environ.get("WM_SESSION_MODEL", "").strip()
+    if active_model and active_model.lower() != target_model.lower():
+        sys.stderr.write(
+            f"agy-mode: WARN mid-pool model flip ({active_model} -> {target_model}) degrades KV prefix cache\n"
+        )
     cmd = [agy_bin, "--model", p["model"]] + extra
     if dry_run:
         print(" ".join(cmd))
