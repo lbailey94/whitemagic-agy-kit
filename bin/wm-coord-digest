@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""
+wm-coord-digest — Fast (<1s, <=2.5KB) $0 local coordinator digest.
+Summarizes 60m receipts, active Sangha roster, board deltas, dirty repos,
+and daily AGY telemetry so Neon coordinators avoid burning 126k in 5 turns.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+HARD_MAX_BYTES = 2500
+
+
+def _parse_ts(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _tail_lines(path: Path, max_bytes: int = 262_144) -> list[str]:
+    if not path.is_file():
+        return []
+    try:
+        sz = path.stat().st_size
+        with open(path, "rb") as fh:
+            if sz > max_bytes:
+                fh.seek(sz - max_bytes)
+                fh.readline()
+            return fh.read().decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _collect_receipts_60m(home: Path, cutoff_60m: float) -> dict[str, Any]:
+    wm_share = home / ".local" / "share" / "whitemagic"
+
+    pours = 0
+    tracks: list[str] = []
+    wf_root = wm_share / "waterfall"
+    if wf_root.is_dir():
+        for chain_p in sorted(wf_root.glob("*/chain.jsonl")):
+            t_hit = False
+            for ln in _tail_lines(chain_p, 65_536):
+                if not ln.strip():
+                    continue
+                try:
+                    rec = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                ts = _parse_ts(rec.get("timestamp_utc") or rec.get("ts_utc") or rec.get("ts"))
+                if ts is not None and ts >= cutoff_60m:
+                    pours += 1
+                    t_hit = True
+            if t_hit:
+                tracks.append(chain_p.parent.name)
+
+    kekkai_total = kekkai_vetoes = 0
+    for ln in _tail_lines(wm_share / "kekkai_trinity_receipts.jsonl", 131_072):
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        ts = _parse_ts(rec.get("ts_unix") or rec.get("ts"))
+        if ts is not None and ts >= cutoff_60m:
+            kekkai_total += 1
+            if rec.get("veto"):
+                kekkai_vetoes += 1
+
+    cpr_count = 0
+    for ln in _tail_lines(wm_share / "cpr_receipts.jsonl", 65_536):
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        ts = _parse_ts(rec.get("ts_unix") or rec.get("timestamp_utc") or rec.get("ts"))
+        if ts is not None and ts >= cutoff_60m:
+            cpr_count += 1
+
+    sq_cmds = sq_raw = sq_out = 0
+    for ln in _tail_lines(wm_share / "wm_squeeze_stats.jsonl", 131_072):
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        ts = _parse_ts(rec.get("ts"))
+        if ts is not None and ts >= cutoff_60m:
+            sq_cmds += 1
+            sq_raw += int(rec.get("raw") or 0)
+            sq_out += int(rec.get("out") or 0)
+    sq_pct = round(100.0 * (1.0 - sq_out / sq_raw), 1) if sq_raw > 0 else 0.0
+
+    return {
+        "pours": pours,
+        "tracks": tracks[:6],
+        "kekkai": kekkai_total,
+        "kekkai_vetoes": kekkai_vetoes,
+        "cpr": cpr_count,
+        "squeeze_cmds": sq_cmds,
+        "squeeze_saved_pct": sq_pct,
+    }
+
+
+def _collect_sangha_roster(home: Path, *, allow_http: bool = True) -> dict[str, Any]:
+    active = archived = 0
+    names: list[str] = []
+    found_db = False
+    for cand in (
+        home / ".local" / "share" / "whitemagic" / "sangha_ide_chat.db",
+        home / ".local" / "state" / "sangha" / "ide_chat.db",
+        home / ".local" / "share" / "whitemagic" / "ide_chat.db",
+        home / "SharedWorkspace" / "ide_chat.db",
+    ):
+        if not cand.is_file():
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{cand}?mode=ro", uri=True, timeout=0.2)
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "sessions" in tables:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+                if "archived" in cols:
+                    active = int(conn.execute("SELECT COUNT(*) FROM sessions WHERE coalesce(archived,0)=0").fetchone()[0])
+                    archived = int(conn.execute("SELECT COUNT(*) FROM sessions WHERE coalesce(archived,0)!=0").fetchone()[0])
+                    label_col = "name" if "name" in cols else ("title" if "title" in cols else ("session_id" if "session_id" in cols else "id"))
+                    order_col = "updated_at" if "updated_at" in cols else ("created_at" if "created_at" in cols else label_col)
+                    rows = conn.execute(
+                        f"SELECT {label_col} FROM sessions WHERE coalesce(archived,0)=0 ORDER BY {order_col} DESC LIMIT 5"
+                    ).fetchall()
+                    names = [str(r[0])[:28] for r in rows if r and r[0]]
+                    found_db = True
+            conn.close()
+            if found_db:
+                break
+        except Exception:
+            pass
+
+    if not found_db and allow_http:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8787/api/chat/sessions", timeout=0.25) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                sess = data.get("sessions") or []
+                if isinstance(sess, list):
+                    act_list = [s for s in sess if not s.get("archived")]
+                    active = len(act_list)
+                    archived = len(sess) - active
+                    names = [str(s.get("name") or s.get("title") or s.get("id") or "")[:28] for s in act_list[:5]]
+                    found_db = True
+        except Exception:
+            pass
+
+    return {"available": found_db, "active": active, "archived": archived, "names": names}
+
+
+def _collect_board_deltas(board_dir: Path, cutoff_60m: float, now_ts: float) -> dict[str, Any]:
+    recent = 0
+    newest: list[tuple[float, str]] = []
+    if board_dir.is_dir():
+        try:
+            for entry in os.scandir(board_dir):
+                if not entry.name.endswith(".md"):
+                    continue
+                st = entry.stat()
+                if st.st_mtime >= cutoff_60m:
+                    recent += 1
+                newest.append((st.st_mtime, entry.name))
+        except OSError:
+            pass
+    newest.sort(reverse=True)
+    top = [f"{name}({max(0, int((now_ts - mt) // 60))}m)" for mt, name in newest[:5]]
+    return {"recent_count": recent, "total_md": len(newest), "newest": top}
+
+
+def _collect_dirty_repos(repos_dir: Path, *, allow_git: bool = True, budget_s: float = 0.45) -> dict[str, Any]:
+    if not allow_git or not repos_dir.is_dir():
+        return {"scanned": 0, "dirty": [], "clean": 0}
+    t_end = time.monotonic() + budget_s
+    dirty: list[str] = []
+    scanned = clean = 0
+    try:
+        candidates = sorted(p for p in repos_dir.iterdir() if p.is_dir() and (p / ".git").exists())
+    except OSError:
+        candidates = []
+    for repo in candidates:
+        if time.monotonic() > t_end:
+            break
+        scanned += 1
+        try:
+            cp = subprocess.run(
+                ["git", "-C", str(repo), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=0.2,
+            )
+            if cp.returncode == 0:
+                lines = [ln for ln in cp.stdout.splitlines() if ln.strip()]
+                if lines:
+                    dirty.append(f"{repo.name}({len(lines)})")
+                else:
+                    clean += 1
+        except Exception:
+            continue
+    return {"scanned": scanned, "dirty": dirty[:8], "clean": clean}
+
+
+def _collect_daily_agy(home: Path, cutoff_24h: float) -> dict[str, Any]:
+    wm_share = home / ".local" / "share" / "whitemagic"
+    entries = spills = 0
+    hits: list[float] = []
+    models: dict[str, int] = {}
+    for ln in _tail_lines(wm_share / "agy_telemetry.jsonl", 262_144):
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        ts = _parse_ts(rec.get("ts_epoch") or rec.get("ts"))
+        if ts is None or ts < cutoff_24h:
+            continue
+        entries += 1
+        spills += int(rec.get("spills") or 0)
+        hp = rec.get("last_hit_pct")
+        if isinstance(hp, (int, float)):
+            hits.append(float(hp))
+        mdl = str(rec.get("model") or "").strip()
+        if mdl:
+            models[mdl] = models.get(mdl, 0) + 1
+
+    sq_cmds = sq_raw = sq_out = 0
+    for ln in _tail_lines(wm_share / "wm_squeeze_stats.jsonl", 262_144):
+        if not ln.strip():
+            continue
+        try:
+            rec = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        ts = _parse_ts(rec.get("ts"))
+        if ts is None or ts < cutoff_24h:
+            continue
+        sq_cmds += 1
+        sq_raw += int(rec.get("raw") or 0)
+        sq_out += int(rec.get("out") or 0)
+
+    return {
+        "entries": entries,
+        "avg_hit_pct": round(sum(hits) / len(hits), 1) if hits else 0.0,
+        "spills": spills,
+        "top_models": dict(sorted(models.items(), key=lambda kv: -kv[1])[:2]),
+        "sq_cmds_24h": sq_cmds,
+        "sq_saved_pct_24h": round(100.0 * (1.0 - sq_out / sq_raw), 1) if sq_raw > 0 else 0.0,
+    }
+
+
+def _cap_utf8(text: str, max_bytes: int = HARD_MAX_BYTES) -> str:
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text
+    suffix = "\n...[capped <=2.5KB]"
+    keep = max(0, max_bytes - len(suffix.encode("utf-8")))
+    return raw[:keep].decode("utf-8", errors="ignore").rstrip() + suffix
+
+
+def format_markdown(payload: dict[str, Any]) -> str:
+    r = payload["receipts_60m"]
+    s = payload["sangha_roster"]
+    b = payload["board_deltas"]
+    g = payload["dirty_repos"]
+    a = payload["agy_daily"]
+    lines = [
+        f"# wm-coord-digest ({payload['window_min']}m | {payload['elapsed_ms']}ms | $0)",
+        f"- **Receipts ({payload['window_min']}m):** pours={r['pours']} tracks={','.join(r['tracks']) or 'none'} | kekkai={r['kekkai']} (veto={r['kekkai_vetoes']}) | cpr={r['cpr']} | squeeze={r['squeeze_cmds']} ({r['squeeze_saved_pct']}% saved)",
+        f"- **Sangha Roster:** active={s['active']} archived={s['archived']}" + (f" ({', '.join(s['names'])})" if s["names"] else (" (db/http unavailable)" if not s["available"] else "")),
+        f"- **Board Deltas:** {b['recent_count']}/{b['total_md']} modified; newest: {', '.join(b['newest']) or 'none'}",
+        f"- **Dirty Repos:** {len(g['dirty'])}/{g['scanned']} dirty ({', '.join(g['dirty']) or 'all clean'})",
+        f"- **AGY 24h Telemetry:** stops={a['entries']} hit={a['avg_hit_pct']}% spills={a['spills']} | squeeze24h={a['sq_cmds_24h']} ({a['sq_saved_pct_24h']}% saved) | models={a['top_models']}",
+    ]
+    return _cap_utf8("\n".join(lines) + "\n", HARD_MAX_BYTES)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="wm-coord-digest", description="Fast (<1s, <=2.5KB) $0 local coordinator digest.")
+    ap.add_argument("--minutes", type=int, default=60, help="Lookback window in minutes for receipts/board (default 60).")
+    ap.add_argument("--json", action="store_true", help="Emit compact JSON (<=2.5KB).")
+    ap.add_argument("--markdown", action="store_true", help="Emit compact markdown (default, <=2.5KB).")
+    ap.add_argument("--dry-run", action="store_true", help="Skip HTTP and git subprocesses.")
+    ap.add_argument("--no-http", action="store_true", help="Skip localhost Sangha HTTP fallback.")
+    ap.add_argument("--no-git", action="store_true", help="Skip git status scan.")
+    ap.add_argument("--home", type=str, default=None, help="Override HOME directory.")
+    ap.add_argument("--repos-dir", type=str, default=None, help="Override repos directory.")
+    ap.add_argument("--board-dir", type=str, default=None, help="Override SharedWorkspace/board directory.")
+    args = ap.parse_args(argv)
+
+    t0 = time.monotonic()
+    now_ts = time.time()
+    win_min = max(1, int(args.minutes))
+    cutoff_win = now_ts - (win_min * 60)
+    cutoff_24h = now_ts - 86400
+
+    home = Path(args.home or os.environ.get("WM_HOME") or Path.home())
+    repos_dir = Path(args.repos_dir or os.environ.get("WM_REPOS_DIR") or (home / "Desktop" / "front burner" / "repos"))
+    board_dir = Path(args.board_dir or os.environ.get("WM_BOARD_DIR") or (home / "SharedWorkspace" / "board"))
+
+    payload: dict[str, Any] = {
+        "schema": "wm.coord.digest/1.0",
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "window_min": win_min,
+        "receipts_60m": _collect_receipts_60m(home, cutoff_win),
+        "sangha_roster": _collect_sangha_roster(home, allow_http=not (args.dry_run or args.no_http)),
+        "board_deltas": _collect_board_deltas(board_dir, cutoff_win, now_ts),
+        "dirty_repos": _collect_dirty_repos(repos_dir, allow_git=not (args.dry_run or args.no_git)),
+        "agy_daily": _collect_daily_agy(home, cutoff_24h),
+    }
+    payload["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+
+    if args.json:
+        out = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        if len(out.encode("utf-8")) > HARD_MAX_BYTES:
+            payload["board_deltas"]["newest"] = payload["board_deltas"]["newest"][:2]
+            payload["dirty_repos"]["dirty"] = payload["dirty_repos"]["dirty"][:4]
+            out = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        print(out)
+    else:
+        print(format_markdown(payload), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -235,6 +235,20 @@ def _kekkai_receipt_path() -> str:
     return os.path.join(os.path.expanduser("~"), ".local", "share", "whitemagic", "kekkai_trinity_receipts.jsonl")
 
 
+def _is_kekkai_test_fixture(payload_txt: str, ioc: str) -> bool:
+    if os.environ.get("WM_TEST_MODE") == "1":
+        return True
+    combined = f"{payload_txt or ''}\n{ioc or ''}"
+    return "evil-c2.example.org" in combined
+
+
+def _is_live_kekkai_receipt_path(rp: str) -> bool:
+    default_live = os.path.realpath(
+        os.path.join(os.path.expanduser("~"), ".local", "share", "whitemagic", "kekkai_trinity_receipts.jsonl")
+    )
+    return os.path.realpath(rp) == default_live
+
+
 def _append_kekkai_receipt(tool_name: str, decision: str, veto: bool, reason_code: str, payload_txt: str, ioc: str = "", wall_ms: float = 0.0) -> None:
     if os.environ.get("WM_KEKKAI_RECEIPTS_OFF") == "1":
         return
@@ -243,6 +257,8 @@ def _append_kekkai_receipt(tool_name: str, decision: str, veto: bool, reason_cod
         import time
 
         rp = _kekkai_receipt_path()
+        if _is_live_kekkai_receipt_path(rp) and _is_kekkai_test_fixture(payload_txt, ioc):
+            return
         os.makedirs(os.path.dirname(rp), exist_ok=True)
         ts_unix = int(time.time())
         input_sha = hashlib.sha256(str(payload_txt or "").encode("utf-8", errors="replace")).hexdigest()
@@ -2979,21 +2995,48 @@ def _collect_mutation_paths(tool_name, args):
     return paths
 
 
+def _is_reversible_draft_path(raw_path: str) -> bool:
+    """Return True for .md/.json drafts under SharedWorkspace/drafts/ or antigravity/brain/*/scratch/."""
+    import re
+
+    norm = str(raw_path or "").replace("\\", "/").strip()
+    if not norm:
+        return False
+    low = norm.lower()
+    if not (low.endswith(".md") or low.endswith(".json")):
+        return False
+    if "/sharedworkspace/drafts/" in low or low.startswith("sharedworkspace/drafts/"):
+        return True
+    return bool(re.search(r"(?:^|/)antigravity/brain/[^/]+/scratch/", low))
+
+
 def check_large_write_guard(tool_name, args):
-    """force_ask when an inline write_file payload exceeds WM_MAX_WRITE_BYTES (default 25 KB)."""
+    """force_ask when an inline write_file payload exceeds the byte cap (25 KB code/config, 64 KB reversible drafts)."""
     if tool_name != "write_file" or os.environ.get("WM_ALLOW_LARGE_WRITE") == "1":
         return None
     try:
         nbytes = len(str(args.get("Content") or args.get("content") or "").encode("utf-8"))
-        max_bytes = int(os.environ.get("WM_MAX_WRITE_BYTES", "25600"))
+        target_path = str(
+            args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("file_path") or args.get("target_file") or ""
+        )
+        is_draft = _is_reversible_draft_path(target_path)
+        env_cap = os.environ.get("WM_MAX_WRITE_BYTES", "").strip()
+        if env_cap:
+            max_bytes = int(env_cap)
+        else:
+            max_bytes = 65536 if is_draft else 25600
     except Exception:
         return None
     if nbytes > max_bytes:
+        cap_kb = max_bytes // 1024
+        kind = "reversible .md/.json draft" if is_draft else "code/config"
         return {
             "decision": "force_ask",
             "reason": (
-                f"[Large Write Guard] Inline write_file payload is {nbytes / 1024:.1f} KB (>25 KB), causing context spills. "
-                "Generate via a compact local script in run_command instead, or confirm to write inline."
+                f"[Large Write Guard] Inline write_file payload is {nbytes / 1024:.1f} KB (>{cap_kb} KB cap for {kind}), "
+                "causing context spills. Script-first fix: write via a short python3/cat heredoc in run_command "
+                "(e.g. `cat <<'EOF' > <path>` or `python3 -c \"from pathlib import Path; Path(...).write_text(...)\"`), "
+                "or confirm to write inline."
             ),
         }
     return None

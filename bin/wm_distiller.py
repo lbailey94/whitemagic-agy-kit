@@ -563,6 +563,24 @@ def distill_context(
     )
 
 
+_TOOL_WRAPPER_NOISE_RE = re.compile(
+    r"^\s*(?:-\s*)?(?:\[GENERIC\]\s*)?(?:Created At:|Completed At:)\s*",
+    re.IGNORECASE,
+)
+
+
+def _is_tool_wrapper_noise(item: str) -> bool:
+    """Return True if a line is raw [GENERIC] Created At: / Completed At: tool-wrapper metadata."""
+    s = str(item or "").strip()
+    if not s:
+        return True
+    if _TOOL_WRAPPER_NOISE_RE.match(s):
+        return True
+    if "[GENERIC]" in s and ("Created At:" in s or "Completed At:" in s):
+        return True
+    return False
+
+
 def format_crystal_markdown(
     data: dict[str, Any],
     *,
@@ -581,7 +599,8 @@ def format_crystal_markdown(
         "",
         "## Completed",
     ]
-    completed = data.get("completed") or []
+    raw_completed = data.get("completed") or []
+    completed = [str(item).strip() for item in raw_completed if not _is_tool_wrapper_noise(str(item))]
     lines.extend([f"- {item}" for item in completed] if completed else ["- (none)"])
     lines.extend(["", "## Next Actions"])
     next_actions = data.get("next_actions") or []

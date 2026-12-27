@@ -889,6 +889,10 @@ class DeterministicCpuBackend:
         next_actions: list[str] = []
         blockers: list[str] = []
         for st in steps[-16:]:
+            if "[GENERIC]" in st and ("Created At:" in st or "Completed At:" in st):
+                continue
+            if re.match(r"^\s*(?:-\s*)?(?:\[GENERIC\]\s*)?(?:Created At:|Completed At:)\s*", st, re.IGNORECASE):
+                continue
             low = st.lower()
             clipped = _clip_utf8(st, 150)
             if any(w in low for w in ("blocker", "blocked", "failed", "error:", "exception")):
