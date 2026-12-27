@@ -36,6 +36,25 @@ pub(crate) fn kekkai_receipt_path_rs() -> PathBuf {
     PathBuf::from(home).join(".local/share/whitemagic/kekkai_trinity_receipts.jsonl")
 }
 
+fn is_kekkai_test_fixture_rs(payload_txt: &str, ioc_str: &str) -> bool {
+    if env::var("WM_TEST_MODE").ok().as_deref() == Some("1") {
+        return true;
+    }
+    payload_txt.contains("evil-c2.example.org") || ioc_str.contains("evil-c2.example.org")
+}
+
+fn is_live_kekkai_receipt_path_rs(path: &Path) -> bool {
+    let home = env::var("HOME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/tmp".to_string());
+    let default_live = PathBuf::from(home).join(".local/share/whitemagic/kekkai_trinity_receipts.jsonl");
+    if path == default_live {
+        return true;
+    }
+    match (fs::canonicalize(path), fs::canonicalize(&default_live)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub(crate) fn append_kekkai_receipt_rs(
     tool: &str,
     decision: &str,
@@ -49,6 +68,10 @@ pub(crate) fn append_kekkai_receipt_rs(
         return;
     }
     let path = kekkai_receipt_path_rs();
+    let ioc_str = ioc.unwrap_or("");
+    if is_live_kekkai_receipt_path_rs(&path) && is_kekkai_test_fixture_rs(payload_txt, ioc_str) {
+        return;
+    }
     if let Some(par) = path.parent() {
         let _ = fs::create_dir_all(par);
     }
@@ -708,6 +731,28 @@ pub(crate) fn check_edict_lease_guard_rs(
     None
 }
 
+fn is_reversible_draft_path_rs(raw_path: &str) -> bool {
+    let norm = raw_path.replace('\\', "/").trim().to_ascii_lowercase();
+    if norm.is_empty() || !(norm.ends_with(".md") || norm.ends_with(".json")) {
+        return false;
+    }
+    if norm.contains("/sharedworkspace/drafts/") || norm.starts_with("sharedworkspace/drafts/") {
+        return true;
+    }
+    if let Some(pos) = norm.find("antigravity/brain/") {
+        let before_ok = pos == 0 || norm.as_bytes()[pos - 1] == b'/';
+        if before_ok {
+            let rest = &norm[pos + "antigravity/brain/".len()..];
+            if let Some(slash) = rest.find('/') {
+                if slash > 0 && rest[slash..].starts_with("/scratch/") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn check_large_write_guard_rs(tool_name: &str, args: &HashMap<String, String>) -> Option<String> {
     if tool_name != "write_file" || env::var("WM_ALLOW_LARGE_WRITE").ok().as_deref() == Some("1") {
         return None;
@@ -717,14 +762,27 @@ pub(crate) fn check_large_write_guard_rs(tool_name: &str, args: &HashMap<String,
         .or_else(|| args.get("content"))
         .map(|s| s.len())
         .unwrap_or(0);
+    let target_path = args
+        .get("Path")
+        .or_else(|| args.get("path"))
+        .or_else(|| args.get("TargetFile"))
+        .or_else(|| args.get("file_path"))
+        .or_else(|| args.get("target_file"))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let is_draft = is_reversible_draft_path_rs(target_path);
     let max_bytes: usize = env::var("WM_MAX_WRITE_BYTES")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(25_600);
+        .unwrap_or(if is_draft { 65_536 } else { 25_600 });
     if nbytes > max_bytes {
+        let cap_kb = max_bytes / 1024;
+        let kind = if is_draft { "reversible .md/.json draft" } else { "code/config" };
         return Some(format!(
-            "[Large Write Guard] Inline write_file payload is {:.1} KB (>25 KB), causing context spills. Generate via a compact local script in run_command instead, or confirm to write inline.",
-            nbytes as f64 / 1024.0
+            "[Large Write Guard] Inline write_file payload is {:.1} KB (>{} KB cap for {}), causing context spills. Script-first fix: write via a short python3/cat heredoc in run_command (e.g. `cat <<'EOF' > <path>` or `python3 -c \"from pathlib import Path; Path(...).write_text(...)\"`), or confirm to write inline.",
+            nbytes as f64 / 1024.0,
+            cap_kb,
+            kind
         ));
     }
     None
