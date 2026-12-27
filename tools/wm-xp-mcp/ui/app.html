@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lakshmi XP Cockpit</title>
+<style>
+:root{--bg:var(--color-background-primary,#0d1117);--bg2:var(--color-background-secondary,#161b22);--bg3:var(--color-background-tertiary,#1f2630);--fg:var(--color-text-primary,#e6edf3);--fg2:var(--color-text-secondary,#8b949e);--bd:var(--color-border-primary,#30363d);--ok:#3fb950;--warn:#d29922;--err:#f85149;--acc:#58a6ff;--font:var(--font-sans,system-ui,-apple-system,sans-serif)}
+*{box-sizing:border-box}body{margin:0;padding:10px;background:var(--bg);color:var(--fg);font:13px/1.4 var(--font)}
+.card{background:var(--bg2);border:1px solid var(--bd);border-radius:8px;padding:10px;margin-bottom:8px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.badge{display:inline-block;padding:2px 7px;border-radius:99px;font-size:11px;font-weight:600;border:1px solid var(--bd);background:var(--bg3)}
+.ok{color:var(--ok);border-color:var(--ok)}.warn{color:var(--warn);border-color:var(--warn)}.err{color:var(--err);border-color:var(--err)}
+.bar{height:7px;background:var(--bg3);border-radius:99px;overflow:hidden;margin:4px 0 7px}.fill{height:100%;background:var(--acc);transition:width .2s}
+.fill.ap{background:var(--ok)}
+button,select{background:var(--bg3);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer}
+button:hover{border-color:var(--acc)}button.primary{border-color:var(--acc);color:var(--acc)}
+.tabs{display:flex;gap:6px;margin-bottom:8px}.tab.active{background:var(--acc);color:#0d1117;border-color:var(--acc);font-weight:600}
+.qitem{border:1px solid var(--bd);border-radius:6px;padding:8px;margin-top:6px;background:var(--bg)}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;color:var(--fg2);word-break:break-all}
+svg{width:100%;height:340px;background:var(--bg);border:1px solid var(--bd);border-radius:8px}
+.grid-wrap{display:grid;grid-template-columns:1fr;gap:8px}@media(min-width:720px){.grid-wrap{grid-template-columns:2fr 1fr}}
+.node{cursor:pointer}.node text{font-size:9px;fill:var(--fg);pointer-events:none}
+.muted{color:var(--fg2);font-size:12px}
+</style>
+</head>
+<body>
+<div id="app">Loading Lakshmi XP Cockpit...</div>
+<script>
+(() => {
+  let state = null, view = 'auto', selectedNodeId = null, rpcId = 1;
+  const pending = new Map();
+  const root = document.getElementById('app');
+
+  function sendRpc(method, params) {
+    const id = rpcId++;
+    window.parent.postMessage({ jsonrpc: '2.0', id, method, params }, '*');
+    return new Promise((res, rej) => {
+      pending.set(id, { res, rej });
+      setTimeout(() => { if (pending.has(id)) { pending.delete(id); rej(new Error('timeout')); } }, 8000);
+    });
+  }
+  function notify(method, params) {
+    window.parent.postMessage({ jsonrpc: '2.0', method, params }, '*');
+  }
+  async function callTool(name, args) {
+    const r = await sendRpc('tools/call', { name, arguments: args || {} });
+    return r && r.structuredContent ? r.structuredContent : r;
+  }
+  function applyVars(vars) {
+    if (!vars) return;
+    for (const [k, v] of Object.entries(vars)) document.documentElement.style.setProperty(k, v);
+  }
+  window.addEventListener('message', (ev) => {
+    const m = ev.data;
+    if (!m || m.jsonrpc !== '2.0') return;
+    if (m.id && pending.has(m.id)) {
+      const { res, rej } = pending.get(m.id); pending.delete(m.id);
+      m.error ? rej(m.error) : res(m.result);
+      return;
+    }
+    if (m.method === 'ui/notifications/tool-result' && m.params?.structuredContent) {
+      state = m.params.structuredContent; render();
+    } else if (m.method === 'ui/notifications/host-context-changed') {
+      applyVars(m.params?.styles?.variables);
+    }
+  });
+
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function pct(a, b) { return b > 0 ? Math.min(100, Math.round((a / b) * 100)) : 0; }
+
+  async function refresh() {
+    const a = state?.active_agent?.agent_id || 'hydrogen-builder';
+    state = await callTool('wm_xp_get_snapshot', { agent_id: a });
+    render();
+  }
+
+  async function doTriage(hash, dec, obsId) {
+    const a = state.active_agent.agent_id;
+    await callTool('wm_xp_triage_decision', { agent_id: a, pattern_hash: hash, decision: dec, observation_id: obsId });
+    await refresh();
+  }
+
+  async function togglePosture(posture) {
+    const a = state.active_agent.agent_id;
+    await callTool('wm_xp_update_loadout', { agent_id: a, posture });
+    await refresh();
+  }
+
+  async function toggleEquip(nid) {
+    const ag = state.active_agent;
+    const eq = new Set(ag.equipped_ap_nodes || []);
+    eq.has(nid) ? eq.delete(nid) : eq.add(nid);
+    const res = await callTool('wm_xp_update_loadout', { agent_id: ag.agent_id, equipped_ap_nodes: [...eq] });
+    if (!res.ok && res.error) alert(res.code + ': ' + res.error);
+    await refresh();
+  }
+
+  async function draftKeySphere() {
+    const ag = state.active_agent;
+    const res = await callTool('wm_xp_mint_key_sphere', {
+      agent_id: ag.agent_id, allowed_operations: ['git.push'], scope_root: 'repo_workspace', ttl_s: 900
+    });
+    if (!res.ok && res.error) alert(res.error);
+    await refresh();
+  }
+
+  function renderSvgGrid(ag, grid) {
+    const nodes = grid?.nodes || [];
+    const byId = Object.fromEntries(nodes.map(n => [n.id, n]));
+    const unlocked = new Set(ag.unlocked_nodes || []);
+    const equipped = new Set(ag.equipped_ap_nodes || []);
+    let lines = '';
+    for (const n of nodes) {
+      for (const p of (n.edges_from || [])) {
+        const src = byId[p]; if (!src) continue;
+        lines += `<line x1="${src.x}" y1="${src.y}" x2="${n.x}" y2="${n.y}" stroke="#30363d" stroke-width="1.5"/>`;
+      }
+    }
+    let circles = '';
+    for (const n of nodes) {
+      const isEq = equipped.has(n.id), isUn = unlocked.has(n.id);
+      const fill = isEq ? '#3fb950' : (isUn ? '#58a6ff' : '#30363d');
+      const r = n.tier === 0 ? 11 : (n.id === selectedNodeId ? 10 : 7);
+      circles += `<g class="node" data-nid="${esc(n.id)}"><circle cx="${n.x}" cy="${n.y}" r="${r}" fill="${fill}" stroke="#e6edf3" stroke-width="${n.id===selectedNodeId?2:0.7}"/><text x="${n.x+10}" y="${n.y+3}">${esc(n.label)}</text></g>`;
+    }
+    return `<svg viewBox="0 0 800 600">${lines}${circles}</svg>`;
+  }
+
+  function render() {
+    if (!state || !state.active_agent) { root.innerHTML = '<div class="card">No agent sheet loaded.</div>'; return; }
+    const ag = state.active_agent, ap = ag.ap || {}, host = state.host_homeostat || {};
+    const q = (state.novelty_queue || []).filter(x => x.lane === 'amber' && x.triage_status === 'pending');
+    const mode = view !== 'auto' ? view : (window.innerWidth >= 680 ? 'global' : (window.innerHeight < 240 ? 'inline' : 'aux'));
+    const regCls = host.regime === 'optimal' ? 'ok' : (host.regime === 'critical' ? 'err' : 'warn');
+
+    const header = `<div class="card"><div class="row"><div><strong>${esc(ag.agent_id)}</strong> <span class="badge">Lv.${ag.level}</span> <span class="badge">Tier ${ag.sphere_tier}</span></div><div><span class="badge ${regCls}">${esc(host.regime||'unknown')} (${ap.lakshmi_multiplier}x)</span> <select id="postureSel"><option value="on_clock"${ag.posture==='on_clock'?' selected':''}>ON-CLOCK</option><option value="off_clock"${ag.posture==='off_clock'?' selected':''}>OFF-CLOCK</option></select></div></div><div class="muted">XP ${ag.xp_total} / ${ag.xp_next_level}</div><div class="bar"><div class="fill" style="width:${pct(ag.xp_total,ag.xp_next_level)}%"></div></div><div class="muted">AP ${ap.used_session} / ${ap.effective_max} eff (base ${ap.base_max})</div><div class="bar"><div class="fill ap" style="width:${pct(ap.used_session,ap.effective_max)}%"></div></div></div>`;
+
+    if (mode === 'inline') {
+      root.innerHTML = header + (q[0] ? `<div class="card"><div class="row"><span class="badge warn">AMBER S=${q[0].s_score}</span><span class="mono">${esc(q[0].preview)}</span></div></div>` : '');
+      bindCommon(); return;
+    }
+
+    const tabs = `<div class="tabs"><button class="tab ${mode==='aux'?'active':''}" data-view="aux">Cockpit</button><button class="tab ${mode==='global'?'active':''}" data-view="global">Sphere Grid (${(state.sphere_grid?.nodes||[]).length})</button><button id="refreshBtn">Refresh</button></div>`;
+    const queueHtml = `<div class="card"><div class="row"><strong>Scenic Amber Queue (${q.length})</strong><button id="mintBtn">+ Draft Key Sphere</button></div>` +
+      (q.length ? q.slice(0, 6).map(it => `<div class="qitem"><div class="row"><span class="badge warn">S=${it.s_score}</span><span class="muted">${esc(it.exec_basename)} · ${esc(it.scope_root_class)}</span></div><div class="mono">${esc(it.preview)}</div><div class="row" style="margin-top:6px"><button data-t="once" data-h="${esc(it.pattern_hash)}" data-o="${it.id}">Once</button><button class="primary" data-t="promote" data-h="${esc(it.pattern_hash)}" data-o="${it.id}">Promote +1</button><button data-t="deny" data-h="${esc(it.pattern_hash)}" data-o="${it.id}">Deny</button></div></div>`).join('') : '<div class="muted" style="margin-top:6px">Silent Cruise: zero pending Amber items.</div>') + `</div>`;
+
+    if (mode === 'global') {
+      const sel = (state.sphere_grid?.nodes || []).find(n => n.id === selectedNodeId) || (state.sphere_grid?.nodes || [])[0];
+      const insp = sel ? `<div class="card"><strong>${esc(sel.label)}</strong><div class="mono">${esc(sel.id)}</div><p class="muted">Tier ${sel.tier} · Cost ${sel.ap_cost} AP · ${esc(sel.landlock_physics)}</p><button class="primary" id="equipBtn">${(ag.equipped_ap_nodes||[]).includes(sel.id)?'Unequip':'Equip'} AP Node</button></div>` : '';
+      root.innerHTML = tabs + header + `<div class="grid-wrap">${renderSvgGrid(ag, state.sphere_grid)}<div>${insp}${queueHtml}</div></div>`;
+    } else {
+      root.innerHTML = tabs + header + queueHtml;
+    }
+    bindCommon();
+  }
+
+  function bindCommon() {
+    document.getElementById('postureSel')?.addEventListener('change', e => togglePosture(e.target.value));
+    document.getElementById('refreshBtn')?.addEventListener('click', refresh);
+    document.getElementById('mintBtn')?.addEventListener('click', draftKeySphere);
+    document.getElementById('equipBtn')?.addEventListener('click', () => selectedNodeId && toggleEquip(selectedNodeId));
+    document.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => { view = b.dataset.view; render(); }));
+    document.querySelectorAll('[data-t]').forEach(b => b.addEventListener('click', () => doTriage(b.dataset.h, b.dataset.t, Number(b.dataset.o))));
+    document.querySelectorAll('.node').forEach(g => g.addEventListener('click', () => { selectedNodeId = g.dataset.nid; render(); }));
+  }
+
+  (async () => {
+    try {
+      const init = await sendRpc('ui/initialize', { appInfo: { name: 'wm-xp-cockpit', version: '0.1.0' }, appCapabilities: {}, protocolVersion: '2025-06-18' });
+      applyVars(init?.hostContext?.styles?.variables);
+      notify('ui/notifications/initialized', {});
+      await refresh();
+    } catch (_) {
+      root.innerHTML = '<div class="card">Waiting for MCP host tool result...</div>';
+    }
+  })();
+})();
+</script>
+</body>
+</html>

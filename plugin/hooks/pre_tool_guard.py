@@ -4581,6 +4581,269 @@ def handle_call_mcp_tool(args, payload):
     return {"decision": "allow"}
 
 
+def _xp_lakshmi_dir() -> str:
+    env_dir = os.environ.get("WM_LAKSHMI_DIR")
+    if env_dir:
+        return env_dir
+    return os.path.join(os.path.expanduser("~"), ".local", "share", "lakshmi")
+
+
+def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list[str]) -> dict:
+    """Build deterministic canonical skeleton + anti-rubber-stamp tag (<0.2ms, zero I/O)."""
+    exec_basename = ""
+    flag_shape = ""
+    non_promotable = False
+    cmd_mutates = False
+    cmd_network = False
+
+    if cmds:
+        cmd0 = str(cmds[0] or "").strip()
+        lower0 = cmd0.lower()
+        if "| sh" in lower0 or "| bash" in lower0 or "| zsh" in lower0 or "|sh" in lower0 or "|bash" in lower0:
+            non_promotable = True
+        raw_toks = cmd0.split()
+        idx = 0
+        while idx < len(raw_toks) and ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-") or raw_toks[idx] in ("env", "command", "nice")):
+            idx += 1
+        if idx < len(raw_toks):
+            exec_basename = os.path.basename(raw_toks[idx])
+            rest = raw_toks[idx + 1 :]
+        else:
+            rest = []
+
+        subcmd = ""
+        flags = []
+        subcmd_bins = ("git", "cargo", "docker", "jj", "npm", "pip", "pip3", "pytest", "systemctl", "wm", "agy")
+        for tok in rest:
+            if tok in ("&&", "||", ";", "|"):
+                break
+            if tok.startswith("-"):
+                flags.append(tok.split("=", 1)[0])
+            elif not subcmd and exec_basename in subcmd_bins and tok.replace("-", "").replace("_", "").isalnum():
+                subcmd = tok
+
+        if exec_basename in ("bash", "sh", "zsh", "dash", "fish") and any(f in ("-c", "-lc", "-ic") for f in flags):
+            non_promotable = True
+        elif exec_basename in ("python", "python3", "node", "perl", "ruby") and any(f in ("-c", "-e") for f in flags):
+            non_promotable = True
+        elif exec_basename in ("eval", "sudo", "su", "doas"):
+            non_promotable = True
+
+        uniq_flags = sorted(set(flags))[:12]
+        shape_parts = ([subcmd] if subcmd else []) + uniq_flags
+        flag_shape = " ".join(shape_parts)
+
+        if exec_basename in ("rm", "mv", "cp", "mkdir", "touch", "tee", "sed", "chmod", "chown") or ">" in cmd0:
+            cmd_mutates = True
+        elif exec_basename == "git" and subcmd in ("commit", "checkout", "switch", "merge", "rebase", "cherry-pick", "worktree", "reset", "add"):
+            cmd_mutates = True
+
+        if exec_basename in ("curl", "wget", "ssh", "scp", "rsync", "gh", "nc", "ncat"):
+            cmd_network = True
+        elif exec_basename == "git" and subcmd in ("push", "pull", "fetch", "clone"):
+            cmd_network = True
+        elif exec_basename in ("npm", "pip", "pip3", "cargo") and subcmd in ("install", "add", "publish", "update"):
+            cmd_network = True
+    else:
+        flag_shape = ",".join(sorted(str(k) for k in args.keys() if k not in ("Content", "Replacement", "Target"))[:10])
+
+    target_path = str(
+        args.get("Path")
+        or args.get("TargetFile")
+        or args.get("DirectoryPath")
+        or args.get("cwd")
+        or payload.get("cwd")
+        or ""
+    )
+    if ".local/share/lakshmi" in target_path:
+        scope_root_class = "lakshmi_state"
+    elif "SharedWorkspace" in target_path:
+        scope_root_class = "shared_workspace"
+    elif "/repos/" in target_path or "Desktop/front burner/repos" in target_path:
+        scope_root_class = "repo_workspace"
+    elif target_path.startswith("/tmp"):
+        scope_root_class = "tmp_scratch"
+    elif any(seg in target_path for seg in ("/.ssh", "/etc/", "/usr/")):
+        scope_root_class = "system_or_external"
+    else:
+        scope_root_class = "workspace_or_other"
+
+    mutates_disk = cmd_mutates or tool_name in (
+        "write_file",
+        "edit_file",
+        "multi_replace_file_content",
+        "replace_file_content",
+        "mcp_whitemagic-agy-kit_fast_apply_edits",
+    )
+    touches_network = cmd_network or tool_name in (
+        "search_web",
+        "webview_browser",
+        "mcp_firecrawl_firecrawl_scrape",
+        "mcp_firecrawl_firecrawl_map",
+        "mcp_firecrawl_firecrawl_crawl",
+    )
+
+    payload_text = str(args.get("Content") or args.get("Replacement") or (cmds[0] if cmds else "") or "")
+    plen = len(payload_text)
+    if plen == 0:
+        payload_bucket = "0"
+    elif plen < 1024:
+        payload_bucket = "small(<1KB)"
+    elif plen < 25600:
+        payload_bucket = "medium(<25KB)"
+    else:
+        payload_bucket = "large(>=25KB)"
+
+    import hashlib
+    canonical = [
+        tool_name,
+        exec_basename,
+        flag_shape,
+        scope_root_class,
+        bool(mutates_disk),
+        bool(touches_network),
+        payload_bucket,
+    ]
+    pattern_hash = hashlib.sha256(
+        json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+    return {
+        "pattern_hash": pattern_hash,
+        "tool_name": tool_name,
+        "exec_basename": exec_basename,
+        "flag_shape": flag_shape,
+        "scope_root_class": scope_root_class,
+        "mutates_disk": bool(mutates_disk),
+        "touches_network": bool(touches_network),
+        "payload_bucket": payload_bucket,
+        "non_promotable": bool(non_promotable),
+        "preview": (cmds[0] if cmds else target_path)[:160],
+    }
+
+
+def _load_xp_pattern_priors(lakshmi_dir: str, pat_db: str) -> dict:
+    """Load Beta-Binomial priors with an mtime-validated JSON cache (<0.2ms steady-state)."""
+    cache_path = os.path.join(lakshmi_dir, "pattern_priors_cache.json")
+    try:
+        db_st = os.stat(pat_db)
+    except OSError:
+        return {}
+    try:
+        c_st = os.stat(cache_path)
+        if c_st.st_mtime_ns >= db_st.st_mtime_ns:
+            with open(cache_path, "r", encoding="utf-8") as cf:
+                data = json.load(cf)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+
+    import sqlite3
+    priors: dict = {}
+    try:
+        con = sqlite3.connect(f"file:{pat_db}?mode=ro", uri=True, timeout=0.02)
+        try:
+            for agent_id, phash, alpha, beta, n_clean, d_sess, nprom in con.execute(
+                "SELECT agent_id, pattern_hash, alpha, beta, n_clean, d_sessions, non_promotable FROM patterns"
+            ):
+                priors[f"{agent_id}:{phash}"] = [
+                    float(alpha),
+                    float(beta),
+                    int(n_clean),
+                    int(d_sess),
+                    bool(nprom),
+                ]
+        finally:
+            con.close()
+        tmp_path = f"{cache_path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as tf:
+            json.dump(priors, tf, separators=(",", ":"))
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        pass
+    return priors
+
+
+def _record_xp_shadow_observation(tool_name: str, args: dict, payload: dict, cmds: list[str]) -> dict | None:
+    """<3ms shadow-mode canonical skeleton + Beta-Binomial logger (never alters hard guards)."""
+    if os.environ.get("WM_XP_SHADOW_OFF") == "1":
+        return None
+    try:
+        import math
+        import time
+
+        lakshmi_dir = _xp_lakshmi_dir()
+        shadow_log = os.environ.get("WM_XP_SHADOW_LOG") or os.path.join(lakshmi_dir, "xp_shadow_observations.jsonl")
+        if not os.environ.get("WM_LAKSHMI_DIR") and not os.environ.get("WM_XP_SHADOW_LOG") and not os.path.isdir(lakshmi_dir):
+            return None
+
+        skel = _xp_canonical_skeleton(tool_name, args, payload, cmds)
+        agent_id = str(payload.get("agentId") or os.environ.get("WM_AGENT_ID") or "hydrogen-builder")
+        alpha, beta, n_clean, d_sessions = 1.0, 2.0, 0, 0
+        db_non_promotable = False
+
+        pat_db = os.environ.get("WM_XP_PATTERN_DB") or os.path.join(lakshmi_dir, "pattern_ledger.db")
+        priors = _load_xp_pattern_priors(lakshmi_dir, pat_db)
+        row = priors.get(f"{agent_id}:{skel['pattern_hash']}")
+        if row:
+            alpha = max(0.01, float(row[0]))
+            beta = max(0.01, float(row[1]))
+            n_clean = int(row[2])
+            d_sessions = int(row[3])
+            db_non_promotable = bool(row[4])
+
+        non_promotable = skel["non_promotable"] or db_non_promotable
+        total_ab = alpha + beta
+        p_fault = beta / total_ab
+        std_beta = math.sqrt((alpha * beta) / ((total_ab * total_ab) * (total_ab + 1.0)))
+        s_bayes = min(1.0, p_fault + 0.5 * std_beta)
+        s_freq = 0.05 if n_clean >= 100 else (0.15 if n_clean >= 10 else (0.45 if n_clean >= 1 else 0.85))
+        s_boundary = 0.75 if (skel["touches_network"] and n_clean == 0) or skel["payload_bucket"] == "large(>=25KB)" else 0.0
+        s_score = round(min(1.0, max(s_boundary, 0.45 * s_freq + 0.55 * s_bayes)), 4)
+
+        req_clean = 5 if not skel["mutates_disk"] else 10
+        if non_promotable or s_score >= 0.30 or n_clean < req_clean or d_sessions < 2:
+            shadow_lane = "amber"
+        else:
+            shadow_lane = "green"
+
+        rec = {
+            "ts": round(time.time(), 3),
+            "agent_id": agent_id,
+            "session_id": str(payload.get("conversationId") or "")[:16],
+            "pattern_hash": skel["pattern_hash"],
+            "tool_name": skel["tool_name"],
+            "exec_basename": skel["exec_basename"],
+            "flag_shape": skel["flag_shape"],
+            "scope_root_class": skel["scope_root_class"],
+            "mutates_disk": skel["mutates_disk"],
+            "touches_network": skel["touches_network"],
+            "payload_bucket": skel["payload_bucket"],
+            "non_promotable": non_promotable,
+            "alpha": alpha,
+            "beta": beta,
+            "n_clean": n_clean,
+            "d_sessions": d_sessions,
+            "s_score": s_score,
+            "lane": shadow_lane,
+            "triage_status": "auto_green" if shadow_lane == "green" else "pending",
+            "preview": skel["preview"],
+        }
+        line_bytes = (json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        try:
+            fd = os.open(shadow_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        except FileNotFoundError:
+            os.makedirs(os.path.dirname(shadow_log), exist_ok=True)
+            fd = os.open(shadow_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, line_bytes)
+        finally:
+            os.close(fd)
+        return rec
+    except Exception:
+        return None
+
+
 def main():
     global _CLIFF_SHIELD_MSG, _V3C_ADVISORY, _SIM_PREWARN_MSG
     _CLIFF_SHIELD_MSG = ""
@@ -4692,6 +4955,8 @@ def main():
                     ),
                 })
                 return
+
+    _record_xp_shadow_observation(tool_name, args, payload, cmds)
 
     conv_id_main = str(payload.get("conversationId") or "")
     step_idx_main = int(payload.get("stepIdx") or 0)
