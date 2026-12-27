@@ -274,7 +274,22 @@ def main():
     ide_rows = [r for r in stop_rows if _infer_surface(r, ide_pref, cli_pref) == "ide"]
     cli_rows = [r for r in stop_rows if _infer_surface(r, ide_pref, cli_pref) == "cli"]
     all_neon_n = sum(1 for r in stop_rows if "neon" in str(r.get("model") or "").lower())
-    all_neon_pct = (100.0 * all_neon_n / len(stop_rows)) if stop_rows else 0.0
+    all_exec_h_n = sum(
+        1 for r in stop_rows
+        if "hydrogen" in str(r.get("model") or "").lower()
+        and "low" not in str(r.get("model") or "").lower()
+    )
+    all_low_v_n = sum(
+        1 for r in stop_rows
+        if "hydrogen" in str(r.get("model") or "").lower()
+        and "low" in str(r.get("model") or "").lower()
+    )
+    tot_stops_n = max(len(stop_rows), 1)
+    all_neon_pct = (100.0 * all_neon_n / tot_stops_n) if stop_rows else 0.0
+    all_exec_h_pct = (100.0 * all_exec_h_n / tot_stops_n) if stop_rows else 0.0
+    all_low_v_pct = (100.0 * all_low_v_n / tot_stops_n) if stop_rows else 0.0
+    flips_n = sum(int(r.get("model_flips") or 0) for r in stop_rows)
+    neon_target_tag = "OK<=30%" if all_neon_pct <= 30.0 else "WARN>30%"
 
     spill_counts = Counter(str(r.get("kind") or "spill") for r in spill_rows)
 
@@ -304,6 +319,9 @@ def main():
             lines.append(
                 f"  - AGY: {len(stop_rows)} stops | IDE 0 · CLI 0 | hit {hit_s} | {all_neon_pct:.0f}%N | unc {tot_unc/1e6:.2f}M"
             )
+        lines.append(
+            f"  - Tiers: N {all_neon_pct:.0f}%({neon_target_tag}) · ExecH {all_exec_h_pct:.0f}% · LowV {all_low_v_pct:.0f}% | flips={flips_n}"
+        )
     if sq_rows:
         pct = 100.0 * sq_saved / max(sq_raw, 1)
         lines.append(

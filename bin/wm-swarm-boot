@@ -524,29 +524,48 @@ def validate_disjoint_scopes(
     return conflicts
 
 
+def _assert_model_allowed(model: str) -> str:
+    """Enforce NO_CLAUDE=1 and NO_GROK=1 in swarm-boot model resolution."""
+    m = (model or "").strip()
+    low = m.lower()
+    if any(b in low for b in ("claude", "grok")):
+        raise ValueError(f"Policy violation (NO_CLAUDE=1, NO_GROK=1): disallowed model {m!r}")
+    return m
+
+
 def lane_role(lane: dict[str, Any]) -> str:
     role = str(lane.get("role") or "").strip().lower()
     if role:
+        if role in ("worker", "build", "execution", "execute", "refactor", "fix"):
+            return "soldier"
+        if role in ("verifier", "verify", "audit", "triage", "scout"):
+            return "verifier"
+        if role in ("coordinator", "review", "discussion", "research", "deep_research", "deep-research"):
+            return "general"
         return role
     name = str(lane.get("name") or "").strip().lower()
     for candidate in ("general", "officer", "soldier", "verifier"):
         if candidate in name:
             return candidate
+    if any(k in name for k in ("audit", "triage", "scout")):
+        return "verifier"
+    if any(k in name for k in ("coordinator", "review", "research")):
+        return "general"
     return "soldier"
 
 
 def resolve_model(lane: dict[str, Any], officer_model: str, soldier_model: str) -> str:
     explicit = str(lane.get("model") or "").strip()
     if explicit:
-        return explicit
+        return _assert_model_allowed(explicit)
     role = lane_role(lane)
     if role == "general":
         return "gemini-4-neon-high"
     if role == "officer":
-        return officer_model
+        return _assert_model_allowed(officer_model)
     if role == "verifier":
         return "gemini-4-hydrogen-low"
-    return soldier_model
+    return _assert_model_allowed(soldier_model)
 
 
 def short_task(lane: dict[str, Any]) -> str:
@@ -701,7 +720,7 @@ def verifier_model(lanes: list[dict[str, Any]]) -> str:
 
 
 def grok_army_enabled(officer_model: str, *, requested: bool, disabled: bool) -> bool:
-    if disabled:
+    if disabled or os.environ.get("NO_GROK", "1").strip() == "1":
         return False
     if requested:
         return True
