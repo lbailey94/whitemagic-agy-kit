@@ -308,8 +308,117 @@ def main():
             except Exception:
                 pass
 
+    _update_xp_pattern_ledger(payload, tool_name, args, err)
     sys.stdout.write("{}")
     sys.stdout.flush()
+
+
+def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) -> None:
+    """Close PostToolUse feedback loop into pattern_ledger.db (alpha/n_clean/d_sessions on exit-0, beta+=5 on failure)."""
+    if os.environ.get("WM_XP_SHADOW_OFF") == "1":
+        return
+    try:
+        from datetime import datetime, timezone
+        hook_dir = os.path.dirname(os.path.abspath(__file__))
+        if hook_dir not in sys.path:
+            sys.path.insert(0, hook_dir)
+        from lane_promoter import (
+            _connect_rw,
+            _invalidate_cache,
+            _now_iso,
+            canonical_skeleton,
+            default_lakshmi_dir,
+            ensure_ledger_schema,
+            extract_commands,
+        )
+
+        lak_dir = default_lakshmi_dir()
+        if not os.environ.get("WM_LAKSHMI_DIR") and not os.environ.get("WM_XP_PATTERN_DB") and not lak_dir.is_dir():
+            return
+
+        cmds = extract_commands(args)
+        skel = canonical_skeleton(tool_name, args, payload, cmds)
+        agent_id = str(payload.get("agentId") or os.environ.get("WM_AGENT_ID") or "hydrogen-builder")
+        session_id = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "")[:32]
+        db_path = ensure_ledger_schema()
+        now_iso = _now_iso()
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        con = _connect_rw(db_path)
+        try:
+            prow = con.execute(
+                "SELECT alpha, beta, n_clean, d_sessions, non_promotable FROM patterns WHERE agent_id=? AND pattern_hash=?",
+                (agent_id, skel["pattern_hash"]),
+            ).fetchone()
+            alpha = float(prow["alpha"]) if prow else 1.0
+            beta = float(prow["beta"]) if prow else 2.0
+            n_clean = int(prow["n_clean"]) if prow else 0
+            d_sessions = int(prow["d_sessions"]) if prow else 0
+            non_prom = bool(prow["non_promotable"]) if prow else bool(skel["non_promotable"])
+
+            if not err:
+                alpha += 1.0
+                n_clean += 1
+                con.execute(
+                    "INSERT OR IGNORE INTO pattern_session_days (agent_id, pattern_hash, session_date) VALUES (?,?,?)",
+                    (agent_id, skel["pattern_hash"], today),
+                )
+                d_sessions = int(
+                    con.execute(
+                        "SELECT COUNT(DISTINCT session_date) FROM pattern_session_days WHERE agent_id=? AND pattern_hash=?",
+                        (agent_id, skel["pattern_hash"]),
+                    ).fetchone()[0]
+                )
+            else:
+                beta += 5.0
+                n_clean = 0
+                err_up = str(err).upper()
+                if any(tok in err_up for tok in ("KEKKAI", "SECRET", "DATA-LOSS", "DATA_LOSS", "VETO")):
+                    non_prom = True
+
+            con.execute(
+                """
+                INSERT INTO patterns (
+                    agent_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class,
+                    mutates_disk, touches_network, payload_bucket, alpha, beta, n_clean, d_sessions,
+                    non_promotable, last_session_id, last_lane, last_s_score, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(agent_id, pattern_hash) DO UPDATE SET
+                    alpha=excluded.alpha,
+                    beta=excluded.beta,
+                    n_clean=excluded.n_clean,
+                    d_sessions=excluded.d_sessions,
+                    non_promotable=MAX(patterns.non_promotable, excluded.non_promotable),
+                    last_session_id=excluded.last_session_id,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    agent_id,
+                    skel["pattern_hash"],
+                    skel["tool_name"],
+                    skel["exec_basename"],
+                    skel["flag_shape"],
+                    skel["scope_root_class"],
+                    int(skel["mutates_disk"]),
+                    int(skel["touches_network"]),
+                    skel["payload_bucket"],
+                    alpha,
+                    beta,
+                    n_clean,
+                    d_sessions,
+                    int(non_prom),
+                    session_id,
+                    "amber",
+                    0.5,
+                    now_iso,
+                ),
+            )
+            con.commit()
+        finally:
+            con.close()
+        _invalidate_cache(db_path)
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

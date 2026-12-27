@@ -200,6 +200,107 @@ class XpShadowGuardTests(unittest.TestCase):
                 else:
                     os.environ["WM_XP_SHADOW_LOG"] = prev_log
 
+    def test_non_shell_exec_basename_and_scope_granularity(self) -> None:
+        ptg = _load_guard()
+        s_swarm = ptg._xp_canonical_skeleton("swarm", {"action": "status"}, {"cwd": "/tmp"}, [])
+        self.assertEqual(s_swarm["exec_basename"], "status")
+        self.assertEqual(s_swarm["scope_root_class"], "tmp_scratch")
+
+        s_mcp = ptg._xp_canonical_skeleton(
+            "call_mcp_tool",
+            {"ServerName": "whitemagic", "ToolName": "memory_recall"},
+            {"cwd": "/home/lucas/SharedWorkspace/drafts"},
+            [],
+        )
+        self.assertEqual(s_mcp["exec_basename"], "whitemagic:memory_recall")
+        self.assertEqual(s_mcp["scope_root_class"], "shared_drafts")
+
+        s_board = ptg._xp_canonical_skeleton(
+            "write_file",
+            {"Path": "/home/lucas/SharedWorkspace/board/note.md", "Content": "hi"},
+            {},
+            [],
+        )
+        self.assertEqual(s_board["exec_basename"], "write_file:md")
+        self.assertEqual(s_board["scope_root_class"], "shared_board")
+
+        s_scratch = ptg._xp_canonical_skeleton(
+            "edit_file",
+            {"Path": "/home/lucas/.gemini/antigravity/brain/abc/scratch/run.py", "Replacement": "x"},
+            {},
+            [],
+        )
+        self.assertEqual(s_scratch["exec_basename"], "edit_file:py")
+        self.assertEqual(s_scratch["scope_root_class"], "agy_scratch")
+
+    def test_post_tool_sim_feedback_loop_updates_pattern_ledger(self) -> None:
+        ptg = _load_guard()
+        post_hook = KIT / "plugin" / "hooks" / "post_tool_sim.py"
+        with tempfile.TemporaryDirectory(prefix="xp-post-") as td:
+            tdir = Path(td)
+            env = dict(os.environ)
+            env["WM_LAKSHMI_DIR"] = str(tdir)
+            env["WM_AGENT_ID"] = "hydrogen-builder"
+            env["WM_XP_SHADOW_OFF"] = "0"
+
+            ok_payload = {
+                "conversationId": "sess-post-1",
+                "cwd": "/home/lucas/SharedWorkspace/drafts",
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {"Path": "/home/lucas/SharedWorkspace/drafts/a.md", "Content": "ok"},
+                },
+            }
+            for _ in range(2):
+                p = subprocess.run(
+                    [sys.executable, str(post_hook)],
+                    input=json.dumps(ok_payload),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+
+            skel = ptg._xp_canonical_skeleton(
+                "write_file",
+                ok_payload["toolCall"]["args"],
+                ok_payload,
+                [],
+            )
+            con = sqlite3.connect(tdir / "pattern_ledger.db")
+            row = con.execute(
+                "SELECT alpha, beta, n_clean, d_sessions, exec_basename, scope_root_class FROM patterns WHERE agent_id=? AND pattern_hash=?",
+                ("hydrogen-builder", skel["pattern_hash"]),
+            ).fetchone()
+            con.close()
+            self.assertIsNotNone(row)
+            self.assertAlmostEqual(row[0], 3.0)
+            self.assertAlmostEqual(row[1], 2.0)
+            self.assertEqual(row[2], 2)
+            self.assertEqual(row[3], 1)
+            self.assertEqual(row[4], "write_file:md")
+            self.assertEqual(row[5], "shared_drafts")
+
+            err_payload = dict(ok_payload, error="Tool failed")
+            p_err = subprocess.run(
+                [sys.executable, str(post_hook)],
+                input=json.dumps(err_payload),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(p_err.returncode, 0, p_err.stderr)
+            con = sqlite3.connect(tdir / "pattern_ledger.db")
+            row2 = con.execute(
+                "SELECT alpha, beta, n_clean FROM patterns WHERE agent_id=? AND pattern_hash=?",
+                ("hydrogen-builder", skel["pattern_hash"]),
+            ).fetchone()
+            con.close()
+            self.assertAlmostEqual(row2[1], 7.0)
+            self.assertEqual(row2[2], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

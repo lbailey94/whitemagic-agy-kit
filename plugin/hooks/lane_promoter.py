@@ -414,8 +414,14 @@ def _classify_scope_root(target_path: str, cwd: str = "") -> str:
         return "system_or_external"
     if ".local/share/lakshmi" in p:
         return "lakshmi_state"
+    if "SharedWorkspace/drafts" in p:
+        return "shared_drafts"
+    if "SharedWorkspace/board" in p:
+        return "shared_board"
     if "SharedWorkspace" in p:
         return "shared_workspace"
+    if ("antigravity/brain/" in p and "/scratch" in p) or ".gemini/antigravity/scratch" in p:
+        return "agy_scratch"
     if "/repos/" in p or "Desktop/front burner/repos" in p:
         return "repo_workspace"
     if p.startswith("/tmp") or p.startswith("/var/tmp"):
@@ -496,6 +502,29 @@ def canonical_skeleton(
         elif exec_basename in ("npm", "pip", "pip3", "cargo") and subcmd in ("install", "add", "publish", "update"):
             cmd_network = True
     else:
+        if tool_name == "call_mcp_tool":
+            srv = str(args.get("ServerName") or "").strip()
+            t_sub = str(args.get("ToolName") or "").strip()
+            exec_basename = f"{srv}:{t_sub}" if (srv or t_sub) else tool_name
+        elif args.get("action") or args.get("Action"):
+            exec_basename = str(args.get("action") or args.get("Action") or "").strip()
+        elif tool_name in (
+            "edit_file",
+            "write_file",
+            "read_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "write_to_file",
+            "Read",
+            "Write",
+            "Edit",
+            "StrReplace",
+        ):
+            p = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
+            ext = os.path.splitext(p)[1].lower().lstrip(".") if p else ""
+            exec_basename = f"{tool_name}:{ext}" if ext else tool_name
+        else:
+            exec_basename = tool_name
         flag_shape = ",".join(
             sorted(str(k) for k in args.keys() if k not in ("Content", "content", "Replacement", "Target"))[:10]
         )

@@ -387,17 +387,17 @@ def check_citadel_ioc_cmd(cmd: str):
 
 
 def _ambient_timeout_s() -> float:
-    """Return ambient tricameral socket timeout strictly <50ms (default 45ms)."""
-    raw = os.environ.get("WM_AMBIENT_TIMEOUT_MS", "45").strip()
+    """Return ambient tricameral socket timeout (default 220ms, clamped to [5ms, 500ms])."""
+    raw = os.environ.get("WM_AMBIENT_TIMEOUT_MS", "220").strip()
     try:
         ms = float(raw)
     except Exception:
-        ms = 45.0
-    return max(0.005, min(0.049, ms / 1000.0))
+        ms = 220.0
+    return max(0.005, min(0.500, ms / 1000.0))
 
 
 def _query_tricameral_socket(sock_path: str, req: dict, timeout_s: float | None = None):
-    """Non-blocking (<50ms) UNIX-socket query to resident Huginn/Muninn daemon; fails open on timeout/error.
+    """Non-blocking UNIX-socket query to resident Huginn/Muninn daemon; fails open on timeout/error.
 
     Returns (row_dict, timed_out_bool).
     """
@@ -406,7 +406,7 @@ def _query_tricameral_socket(sock_path: str, req: dict, timeout_s: float | None 
     import socket
     import time
 
-    t_lim = _ambient_timeout_s() if timeout_s is None else max(0.005, min(0.049, float(timeout_s)))
+    t_lim = _ambient_timeout_s() if timeout_s is None else max(0.005, min(0.500, float(timeout_s)))
     deadline = time.monotonic() + t_lim
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -4645,23 +4645,60 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
         elif exec_basename in ("npm", "pip", "pip3", "cargo") and subcmd in ("install", "add", "publish", "update"):
             cmd_network = True
     else:
-        flag_shape = ",".join(sorted(str(k) for k in args.keys() if k not in ("Content", "Replacement", "Target"))[:10])
+        if tool_name == "call_mcp_tool":
+            srv = str(args.get("ServerName") or "").strip()
+            t_sub = str(args.get("ToolName") or "").strip()
+            exec_basename = f"{srv}:{t_sub}" if (srv or t_sub) else tool_name
+        elif args.get("action") or args.get("Action"):
+            exec_basename = str(args.get("action") or args.get("Action") or "").strip()
+        elif tool_name in (
+            "edit_file",
+            "write_file",
+            "read_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "write_to_file",
+            "Read",
+            "Write",
+            "Edit",
+            "StrReplace",
+        ):
+            p = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
+            ext = os.path.splitext(p)[1].lower().lstrip(".") if p else ""
+            exec_basename = f"{tool_name}:{ext}" if ext else tool_name
+        else:
+            exec_basename = tool_name
+        flag_shape = ",".join(sorted(str(k) for k in args.keys() if k not in ("Content", "content", "Replacement", "Target"))[:10])
 
     target_path = str(
         args.get("Path")
         or args.get("TargetFile")
         or args.get("DirectoryPath")
+        or args.get("path")
+        or args.get("file_path")
         or args.get("cwd")
+        or args.get("Cwd")
         or payload.get("cwd")
         or ""
     )
+    if not target_path and isinstance(args.get("edits"), list) and args["edits"]:
+        first_ed = args["edits"][0]
+        if isinstance(first_ed, dict):
+            target_path = str(first_ed.get("path") or "")
+
     if ".local/share/lakshmi" in target_path:
         scope_root_class = "lakshmi_state"
+    elif "SharedWorkspace/drafts" in target_path:
+        scope_root_class = "shared_drafts"
+    elif "SharedWorkspace/board" in target_path:
+        scope_root_class = "shared_board"
     elif "SharedWorkspace" in target_path:
         scope_root_class = "shared_workspace"
+    elif ("antigravity/brain/" in target_path and "/scratch" in target_path) or ".gemini/antigravity/scratch" in target_path:
+        scope_root_class = "agy_scratch"
     elif "/repos/" in target_path or "Desktop/front burner/repos" in target_path:
         scope_root_class = "repo_workspace"
-    elif target_path.startswith("/tmp"):
+    elif target_path.startswith("/tmp") or target_path.startswith("/var/tmp"):
         scope_root_class = "tmp_scratch"
     elif any(seg in target_path for seg in ("/.ssh", "/etc/", "/usr/")):
         scope_root_class = "system_or_external"
