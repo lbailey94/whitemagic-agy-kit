@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import time
 from datetime import datetime
@@ -197,6 +198,37 @@ def classify_regime(in_tok, over_200k, is_neon, flips, vitals_regime):
     return "nominal"
 
 
+def read_xp_hud_badge(agent_id=""):
+    """Fast (<5ms), non-blocking, fail-silent read-only XP/AP badge from agent_sheets.db."""
+    try:
+        ldir = os.environ.get("WM_LAKSHMI_DIR") or os.environ.get("MANDALA_LAKSHMI_DIR")
+        base = Path(ldir).expanduser() if ldir else (Path.home() / ".local" / "share" / "lakshmi")
+        adb = base / "agent_sheets.db"
+        if not adb.is_file():
+            return None
+        target_id = agent_id or os.environ.get("WM_AGENT_ID") or "hydrogen-builder"
+        con = sqlite3.connect(f"file:{adb}?mode=ro", uri=True, timeout=0.05)
+        try:
+            row = con.execute(
+                "SELECT level, ap_used_session, ap_effective_max, host_regime "
+                "FROM agent_sheets WHERE agent_id = ? LIMIT 1",
+                (target_id,),
+            ).fetchone()
+            if row is None:
+                row = con.execute(
+                    "SELECT level, ap_used_session, ap_effective_max, host_regime "
+                    "FROM agent_sheets ORDER BY xp_total DESC LIMIT 1"
+                ).fetchone()
+        finally:
+            con.close()
+        if row is None:
+            return None
+        level, ap_used, ap_max, regime = int(row[0]), int(row[1]), int(row[2]), str(row[3] or "")
+        return {"level": level, "ap_used": ap_used, "ap_max": ap_max, "regime": regime}
+    except Exception:
+        return None
+
+
 def main():
     try:
         data = json.loads(sys.stdin.read() or "{}")
@@ -286,6 +318,14 @@ def main():
     if neon_24h is not None:
         n_col = GREEN if neon_24h <= 30.0 else (YELLOW if neon_24h <= 60.0 else RED)
         parts.append(f"{n_col}24hN:{neon_24h:.0f}%{RST}")
+
+    xp_hud = read_xp_hud_badge(str(data.get("agent_id") or ""))
+    if xp_hud is not None:
+        x_reg = xp_hud["regime"]
+        x_col = (
+            RED if x_reg == "critical" else (YELLOW if x_reg == "conserve" else (GREEN if x_reg == "optimal" else CYAN))
+        )
+        parts.append(f"{x_col}L{xp_hud['level']} AP:{xp_hud['ap_used']}/{xp_hud['ap_max']}{RST}")
 
     subs = data.get("subagents") or []
     running_subs = sum(1 for s in subs if isinstance(s, dict) and s.get("status") == "running")
