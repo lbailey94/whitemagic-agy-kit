@@ -107,7 +107,7 @@ class Gap4And5Tests(unittest.TestCase):
             self.assertEqual(out1.get("decision"), "allow")
             self.assertTrue(set(out1.keys()) <= VALID_AGY_PRETOOL_KEYS, out1)
             self.assertIn("Lakshmi Neon Burst Guard - 120k", out1.get("reason", ""))
-            self.assertIn("Hydrogen/Grok", out1.get("reason", ""))
+            self.assertIn("gemini-helium-medium", out1.get("reason", ""))
             self.assertIn("self-rollover", out1.get("reason", ""))
 
             # Debounced on immediate next call at same tier

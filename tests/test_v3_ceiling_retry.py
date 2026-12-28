@@ -185,13 +185,13 @@ def test_v3c_hydrogen_105k_ceiling_on_action_tools_py_and_rs() -> None:
             out_some = runner({"conversationId": cid_some, "stepIdx": 2, "toolCall": {"name": "some_tool", "args": {}}}, env)
             assert out_some == {"decision": "allow"}, out_some
 
-        # Neon uses Lakshmi Neon Burst Guard (Hydrogen/Grok) and does NOT emit Hydrogen 170k Ceiling
+        # Neon uses Lakshmi Neon Burst Guard (Helium-first) and does NOT emit Hydrogen 170k Ceiling
         cid_neon = "v3c-neon-120k-conv"
         _write_vitals(root, cid_neon, "gemini-4-neon-high", 120_000, regime="conserving")
         out_neon = _run_py_pre(_action_payload(cid_neon, "edit_file", sample), env)
         assert out_neon.get("decision") == "allow"
         assert "Lakshmi Neon Burst Guard - 120k" in out_neon.get("reason", "")
-        assert "Hydrogen/Grok" in out_neon.get("reason", "")
+        assert "gemini-helium-medium" in out_neon.get("reason", "")
         assert "[Hydrogen 170k Ceiling]" not in out_neon.get("reason", "")
 
 

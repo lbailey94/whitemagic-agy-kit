@@ -728,12 +728,15 @@ def _arm_cliff_shield(payload) -> None:
         elif _is_neon_model(cur_model) and cur_ctx >= NEON_ESCALATE_TOK:
             tier = "neon_135k"
             msg = _neon_burst_message(cur_ctx, escalated=True)
-        elif cur_ctx >= NEON_WARN_TOK or regime in ("stressed", "critical"):
-            tier = f"rollover_{regime or '115k'}"
+        elif _is_neon_model(cur_model) and cur_ctx >= NEON_WARN_TOK:
+            tier = "neon_115k"
+            msg = _neon_burst_message(cur_ctx, escalated=False)
+        elif regime in ("stressed", "critical"):
+            tier = f"rollover_{regime}"
             san = _san_conv_id(conv_id)[:8] or "session"
             cwd = str(payload.get("cwd") or "")
             msg = (
-                f"[Lakshmi Rollover Nudge | {regime or 'pressure'} {cur_ctx // 1000}k] "
+                f"[Lakshmi Rollover Nudge | {regime} {cur_ctx // 1000}k] "
                 f"Run `wm-waterfall pour` + `wm-sangha-dispatch self-rollover --source {san} --workspace \"{cwd}\"` at next clean boundary."
             )
         if tier and msg and _cliff_shield_should_emit(conv_id, cur_ctx, "tool", tier=tier):
