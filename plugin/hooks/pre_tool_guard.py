@@ -642,8 +642,8 @@ HYDROGEN_CEILING_REASON = (
     "Hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff."
 )
 RETRY_OFFLOAD_REASON = (
-    "[Retry Offload Rail] Normalized command retry_count >= 2. Offload via `wm-fleet immortal` "
-    "or `wm-grok-fleet --preset patch --confined`."
+    "[Retry Offload Rail] Normalized command retry_count >= 2. Offload via `wm-fleet immortal`, "
+    "T0 `tricameral_dispatch`, or a fresh Helium/Hydrogen worker (`workspace='share'`)."
 )
 _CLIFF_SHIELD_MSG = ""
 _V3C_ADVISORY = ""

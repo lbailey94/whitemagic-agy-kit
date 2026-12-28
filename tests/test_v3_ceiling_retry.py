@@ -167,7 +167,7 @@ def test_v3c_hydrogen_105k_ceiling_on_action_tools_py_and_rs() -> None:
                 assert out.get("decision") == "allow", (tool_name, out)
                 assert set(out.keys()) <= VALID_AGY_PRETOOL_KEYS, (tool_name, out)
                 reason = out.get("reason", "")
-                assert "[Hydrogen 170k Ceiling]" in reason, (tool_name, out)
+                assert "[Non-Neon 170k Ceiling]" in reason, (tool_name, out)
                 assert "wm-fleet immortal" in reason, (tool_name, out)
                 assert "wm-sangha-dispatch self-rollover" in reason, (tool_name, out)
 
@@ -185,14 +185,14 @@ def test_v3c_hydrogen_105k_ceiling_on_action_tools_py_and_rs() -> None:
             out_some = runner({"conversationId": cid_some, "stepIdx": 2, "toolCall": {"name": "some_tool", "args": {}}}, env)
             assert out_some == {"decision": "allow"}, out_some
 
-        # Neon uses Lakshmi Neon Burst Guard (Helium-first) and does NOT emit Hydrogen 170k Ceiling
+        # Neon uses Lakshmi Neon Burst Guard (Helium-first) and does NOT emit Non-Neon 170k Ceiling
         cid_neon = "v3c-neon-120k-conv"
         _write_vitals(root, cid_neon, "gemini-4-neon-high", 120_000, regime="conserving")
         out_neon = _run_py_pre(_action_payload(cid_neon, "edit_file", sample), env)
         assert out_neon.get("decision") == "allow"
         assert "Lakshmi Neon Burst Guard - 120k" in out_neon.get("reason", "")
         assert "gemini-helium-medium" in out_neon.get("reason", "")
-        assert "[Hydrogen 170k Ceiling]" not in out_neon.get("reason", "")
+        assert "[Non-Neon 170k Ceiling]" not in out_neon.get("reason", "")
 
 
 def test_v3c_post_tool_tracks_normalized_retries_and_clears_on_success() -> None:
@@ -267,7 +267,9 @@ def test_v3c_post_tool_tracks_normalized_retries_and_clears_on_success() -> None
             reason = out.get("reason", "")
             assert "[Retry Offload Rail]" in reason, out
             assert "wm-fleet immortal" in reason, out
-            assert "wm-grok-fleet --preset patch --confined" in reason, out
+            assert "wm-grok-fleet" not in reason.lower(), out
+            assert "tricameral_dispatch" in reason, out
+            assert "Helium/Hydrogen" in reason, out
             assert "[Hydrogen 105k Ceiling]" not in reason, out
 
         # Success on run_command clears only that normalized entry
@@ -321,7 +323,7 @@ def test_v3c_combined_ceiling_and_retry_offload_and_non_agy_post_tool() -> None:
             out = runner(pre_payload, env)
             assert out.get("decision") == "allow", out
             reason = out.get("reason", "")
-            assert "[Hydrogen 170k Ceiling]" in reason, out
+            assert "[Non-Neon 170k Ceiling]" in reason, out
             assert "[Retry Offload Rail]" in reason, out
 
         # Success clears codex/non-agy tracked entry too

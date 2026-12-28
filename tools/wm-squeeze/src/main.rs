@@ -2925,8 +2925,8 @@ fn pretool_san_id(conv_id: &str) -> String {
 }
 
 const HYDROGEN_CEILING_TOK: u64 = 170_000;
-const HYDROGEN_CEILING_REASON: &str = "[Hydrogen 170k Ceiling] Non-Neon context is >=170k. Hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.";
-const RETRY_OFFLOAD_REASON: &str = "[Retry Offload Rail] Normalized command retry_count >= 2. Offload via `wm-fleet immortal` or `wm-grok-fleet --preset patch --confined`.";
+const HYDROGEN_CEILING_REASON: &str = "[Non-Neon 170k Ceiling] Context is >=170k (pour before >180s idle pauses at >=80k to keep cache warm). Hand off via `wm-fleet immortal` or `wm-waterfall pour` + `wm-sangha-dispatch self-rollover` before the 200k cliff.";
+const RETRY_OFFLOAD_REASON: &str = "[Retry Offload Rail] Normalized command retry_count >= 2. Offload via `wm-fleet immortal`, T0 `tricameral_dispatch`, or a fresh Helium/Hydrogen worker (`workspace='share'`).";
 const SERIAL_NUDGE_MSG: &str = "[Work Efficiently] 3+ serial calls detected: batch independent reads/searches/edits in parallel (or batch_search/read_slices/apply_edits), chain shell cmds with &&, avoid unchanged re-reads.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6766,28 +6766,30 @@ mod tests {
         record_cmd_retry_outcome_in(&dir, conv, "pytest -q", true);
         assert_eq!(cmd_retry_count_in(&dir, conv, "pytest -q"), 1);
 
-        // Action tool >=170k non-Neon -> [Hydrogen 170k Ceiling]
+        // Action tool >=170k non-Neon -> [Non-Neon 170k Ceiling]
         let adv_ceil = build_v3c_advisory_in(&dir, "edit_file", "gemini-4-hydrogen-high", 170_000, conv, "");
-        assert!(adv_ceil.contains("[Hydrogen 170k Ceiling]"));
+        assert!(adv_ceil.contains("[Non-Neon 170k Ceiling]"));
         assert!(!adv_ceil.contains("[Retry Offload Rail]"));
 
         // Non-action tool at 175k stays silent
         assert_eq!(build_v3c_advisory_in(&dir, "some_tool", "gemini-4-hydrogen-high", 175_000, conv, ""), "");
         // Below 170k stays silent
         assert_eq!(build_v3c_advisory_in(&dir, "edit_file", "gemini-4-hydrogen-high", 169_999, conv, ""), "");
-        // Neon does not emit Hydrogen 170k Ceiling (Neon has its own guard)
+        // Neon does not emit Non-Neon 170k Ceiling (Neon has its own guard)
         assert_eq!(build_v3c_advisory_in(&dir, "edit_file", "gemini-4-neon-high", 175_000, conv, ""), "");
 
         // run_command with >=2 retries emits [Retry Offload Rail], even below 170k
         let adv_retry = build_v3c_advisory_in(&dir, "run_command", "gemini-4-hydrogen-high", 40_000, conv, "cargo test");
         assert!(adv_retry.contains("[Retry Offload Rail]"));
         assert!(adv_retry.contains("wm-fleet immortal"));
-        assert!(adv_retry.contains("wm-grok-fleet --preset patch --confined"));
-        assert!(!adv_retry.contains("[Hydrogen 170k Ceiling]"));
+        assert!(adv_retry.contains("tricameral_dispatch"));
+        assert!(adv_retry.contains("Helium/Hydrogen"));
+        assert!(!adv_retry.contains("wm-grok-fleet"));
+        assert!(!adv_retry.contains("[Non-Neon 170k Ceiling]"));
 
         // Combined ceiling + retry offload when both trigger
         let adv_both = build_v3c_advisory_in(&dir, "run_command", "gemini-4-hydrogen-high", 175_000, conv, "cargo test");
-        assert!(adv_both.contains("[Hydrogen 170k Ceiling]"));
+        assert!(adv_both.contains("[Non-Neon 170k Ceiling]"));
         assert!(adv_both.contains("[Retry Offload Rail]"));
 
         // Success clears only the succeeded command while keeping other failing commands

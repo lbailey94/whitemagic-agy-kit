@@ -39,220 +39,237 @@ def _load_mod(path: Path, name: str):
 
 
 def test_barrier_dual_spawn_dedup_suppresses_parent_resurrect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sd = _load_mod(DISPATCH_PATH, "wm_sd_v23_barrier")
-    state_dir = tmp_path / "sangha"
-    state_dir.mkdir()
-    monkeypatch.setattr(sd, "STATE_DIR", state_dir)
+    orig_sys_path = list(sys.path)
+    try:
+        sd = _load_mod(DISPATCH_PATH, "wm_sd_v23_barrier")
+        state_dir = tmp_path / "sangha"
+        state_dir.mkdir()
+        monkeypatch.setattr(sd, "STATE_DIR", state_dir)
+        monkeypatch.setattr(sd, "read_thermal_governor", lambda *a, **kw: {"regime": "COOL", "max_temp_c": 45.0})
 
-    parent_cid = "7088c659-79fd-47dc-902c-f0be2823e81b"
-    new_cid = "c79021d8-2834-4f27-9b0d-e3e9f7ffa9ad"
-    trig = "barrier:all_done:fractal_v3_demo"
+        parent_cid = "7088c659-79fd-47dc-902c-f0be2823e81b"
+        new_cid = "c79021d8-2834-4f27-9b0d-e3e9f7ffa9ad"
+        trig = "barrier:all_done:fractal_v3_demo"
 
-    merge_calls: list[dict] = []
-    dispatch_calls: list[dict] = []
+        merge_calls: list[dict] = []
+        dispatch_calls: list[dict] = []
 
-    def fake_run_captured(fn, ns):
-        if fn is sd.cmd_merge:
-            merge_calls.append({"target_track": ns.target_track})
-            return {"ok": True, "action": "merge", "new_cid": new_cid, "merged_crystal_path": str(tmp_path / "m.md")}
-        if fn is sd.cmd_dispatch:
-            dispatch_calls.append({"target": ns.target, "mode": ns.mode})
-            return {"ok": True, "action": "resurrect", "new_cid": "48b62114-dead-beef"}
-        return {"ok": False}
+        def fake_run_captured(fn, ns):
+            if fn is sd.cmd_merge:
+                merge_calls.append({"target_track": ns.target_track})
+                return {"ok": True, "action": "merge", "new_cid": new_cid, "merged_crystal_path": str(tmp_path / "m.md")}
+            if fn is sd.cmd_dispatch:
+                dispatch_calls.append({"target": ns.target, "mode": ns.mode})
+                return {"ok": True, "action": "resurrect", "new_cid": "48b62114-dead-beef"}
+            return {"ok": False}
 
-    monkeypatch.setattr(sd, "_run_captured", fake_run_captured)
+        monkeypatch.setattr(sd, "_run_captured", fake_run_captured)
 
-    args = argparse.Namespace(room="", sender_cid="", sender_alias="test", cooldown_s=0, hourly_wake_cap=10, threshold=95000)
-    sub_merge = {
-        "id": 268,
-        "action": "merge",
-        "trigger_expr": trig,
-        "subscriber_cid": parent_cid,
-        "subscriber_track": "fractal_autoflow_v3",
-        "subscriber_alias": "parent",
-        "workspace": str(tmp_path),
-        "match_detail": "2/2 done",
-        "mission": json.dumps({
-            "parent_cid": parent_cid,
-            "parent_track": "fractal_autoflow_v3",
-            "target_track": "fractal_autoflow_v3_merged",
-            "children": ["branch_a", "branch_b"],
-            "wake_coordinator": True,  # Even legacy subscriptions must not dual-spawn
-        }),
-    }
-    res_merge = sd._execute_subscription(sub_merge, args)
-    assert res_merge["ok"] is True
-    assert res_merge["new_cid"] == new_cid
-    assert res_merge["coordinator_wake_suppressed"] is True
-    assert len(merge_calls) == 1
-    assert len(dispatch_calls) == 0
+        args = argparse.Namespace(room="", sender_cid="", sender_alias="test", cooldown_s=0, hourly_wake_cap=10, threshold=95000)
+        sub_merge = {
+            "id": 268,
+            "action": "merge",
+            "trigger_expr": trig,
+            "subscriber_cid": parent_cid,
+            "subscriber_track": "fractal_autoflow_v3",
+            "subscriber_alias": "parent",
+            "workspace": str(tmp_path),
+            "match_detail": "2/2 done",
+            "mission": json.dumps({
+                "parent_cid": parent_cid,
+                "parent_track": "fractal_autoflow_v3",
+                "target_track": "fractal_autoflow_v3_merged",
+                "children": ["branch_a", "branch_b"],
+                "wake_coordinator": True,  # Even legacy subscriptions must not dual-spawn
+            }),
+        }
+        res_merge = sd._execute_subscription(sub_merge, args)
+        assert res_merge["ok"] is True
+        assert res_merge["new_cid"] == new_cid
+        assert res_merge["coordinator_wake_suppressed"] is True
+        assert len(merge_calls) == 1
+        assert len(dispatch_calls) == 0
 
-    # Duplicate wake/resurrect subscription on same barrier must be suppressed cleanly
-    sub_wake = {**sub_merge, "id": 269, "action": "wake", "mission": "inspect"}
-    res_wake = sd._execute_subscription(sub_wake, args)
-    assert res_wake["ok"] is True
-    assert res_wake["action"] == "suppressed_barrier_duplicate"
-    assert res_wake["owner_cid"] == new_cid
-    assert len(dispatch_calls) == 0
+        # Duplicate wake/resurrect subscription on same barrier must be suppressed cleanly
+        sub_wake = {**sub_merge, "id": 269, "action": "wake", "mission": "inspect"}
+        res_wake = sd._execute_subscription(sub_wake, args)
+        assert res_wake["ok"] is True
+        assert res_wake["action"] == "suppressed_barrier_duplicate"
+        assert res_wake["owner_cid"] == new_cid
+        assert len(dispatch_calls) == 0
 
-    # Duplicate merge on same barrier must also be suppressed
-    res_merge2 = sd._execute_subscription(sub_merge, args)
-    assert res_merge2["ok"] is True
-    assert res_merge2["action"] == "suppressed_barrier_duplicate"
-    assert len(merge_calls) == 1
+        # Duplicate merge on same barrier must also be suppressed
+        res_merge2 = sd._execute_subscription(sub_merge, args)
+        assert res_merge2["ok"] is True
+        assert res_merge2["action"] == "suppressed_barrier_duplicate"
+        assert len(merge_calls) == 1
+    finally:
+        sys.path[:] = orig_sys_path
 
 
 def test_fork_propagates_all_immutable_pins_and_namespaces_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sd = _load_mod(DISPATCH_PATH, "wm_sd_v23_fork")
-    for k, v in (
-        ("NO_CLAUDE", "1"),
-        ("NO_GROK", "1"),
-        ("ZERO_EA", "1"),
-        ("NO_VERTEX", "1"),
-        ("NO_PUSH", "1"),
-        ("OUTBOUND_COMMS", "HOLD"),
-    ):
-        monkeypatch.setenv(k, v)
+    orig_sys_path = list(sys.path)
+    try:
+        sd = _load_mod(DISPATCH_PATH, "wm_sd_v23_fork")
+        for k, v in (
+            ("NO_CLAUDE", "1"),
+            ("NO_GROK", "1"),
+            ("ZERO_EA", "1"),
+            ("NO_VERTEX", "1"),
+            ("NO_PUSH", "1"),
+            ("OUTBOUND_COMMS", "HOLD"),
+        ):
+            monkeypatch.setenv(k, v)
 
-    parent_crystal = tmp_path / "parent" / "LATEST_TURN0_CRYSTAL.md"
-    parent_crystal.parent.mkdir(parents=True)
-    parent_crystal.write_text(
-        "\n".join([
-            "# [EPOCH_SPINE] Track: `fractal_autoflow_v3` (Immutable Cache Prefix)",
-            "",
-            "## [WATERFALL_INVARIANTS] Verbatim Typed Pins",
-            "- `NO_CLAUDE` [`immutable`] = `1`",
-            "- `NO_GROK` [`immutable`] = `1`",
-            "- `NO_PUSH` [`immutable`] = `1`",
-            "- `NO_VERTEX` [`immutable`] = `1`",
-            "- `OUTBOUND_COMMS` [`immutable`] = `HOLD`",
-            "- `REPORT_REF_1` [`versioned`] = `/tmp/branch_note.md`",
-            "- `ZERO_EA` [`immutable`] = `1`",
-            "",
-            "---",
-            "## [POOL_DELTA] Pool `#1` · Spine SHA `27937beaa78b`",
-            "- **Source Conv:** `7088c659-79fd-47dc-902c-f0be2823e81b`",
-        ]),
-        encoding="utf-8",
-    )
-    parent_parsed = sd.parse_turn0_crystal(parent_crystal)
+        parent_crystal = tmp_path / "parent" / "LATEST_TURN0_CRYSTAL.md"
+        parent_crystal.parent.mkdir(parents=True)
+        parent_crystal.write_text(
+            "\n".join([
+                "# [EPOCH_SPINE] Track: `fractal_autoflow_v3` (Immutable Cache Prefix)",
+                "",
+                "## [WATERFALL_INVARIANTS] Verbatim Typed Pins",
+                "- `NO_CLAUDE` [`immutable`] = `1`",
+                "- `NO_GROK` [`immutable`] = `1`",
+                "- `NO_PUSH` [`immutable`] = `1`",
+                "- `NO_VERTEX` [`immutable`] = `1`",
+                "- `OUTBOUND_COMMS` [`immutable`] = `HOLD`",
+                "- `REPORT_REF_1` [`versioned`] = `/tmp/branch_note.md`",
+                "- `ZERO_EA` [`immutable`] = `1`",
+                "",
+                "---",
+                "## [POOL_DELTA] Pool `#1` · Spine SHA `27937beaa78b`",
+                "- **Source Conv:** `7088c659-79fd-47dc-902c-f0be2823e81b`",
+            ]),
+            encoding="utf-8",
+        )
+        parent_parsed = sd.parse_turn0_crystal(parent_crystal)
 
-    md_a = sd._build_fork_child_crystal(
-        parent_parsed=parent_parsed,
-        parent_track="fractal_autoflow_v3",
-        parent_cid="7088c659-79fd-47dc-902c-f0be2823e81b",
-        child_track="fractal_v3_branch_a",
-        branch_name="branch_a",
-        write_lane="drafts/a",
-        forbidden_lanes=["drafts/b"],
-        mission="Do A",
-    )
-    md_b = sd._build_fork_child_crystal(
-        parent_parsed=parent_parsed,
-        parent_track="fractal_autoflow_v3",
-        parent_cid="7088c659-79fd-47dc-902c-f0be2823e81b",
-        child_track="fractal_v3_branch_b",
-        branch_name="branch_b",
-        write_lane="drafts/b",
-        forbidden_lanes=["drafts/a"],
-        mission="Do B",
-    )
-    ca = tmp_path / "branch_a" / "LATEST_TURN0_CRYSTAL.md"
-    cb = tmp_path / "branch_b" / "LATEST_TURN0_CRYSTAL.md"
-    ca.parent.mkdir()
-    cb.parent.mkdir()
-    ca.write_text(md_a, encoding="utf-8")
-    cb.write_text(md_b, encoding="utf-8")
+        md_a = sd._build_fork_child_crystal(
+            parent_parsed=parent_parsed,
+            parent_track="fractal_autoflow_v3",
+            parent_cid="7088c659-79fd-47dc-902c-f0be2823e81b",
+            child_track="fractal_v3_branch_a",
+            branch_name="branch_a",
+            write_lane="drafts/a",
+            forbidden_lanes=["drafts/b"],
+            mission="Do A",
+        )
+        md_b = sd._build_fork_child_crystal(
+            parent_parsed=parent_parsed,
+            parent_track="fractal_autoflow_v3",
+            parent_cid="7088c659-79fd-47dc-902c-f0be2823e81b",
+            child_track="fractal_v3_branch_b",
+            branch_name="branch_b",
+            write_lane="drafts/b",
+            forbidden_lanes=["drafts/a"],
+            mission="Do B",
+        )
+        ca = tmp_path / "branch_a" / "LATEST_TURN0_CRYSTAL.md"
+        cb = tmp_path / "branch_b" / "LATEST_TURN0_CRYSTAL.md"
+        ca.parent.mkdir()
+        cb.parent.mkdir()
+        ca.write_text(md_a, encoding="utf-8")
+        cb.write_text(md_b, encoding="utf-8")
 
-    pa = sd.parse_turn0_crystal(ca)
-    pb = sd.parse_turn0_crystal(cb)
-    for lock in ("NO_CLAUDE", "NO_GROK", "ZERO_EA", "NO_VERTEX", "NO_PUSH", "OUTBOUND_COMMS"):
-        assert lock in pa["invariants"] and pa["invariants"][lock]["lifecycle"] == "immutable"
-        assert lock in pb["invariants"] and pb["invariants"][lock]["lifecycle"] == "immutable"
-    assert "REPORT_REF_1" not in pa["invariants"]
-    assert "REPORT_REF_1" not in pb["invariants"]
-    assert "REPORT_REF_BRANCH_A_1" in pa["invariants"]
-    assert "REPORT_REF_BRANCH_B_1" in pb["invariants"]
+        pa = sd.parse_turn0_crystal(ca)
+        pb = sd.parse_turn0_crystal(cb)
+        for lock in ("NO_CLAUDE", "NO_GROK", "ZERO_EA", "NO_VERTEX", "NO_PUSH", "OUTBOUND_COMMS"):
+            assert lock in pa["invariants"] and pa["invariants"][lock]["lifecycle"] == "immutable"
+            assert lock in pb["invariants"] and pb["invariants"][lock]["lifecycle"] == "immutable"
+        assert "REPORT_REF_1" not in pa["invariants"]
+        assert "REPORT_REF_1" not in pb["invariants"]
+        assert "REPORT_REF_BRANCH_A_1" in pa["invariants"]
+        assert "REPORT_REF_BRANCH_B_1" in pb["invariants"]
 
-    synth = sd.synthesize_merged_crystal(
-        resolved_children=[
-            {"track": "fractal_v3_branch_a", "cid": "aaa11111", "crystal_path": ca},
-            {"track": "fractal_v3_branch_b", "cid": "bbb22222", "crystal_path": cb},
-        ],
-        explicit_cpr_paths=[],
-        target_track="fractal_autoflow_v3_merged",
-        mission="Converge",
-    )
-    assert synth["conflicts"] == []
+        synth = sd.synthesize_merged_crystal(
+            resolved_children=[
+                {"track": "fractal_v3_branch_a", "cid": "aaa11111", "crystal_path": ca},
+                {"track": "fractal_v3_branch_b", "cid": "bbb22222", "crystal_path": cb},
+            ],
+            explicit_cpr_paths=[],
+            target_track="fractal_autoflow_v3_merged",
+            mission="Converge",
+        )
+        assert synth["conflicts"] == []
+    finally:
+        sys.path[:] = orig_sys_path
 
 
 def test_waterfall_drops_grok_default_and_preserves_fork_pins(tmp_path: Path) -> None:
-    wf = _load_mod(WATERFALL_BIN, "wm_wf_v23")
-    assert "grok_fleet_blitz" not in wf.DEFAULT_TRACK_POLICIES
+    orig_sys_path = list(sys.path)
+    try:
+        wf = _load_mod(WATERFALL_BIN, "wm_wf_v23")
+        assert "grok_fleet_blitz" not in wf.DEFAULT_TRACK_POLICIES
 
-    policy_file = tmp_path / "track_policy.json"
-    env = {
-        **os.environ,
-        "WM_WATERFALL_DIR": str(tmp_path / "wf"),
-        "WM_WATERFALL_POLICY_FILE": str(policy_file),
-        "WM_GANYING_DISABLE": "1",
-    }
-    res = subprocess.run([sys.executable, "-S", str(WATERFALL_BIN), "policy", "list"], capture_output=True, text=True, env=env, check=True)
-    data = json.loads(res.stdout)
-    assert "grok_fleet_blitz" not in data["tracks"]
+        policy_file = tmp_path / "track_policy.json"
+        env = {
+            **os.environ,
+            "WM_WATERFALL_DIR": str(tmp_path / "wf"),
+            "WM_WATERFALL_POLICY_FILE": str(policy_file),
+            "WM_GANYING_DISABLE": "1",
+        }
+        res = subprocess.run([sys.executable, "-S", str(WATERFALL_BIN), "policy", "list"], capture_output=True, text=True, env=env, check=True)
+        data = json.loads(res.stdout)
+        assert "grok_fleet_blitz" not in data["tracks"]
 
-    seeded = tmp_path / "seeded.md"
-    seeded.write_text(
-        "\n".join([
-            "# [EPOCH_SPINE] Track: `parent` (Immutable Cache Prefix)",
-            "",
-            "## [WATERFALL_INVARIANTS] Verbatim Typed Pins",
-            "- `NO_CLAUDE` [`immutable`] = `1`",
-            "- `NO_GROK` [`immutable`] = `1`",
-            "- `NO_PUSH` [`immutable`] = `1`",
-            "- `NO_VERTEX` [`immutable`] = `1`",
-            "- `OUTBOUND_COMMS` [`immutable`] = `HOLD`",
-            "- `ZERO_EA` [`immutable`] = `1`",
-            "",
-            "- **REPORT_PIN_NAMESPACE:** `REPORT_REF_BRANCH_A`",
-            "See /home/lucas/SharedWorkspace/drafts/a/BRANCH_A_RECEIPT.md",
-        ]),
-        encoding="utf-8",
-    )
-    with mock.patch.dict(os.environ, {}, clear=False):
-        for k in ("NO_VERTEX", "NO_PUSH", "OUTBOUND_COMMS"):
-            os.environ.pop(k, None)
-        extracted = wf._auto_extract_invariants(
-            tpath=None,
-            prev_ent={},
-            prev_crystal_path=seeded,
-            track="fractal_v3_branch_a",
+        seeded = tmp_path / "seeded.md"
+        seeded.write_text(
+            "\n".join([
+                "# [EPOCH_SPINE] Track: `parent` (Immutable Cache Prefix)",
+                "",
+                "## [WATERFALL_INVARIANTS] Verbatim Typed Pins",
+                "- `NO_CLAUDE` [`immutable`] = `1`",
+                "- `NO_GROK` [`immutable`] = `1`",
+                "- `NO_PUSH` [`immutable`] = `1`",
+                "- `NO_VERTEX` [`immutable`] = `1`",
+                "- `OUTBOUND_COMMS` [`immutable`] = `HOLD`",
+                "- `ZERO_EA` [`immutable`] = `1`",
+                "",
+                "- **REPORT_PIN_NAMESPACE:** `REPORT_REF_BRANCH_A`",
+                "See /home/lucas/SharedWorkspace/drafts/a/BRANCH_A_RECEIPT.md",
+            ]),
+            encoding="utf-8",
         )
-    assert "immutable:NO_VERTEX=1" in extracted
-    assert "immutable:NO_PUSH=1" in extracted
-    assert "immutable:OUTBOUND_COMMS=HOLD" in extracted
-    assert any(x.startswith("versioned:REPORT_REF_BRANCH_A_1=") for x in extracted)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("NO_VERTEX", "NO_PUSH", "OUTBOUND_COMMS"):
+                os.environ.pop(k, None)
+            extracted = wf._auto_extract_invariants(
+                tpath=None,
+                prev_ent={},
+                prev_crystal_path=seeded,
+                track="fractal_v3_branch_a",
+            )
+        assert "immutable:NO_VERTEX=1" in extracted
+        assert "immutable:NO_PUSH=1" in extracted
+        assert "immutable:OUTBOUND_COMMS=HOLD" in extracted
+        assert any(x.startswith("versioned:REPORT_REF_BRANCH_A_1=") for x in extracted)
+    finally:
+        sys.path[:] = orig_sys_path
 
 
 def test_cpr_bridge_publish_sets_telemetry_cpr_received(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    sd = _load_mod(DISPATCH_PATH, "wm_sd_v23_cpr")
-    st = _load_mod(STOP_HOOK, "wm_st_v23_cpr")
-    cache_dir = tmp_path / "cache"
-    ledger = cache_dir / "cpr_bridge.jsonl"
-    state_dir = tmp_path / "sangha"
-    monkeypatch.setenv("WM_HANDOFF_CACHE_DIR", str(cache_dir))
-    monkeypatch.setenv("WM_CPR_BRIDGE_LEDGER", str(ledger))
-    monkeypatch.setenv("WM_CPR_BRIDGE_BIN", str(CPR_BRIDGE_BIN))
-    monkeypatch.setattr(sd, "STATE_DIR", state_dir)
+    orig_sys_path = list(sys.path)
+    try:
+        sd = _load_mod(DISPATCH_PATH, "wm_sd_v23_cpr")
+        st = _load_mod(STOP_HOOK, "wm_st_v23_cpr")
+        cache_dir = tmp_path / "cache"
+        ledger = cache_dir / "cpr_bridge.jsonl"
+        state_dir = tmp_path / "sangha"
+        monkeypatch.setenv("WM_HANDOFF_CACHE_DIR", str(cache_dir))
+        monkeypatch.setenv("WM_CPR_BRIDGE_LEDGER", str(ledger))
+        monkeypatch.setenv("WM_CPR_BRIDGE_BIN", str(CPR_BRIDGE_BIN))
+        monkeypatch.setattr(sd, "STATE_DIR", state_dir)
 
-    crystal = tmp_path / "LATEST_TURN0_CRYSTAL.md"
-    crystal.write_text("# [EPOCH_SPINE] Track: `t`\nDone.\n", encoding="utf-8")
-    cid = "917b8407-7b19-41bb-bc80-fac1010538cb"
-    pub = sd._publish_cpr_bridge_best_effort(conv_id=cid, track="t", crystal_path=crystal, summary="branch done")
-    assert pub["published"] is True
-    assert ledger.is_file()
-    assert st._cpr_bridge_has_conv(cid) is True
-    assert st._valve_has_post_cpr_complete(cid, "") is True
+        crystal = tmp_path / "LATEST_TURN0_CRYSTAL.md"
+        crystal.write_text("# [EPOCH_SPINE] Track: `t`\nDone.\n", encoding="utf-8")
+        cid = "917b8407-7b19-41bb-bc80-fac1010538cb"
+        pub = sd._publish_cpr_bridge_best_effort(conv_id=cid, track="t", crystal_path=crystal, summary="branch done")
+        assert pub["published"] is True
+        assert ledger.is_file()
+        assert st._cpr_bridge_has_conv(cid) is True
+        assert st._valve_has_post_cpr_complete(cid, "") is True
+    finally:
+        sys.path[:] = orig_sys_path
 
 
 def test_wedge_a_session_fallback_scope_and_promotion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

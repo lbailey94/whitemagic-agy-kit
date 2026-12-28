@@ -1490,7 +1490,7 @@ fn maybe_wrap_safe_readonly_for_loop_rs(s: &str, sq: &str) -> Option<String> {
 // --- Native Fast Handlers for call_mcp_tool, fast_run_checks, fast_apply_edits, webview_browser, update_steps ---
 
 pub(crate) fn build_rollover_nudge_rs(conv_id: &str, cur_ctx: u64, regime: &str, cwd: &str) -> String {
-    if cur_ctx < 115_000 && !matches!(regime, "stressed" | "critical") {
+    if !matches!(regime, "stressed" | "critical") {
         return String::new();
     }
     let san = if conv_id.is_empty() { "session".to_string() } else { pretool_san_id(conv_id) };
