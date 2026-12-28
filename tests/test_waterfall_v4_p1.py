@@ -77,8 +77,9 @@ def test_p1_track_policy_defaults_fail_safe_and_cli_crud(tmp_path: Path, capsys)
     assert j_list["ok"] is True
     assert policy_file.is_file()
 
-    for auto_trk in ("rust_harness_cua", "grok_fleet_blitz", "soak-72h-cybersec"):
+    for auto_trk in ("rust_harness_cua", "soak-72h-cybersec"):
         assert j_list["tracks"][auto_trk] == {"auto_rollover": True, "human_only_wake": False}
+    assert "grok_fleet_blitz" not in j_list["tracks"]
     for human_trk in ("coordination_dec1", "lucas", "estate_ops_grants_slas"):
         assert j_list["tracks"][human_trk] == {"auto_rollover": False, "human_only_wake": True}
 

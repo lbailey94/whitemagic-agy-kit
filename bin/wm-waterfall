@@ -99,7 +99,6 @@ DEFAULT_FALLBACK_POLICY: dict[str, bool] = {
 }
 DEFAULT_TRACK_POLICIES: dict[str, dict[str, bool]] = {
     "rust_harness_cua": {"auto_rollover": True, "human_only_wake": False},
-    "grok_fleet_blitz": {"auto_rollover": True, "human_only_wake": False},
     "soak-72h-cybersec": {"auto_rollover": True, "human_only_wake": False},
     "coordination_dec1": {"auto_rollover": False, "human_only_wake": True},
     "lucas": {"auto_rollover": False, "human_only_wake": True},
@@ -2649,12 +2648,42 @@ def _build_epoch_spine(
     return "\n".join(lines)
 
 
-_POLICY_PIN_KEYS: tuple[str, ...] = ("NO_CLAUDE", "ZERO_EA", "NO_GROK", "RED_LANE")
-_POLICY_PIN_RE = re.compile(r"\b(NO_CLAUDE|ZERO_EA|NO_GROK|RED_LANE)\s*=\s*([A-Za-z0-9_-]+)")
+_POLICY_PIN_KEYS: tuple[str, ...] = (
+    "NO_CLAUDE",
+    "ZERO_EA",
+    "NO_GROK",
+    "NO_VERTEX",
+    "NO_PUSH",
+    "OUTBOUND_COMMS",
+    "RED_LANE",
+)
+_POLICY_PIN_RE = re.compile(
+    r"\b(NO_CLAUDE|ZERO_EA|NO_GROK|NO_VERTEX|NO_PUSH|OUTBOUND_COMMS|RED_LANE)\s*=\s*([A-Za-z0-9_-]+)"
+)
+_CRYSTAL_TYPED_PIN_RE = re.compile(
+    r"^-\s+`([A-Za-z0-9_.-]+)`\s+\[`(immutable|versioned|ephemeral[^`]*)`\]\s*=\s*`([^`]*)`(?:\s*\|\s*probe=`([^`]+)`)?$",
+    re.MULTILINE,
+)
+_REPORT_NS_RE = re.compile(r"\*\*REPORT_PIN_NAMESPACE:\*\*\s*`([^`]+)`")
 _REPORT_PATH_RE = re.compile(
     r"(?:file://)?((?:/|~/)[^\s`'\")\],;]+(?:report|summary|audit|review|plan|brief|receipt|deck|analysis|bench|findings|notes)[^\s`'\")\],;]*\.(?:md|json|jsonl|txt|html|pdf))",
     re.IGNORECASE,
 )
+
+
+def _branch_report_namespace(track: str, prev_crystal_text: str = "") -> str:
+    if prev_crystal_text:
+        m = _REPORT_NS_RE.search(prev_crystal_text)
+        if m:
+            ns = re.sub(r"[^A-Za-z0-9_]+", "_", m.group(1).strip()).strip("_").upper()
+            if ns:
+                return ns
+    low = (track or "").lower()
+    if "branch" in low or "_br_" in low:
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", track).strip("_").upper()
+        if slug:
+            return f"REPORT_REF_{slug}"
+    return ""
 
 
 def _auto_extract_invariants(
@@ -2664,16 +2693,19 @@ def _auto_extract_invariants(
     extra_text: str = "",
     prev_crystal_path: Path | None = None,
     max_reports: int = 4,
+    track: str = "",
 ) -> list[str]:
-    """Auto-inherit active policy pins and recent report paths when explicit invariants are empty."""
+    """Auto-inherit active policy pins (including seeded crystal immutable pins) and recent report paths."""
     chunks: list[str] = []
+    prev_crystal_text = ""
     if extra_text:
         chunks.append(extra_text)
     if raw_md:
         chunks.append(raw_md[-16_384:])
     if prev_crystal_path and prev_crystal_path.is_file():
         try:
-            chunks.append(prev_crystal_path.read_text(encoding="utf-8", errors="replace")[-16_384:])
+            prev_crystal_text = prev_crystal_path.read_text(encoding="utf-8", errors="replace")
+            chunks.append(prev_crystal_text[-16_384:])
         except OSError:
             pass
     if prev_ent:
@@ -2694,7 +2726,19 @@ def _auto_extract_invariants(
 
     blob = "\n".join(chunks)
     extracted: list[str] = []
+    seen_keys: set[str] = set()
     seen_policies: dict[str, str] = {}
+
+    # Preserve all verbatim immutable pins from a forked/seeded prev_crystal_path first
+    if prev_crystal_text:
+        for m in _CRYSTAL_TYPED_PIN_RE.finditer(prev_crystal_text):
+            pk, lc, pv = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+            if lc == "immutable" and pk and pk not in seen_keys:
+                if pk in _POLICY_PIN_KEYS:
+                    seen_policies[pk] = pv
+                else:
+                    extracted.append(f"immutable:{pk}={pv}")
+                    seen_keys.add(pk)
 
     for m in _POLICY_PIN_RE.finditer(blob):
         pk = m.group(1).upper()
@@ -2709,10 +2753,12 @@ def _auto_extract_invariants(
                 seen_policies[pk] = ev
 
     for pk in _POLICY_PIN_KEYS:
-        if pk in seen_policies:
+        if pk in seen_policies and pk not in seen_keys:
             extracted.append(f"immutable:{pk}={seen_policies[pk]}")
+            seen_keys.add(pk)
 
     # Extract recently referenced report/artifact paths (most recent first, deduped)
+    report_ns = _branch_report_namespace(track, prev_crystal_text) or "REPORT_REF"
     seen_reports: list[str] = []
     for m in reversed(list(_REPORT_PATH_RE.finditer(blob))):
         rp = m.group(1).rstrip(".,:;)")
@@ -2721,7 +2767,7 @@ def _auto_extract_invariants(
             if len(seen_reports) >= max(0, max_reports):
                 break
     for idx, rp in enumerate(seen_reports, start=1):
-        extracted.append(f"versioned:REPORT_REF_{idx}={rp}")
+        extracted.append(f"versioned:{report_ns}_{idx}={rp}")
 
     return extracted
 
@@ -3616,6 +3662,7 @@ def do_pour(
             raw_md=raw_hint,
             extra_text=next_action,
             prev_crystal_path=tdir / "LATEST_TURN0_CRYSTAL.md",
+            track=track,
         )
         effective_pins = list(auto_inherited_invariants)
 

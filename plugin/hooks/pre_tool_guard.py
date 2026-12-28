@@ -4910,23 +4910,40 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
             exec_basename = tool_name
         flag_shape = ",".join(sorted(str(k) for k in args.keys() if k not in ("Content", "content", "Replacement", "Target"))[:10])
 
+    cwd_str = str(args.get("cwd") or args.get("Cwd") or payload.get("cwd") or "")
     target_path = str(
         args.get("Path")
         or args.get("TargetFile")
         or args.get("DirectoryPath")
         or args.get("path")
         or args.get("file_path")
-        or args.get("cwd")
-        or args.get("Cwd")
-        or payload.get("cwd")
         or ""
     )
-    if not target_path and isinstance(args.get("edits"), list) and args["edits"]:
-        first_ed = args["edits"][0]
-        if isinstance(first_ed, dict):
-            target_path = str(first_ed.get("path") or "")
+    if not target_path:
+        raw_edits = args.get("edits")
+        if isinstance(raw_edits, str) and raw_edits.strip().startswith("["):
+            try:
+                raw_edits = json.loads(raw_edits)
+            except Exception:
+                raw_edits = []
+        if isinstance(raw_edits, list) and raw_edits:
+            first_ed = raw_edits[0]
+            if isinstance(first_ed, dict):
+                target_path = str(first_ed.get("path") or first_ed.get("Path") or "")
+    if not target_path and cmds:
+        for tok in cmds[0].split():
+            if tok.startswith("/") and len(tok) > 2:
+                target_path = tok.strip("'\",;")
+                break
+    if target_path and cwd_str and not os.path.isabs(target_path):
+        target_path = os.path.normpath(os.path.join(cwd_str, target_path))
+    elif not target_path:
+        target_path = cwd_str
 
-    if ".local/share/lakshmi" in target_path:
+    low_tp = target_path.lower()
+    if any(seg in low_tp for seg in ("/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/")):
+        scope_root_class = "system_or_external"
+    elif ".local/share/lakshmi" in target_path:
         scope_root_class = "lakshmi_state"
     elif "SharedWorkspace/drafts" in target_path:
         scope_root_class = "shared_drafts"
@@ -4936,12 +4953,26 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
         scope_root_class = "shared_workspace"
     elif ("antigravity/brain/" in target_path and "/scratch" in target_path) or ".gemini/antigravity/scratch" in target_path:
         scope_root_class = "agy_scratch"
+    elif ".gemini/config" in target_path or ".gemini/antigravity" in target_path or "/.gemini/" in target_path:
+        scope_root_class = "gemini_config"
     elif "/repos/" in target_path or "Desktop/front burner/repos" in target_path:
         scope_root_class = "repo_workspace"
     elif target_path.startswith("/tmp") or target_path.startswith("/var/tmp"):
         scope_root_class = "tmp_scratch"
-    elif any(seg in target_path for seg in ("/.ssh", "/etc/", "/usr/")):
-        scope_root_class = "system_or_external"
+    elif tool_name in (
+        "swarm",
+        "invoke_subagent",
+        "send_message",
+        "schedule",
+        "manage_task",
+        "manage_subagents",
+        "update_focus",
+        "update_steps",
+        "ask_question",
+    ):
+        scope_root_class = "control_plane"
+    elif tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
+        scope_root_class = "mcp_tool"
     else:
         scope_root_class = "workspace_or_other"
 
@@ -5084,10 +5115,18 @@ def _record_xp_shadow_observation(tool_name: str, args: dict, payload: dict, cmd
         else:
             shadow_lane = "green"
 
+        session_id = str(
+            payload.get("conversationId")
+            or payload.get("conversation_id")
+            or payload.get("session_id")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or os.environ.get("WM_SESSION_ID")
+            or ""
+        ).strip()[:16]
         rec = {
             "ts": round(time.time(), 3),
             "agent_id": agent_id,
-            "session_id": str(payload.get("conversationId") or "")[:16],
+            "session_id": session_id,
             "pattern_hash": skel["pattern_hash"],
             "tool_name": skel["tool_name"],
             "exec_basename": skel["exec_basename"],

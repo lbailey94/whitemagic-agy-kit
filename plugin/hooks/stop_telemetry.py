@@ -1040,8 +1040,45 @@ def _valve_has_pending_operator_question(transcript_path: str) -> bool:
     return False
 
 
+def _cpr_bridge_has_conv(cid: str) -> bool:
+    """Return True if wm-cpr-bridge ledger recorded a published CPR for cid."""
+    if not cid or len(cid) < 8:
+        return False
+    lp_env = os.environ.get("WM_CPR_BRIDGE_LEDGER")
+    if lp_env:
+        lp = Path(lp_env)
+    else:
+        cache_dir = Path(os.environ.get("WM_HANDOFF_CACHE_DIR") or (Path.home() / ".cache" / "wm-handoff"))
+        lp = cache_dir / "cpr_bridge.jsonl"
+    if not lp.is_file():
+        return False
+    cid8 = cid[:8].lower()
+    try:
+        sz = lp.stat().st_size
+        with open(lp, "rb") as fh:
+            if sz > 131_072:
+                fh.seek(sz - 131_072)
+                fh.readline()
+            tail = fh.read().decode("utf-8", errors="ignore")
+        for line in reversed(tail.splitlines()):
+            if not line.startswith("{"):
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            rcid = str(rec.get("conv_id") or "").lower()
+            if rcid and (rcid.startswith(cid8) or cid.lower().startswith(rcid[:8])):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _valve_has_post_cpr_complete(cid: str, transcript_path: str) -> bool:
-    """Return True if session posted a handoff/[CPR to @coordination or emitted [CPR in last turn."""
+    """Return True if session published via wm-cpr-bridge, posted a handoff/[CPR to @coordination, or emitted [CPR in last turn."""
+    if _cpr_bridge_has_conv(cid):
+        return True
     dbp = _valve_state_dir() / "ide_chat.db"
     if cid and dbp.is_file():
         try:

@@ -422,6 +422,8 @@ def _classify_scope_root(target_path: str, cwd: str = "") -> str:
         return "shared_workspace"
     if ("antigravity/brain/" in p and "/scratch" in p) or ".gemini/antigravity/scratch" in p:
         return "agy_scratch"
+    if ".gemini/config" in p or ".gemini/antigravity" in p or "/.gemini/" in p:
+        return "gemini_config"
     if "/repos/" in p or "Desktop/front burner/repos" in p:
         return "repo_workspace"
     if p.startswith("/tmp") or p.startswith("/var/tmp"):
