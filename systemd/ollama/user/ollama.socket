@@ -3,6 +3,7 @@ Description=Ollama On-Demand Socket Listener (127.0.0.1:11434)
 
 [Socket]
 ListenStream=127.0.0.1:11434
+Service=ollama-proxy.service
 NoDelay=true
 ReusePort=false
 

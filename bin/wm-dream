@@ -118,6 +118,68 @@ def _audit_sim_contradictions(sim_rows: list[dict], cutoff: float) -> int:
     return explicit + len(kept_targets & failed_targets)
 
 
+_KILL_SHORT_LABELS = {
+    "completed_cleanup": "clean",
+    "idle_retired": "idle",
+    "stalled_timeout": "stall",
+    "error_abort": "err",
+    "context_cap_rollover": "roll",
+    "operator_cancel": "cancel",
+    "policy_abort": "policy",
+}
+
+
+def _sangha_db_path() -> Path:
+    for key in ("WM_SANGHA_DB", "WM_SANGHA_IDE_DB", "SANGHA_IDE_DB"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            return Path(val)
+    xdg = (os.environ.get("XDG_STATE_HOME") or "").strip()
+    base = Path(xdg) if xdg else (HOME / ".local" / "state")
+    return base / "sangha" / "ide_chat.db"
+
+
+def _count_hub_children(cutoff: float) -> int:
+    """Read-only count of hub-spawned children in window via ide_chat.db (wait_subscriptions + fork edges)."""
+    db_path = _sangha_db_path()
+    if not db_path.is_file():
+        return 0
+    import sqlite3
+
+    cutoff_iso = datetime.fromtimestamp(cutoff, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.05)
+        tables = {
+            str(r[0])
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        total = 0
+        if "wait_subscriptions" in tables:
+            row = con.execute(
+                "SELECT count(*) FROM wait_subscriptions "
+                "WHERE trigger_expr LIKE 'session:idle:%' AND created_at >= ?",
+                (cutoff_iso,),
+            ).fetchone()
+            total += int(row[0] or 0) if row else 0
+        if "waterfall_dag_edges" in tables:
+            row = con.execute(
+                "SELECT count(*) FROM waterfall_dag_edges "
+                "WHERE edge_type = 'fork' AND created_at >= ?",
+                (cutoff_iso,),
+            ).fetchone()
+            total += int(row[0] or 0) if row else 0
+        return total
+    except Exception:
+        return 0
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+
 def _model_rates(model: str) -> tuple[float, float, float]:
     """API-equiv $/1M tokens: (uncached_in, cached_read, output)."""
     ml = str(model or "").lower()
@@ -292,6 +354,14 @@ def main():
     neon_target_tag = "OK<=30%" if all_neon_pct <= 30.0 else "WARN>30%"
 
     spill_counts = Counter(str(r.get("kind") or "spill") for r in spill_rows)
+    kill_counts = Counter(
+        str(r.get("kill_reason")).strip()
+        for r in stop_rows
+        if str(r.get("kill_reason") or "").strip()
+    )
+    total_events = len(stop_rows) + len(spill_rows)
+    spill_pct = round(100.0 * len(spill_rows) / max(total_events, 1), 1) if total_events else 0.0
+    hub_children = _count_hub_children(cutoff)
 
     # 3. wm-squeeze savings
     sq_rows = [r for r in load_jsonl(SQUEEZE_LOG, 2000) if float(r.get("ts", now)) >= cutoff]
@@ -322,17 +392,29 @@ def main():
         lines.append(
             f"  - Tiers: N {all_neon_pct:.0f}%({neon_target_tag}) · ExecH {all_exec_h_pct:.0f}% · LowV {all_low_v_pct:.0f}% | flips={flips_n}"
         )
+    if stop_rows or spill_rows or hub_children > 0:
+        if kill_counts:
+            k_parts = [
+                f"{_KILL_SHORT_LABELS.get(k, k[:6])}:{n}"
+                for k, n in kill_counts.most_common(3)
+            ]
+            kill_s = " ".join(k_parts)
+        else:
+            kill_s = "n/a"
+        lines.append(
+            f"  - Week: spill {spill_pct:.1f}% | hub_ch {hub_children} | kill {kill_s}"
+        )
     if sq_rows:
         pct = 100.0 * sq_saved / max(sq_raw, 1)
         lines.append(
             f"  - wm-squeeze: {len(sq_rows)} cmds | saved {sq_saved/1024:.1f} KB ({pct:.0f}%, ~{sq_saved//4:,} tok)"
         )
     if fail_counts:
-        top_items = [f"({n}x) {_trunc_word(k, 48)}" for k, n in fail_counts.most_common(2)]
-        lines.append(f"  - Top failures: {_trunc_word('; '.join(top_items), 100)}")
+        top_items = [f"({n}x) {_trunc_word(k, 38)}" for k, n in fail_counts.most_common(2)]
+        lines.append(f"  - Top failures: {_trunc_word('; '.join(top_items), 76)}")
     if spill_counts:
         top_kind, top_cnt = spill_counts.most_common(1)[0]
-        lines.append(f"  - Spills ({len(spill_rows)}): {top_cnt}x {top_kind} (prefer scripts >25KB)")
+        lines.append(f"  - Spills ({len(spill_rows)}): {top_cnt}x {top_kind} (>15KB script)")
     braid_res = {"distilled_total": 0, "new_distilled": 0}
     if distill_braid_traces is not None:
         try:
@@ -350,6 +432,14 @@ def main():
         m4_kb = hms_m4.stat().st_size // 1024 if hms_m4.exists() else 0
         lines.append(f"  - Holograms: Huginn={h1_kb}KB | Muninn={m4_kb}KB")
     eff = _compute_transcript_efficiency(cutoff)
+    eff["weekly_scorecard"] = {
+        "window_days": args.window_days,
+        "stop_count": len(stop_rows),
+        "spill_count": len(spill_rows),
+        "spill_pct": spill_pct,
+        "hub_children": hub_children,
+        "kill_reason_counts": dict(kill_counts.most_common()),
+    }
     if eff["models"]:
         eff_parts = []
         for m, st in list(eff["models"].items())[:2]:

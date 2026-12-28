@@ -1549,6 +1549,10 @@ pub(crate) fn handle_call_mcp_tool_rs(
         run_py_fallback(fallback_py, stdin_buf);
         return;
     }
+    if (srv_low == "cua" || tool_low == "cua_dispatch") && s_arg.to_ascii_lowercase().contains("timeout") {
+        run_py_fallback(fallback_py, stdin_buf);
+        return;
+    }
     if srv_low == "whitemagic"
         && matches!(tool_low.as_str(), "session_checkpoint" | "memory_remember" | "session_record" | "galaxy_fork" | "mesh_sync")
         && env::var("WM_ALLOW_RO_MCP_MUTATION").ok().as_deref() != Some("1")

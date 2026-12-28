@@ -67,6 +67,10 @@ Route every web/browser task to the **lowest tier that solves it**. Serial scree
   - Landing on or targeting `account.proton.me`, `mail.proton.me/login`, `hackerone.com/users/sign_in`, `zerodayinitiative.com/portal/login`, `app.goodgrants.com/login` (plus 2FA/Veriff/CAPTCHA/payment routes) immediately triggers `operatorRequired: true` (`handoffStatus: "OPERATOR_HANDOFF_REQUIRED"`).
   - Never attempt login/2FA/CAPTCHA automation. Instruct the operator to complete login/2FA or red-lane actions interactively in Brave on `DISPLAY=:1`, then call `cua_dispatch(action="handoff", op="resume")`.
 
+## Timeout Hygiene (Bounded Defaults)
+- **Explicit Bounds:** `cua_dispatch` defaults to `15s` (`15000ms`), capped at `<= 30s` (`30000ms`); `PreToolUse` denies `<=0` or `>30s` waits so turns never stall past Gemini 4 cache TTL.
+- **Recovery Hint:** On timeout or stale anchor, run `cua_dispatch(action="status")` -> `cua_dispatch(action="observe", mode="delta")` (or `action="crystal", op="heal"`) instead of retrying long blind waits.
+
 ## UI Crystals (`wm.cua.crystal/1.0`)
 - `protonmail-primary` (`~/.local/share/whitemagic/cua/crystals/protonmail-primary.json`) — `mail.proton.me` Primary tab, Unread pill, message rows/body, `readonly_default: true`.
 - `hackerone-zdi-triage` (`~/.local/share/whitemagic/cua/crystals/hackerone-zdi-triage.json`) — HackerOne reports (`Needs more info`, `Affected URL`, `Affected Version(s)`, attachments) & ZDI `my_cases` rows, `readonly_default: true`.

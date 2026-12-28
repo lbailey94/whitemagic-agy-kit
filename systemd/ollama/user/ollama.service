@@ -6,6 +6,7 @@ StopWhenUnneeded=yes
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/ollama serve
+ExecStartPost=/usr/bin/bash -c 'for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/11435) 2>/dev/null && exit 0; sleep 0.1; done; exit 1'
 Environment=OLLAMA_HOST=127.0.0.1:11435
 Environment=OLLAMA_KEEP_ALIVE=0
 Environment=OLLAMA_MAX_LOADED_MODELS=1

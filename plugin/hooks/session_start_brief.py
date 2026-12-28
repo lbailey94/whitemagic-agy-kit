@@ -680,6 +680,11 @@ def build_brief(conv_id: str = ""):
     if not preflight_lines and not wf_gy_lines and not discovery_lines and not sim_header and not dream_lines:
         return ""
 
+    if local_line or PREFLIGHT_PATH.exists():
+        preflight_lines.append(
+            "[Routing] Helium-first: $0 Tricameral -> helium-medium(build)/low(verify)/high(<100k) -> Neon<=30%; NO_CLAUDE=1 NO_GROK=1"
+        )
+
     # Assemble within 1450-byte budget cleanly on whole-line boundaries (Dream Digest preserved intact)
     out_lines = list(preflight_lines)
     dream_block = "\n".join(dream_lines)
