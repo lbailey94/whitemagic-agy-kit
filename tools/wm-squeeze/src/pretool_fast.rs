@@ -771,18 +771,34 @@ pub(crate) fn check_large_write_guard_rs(tool_name: &str, args: &HashMap<String,
         .map(|s| s.as_str())
         .unwrap_or("");
     let is_draft = is_reversible_draft_path_rs(target_path);
+    let is_md = target_path.trim().to_ascii_lowercase().ends_with(".md");
+    let md_opt_out = is_md
+        && (env::var("WM_ALLOW_LARGE_MARKDOWN").ok().as_deref() == Some("1")
+            || env::var("WM_ALLOW_RFC_WRITE").ok().as_deref() == Some("1"));
     let max_bytes: usize = env::var("WM_MAX_WRITE_BYTES")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(if is_draft { 65_536 } else { 25_600 });
+        .unwrap_or(if is_draft || md_opt_out { 65_536 } else { 15_360 });
     if nbytes > max_bytes {
         let cap_kb = max_bytes / 1024;
-        let kind = if is_draft { "reversible .md/.json draft" } else { "code/config" };
+        let kind = if is_draft {
+            "reversible .md/.json draft"
+        } else if md_opt_out {
+            "markdown RFC (opt-out)"
+        } else {
+            "code/config"
+        };
+        let opt_hint = if is_md && !is_draft && !md_opt_out {
+            " (or set WM_ALLOW_LARGE_MARKDOWN=1 for markdown RFCs)"
+        } else {
+            ""
+        };
         return Some(format!(
-            "[Large Write Guard] Inline write_file payload is {:.1} KB (>{} KB cap for {}), causing context spills. Script-first fix: write via a short python3/cat heredoc in run_command (e.g. `cat <<'EOF' > <path>` or `python3 -c \"from pathlib import Path; Path(...).write_text(...)\"`), or confirm to write inline.",
+            "[Large Write Guard] Inline write_file payload is {:.1} KB (>{} KB cap for {}), causing context spills. Script-first fix: write via a short python3/cat heredoc in run_command (e.g. `cat <<'EOF' > <path>` or `python3 -c \"from pathlib import Path; Path(...).write_text(...)\"`){}, or confirm to write inline.",
             nbytes as f64 / 1024.0,
             cap_kb,
-            kind
+            kind,
+            opt_hint
         ));
     }
     None
