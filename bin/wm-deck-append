@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Atomic advisory-flocked append helper for REVIEW_DECK.md (Wave v2.1)."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+_SECTIONS: tuple[tuple[str, str], ...] = (
+    ("red", "## 1. Red-Lane Decisions"),
+    ("shipped", "## 2. Shipped & Verified Autonomously"),
+    ("discoveries", "## 3. Top Cross-Branch Discoveries"),
+)
+_SECTION_HEADINGS = dict(_SECTIONS)
+
+
+def _default_deck_path() -> Path:
+    env_p = os.environ.get("WM_REVIEW_DECK_PATH", "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    return Path.home() / "SharedWorkspace" / "REVIEW_DECK.md"
+
+
+def _iso_utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalize_item(raw: str) -> str:
+    s = " ".join(str(raw or "").replace("\r", " ").replace("\n", " ").split())
+    if not s:
+        return ""
+    if s.startswith("- ") or s.startswith("* "):
+        s = s[2:].strip()
+    return f"- {s}" if s else ""
+
+
+def _resolve_target_section(section: str) -> tuple[str, str]:
+    raw = str(section or "shipped").strip()
+    low = raw.lower()
+    if low in _SECTION_HEADINGS:
+        return low, _SECTION_HEADINGS[low]
+    heading = raw if raw.startswith("#") else f"## {raw}"
+    return low, heading
+
+
+def _matches_heading(line: str, sec_key: str, heading: str) -> bool:
+    stripped = line.strip()
+    if not stripped.startswith("## "):
+        return False
+    low = stripped.lower()
+    if sec_key == "red":
+        return "red-lane" in low or "red lane" in low
+    if sec_key == "shipped":
+        return "shipped" in low
+    if sec_key == "discoveries":
+        return "discover" in low
+    return low == heading.lower()
+
+
+def _initial_deck_lines(sec_key: str, heading: str, now_iso: str) -> list[str]:
+    if sec_key in _SECTION_HEADINGS:
+        lines = [
+            "# Fleet Review Deck (Autonomy v2)",
+            f"> Updated: `{now_iso}` | Window: `<2 KB`",
+            "",
+        ]
+        for _, h in _SECTIONS:
+            lines.extend([h, "- (none)", ""])
+        return lines
+    return [
+        "# Fleet Review Deck (Autonomy v2)",
+        f"> Updated: `{now_iso}` | Window: `<2 KB`",
+        "",
+        heading,
+        "",
+    ]
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{os.getthread_id() if hasattr(os, 'getthread_id') else 0}")
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def append_deck_items(
+    deck_path: Path,
+    items: list[str],
+    *,
+    section: str = "shipped",
+    prepend: bool = False,
+    allow_dup: bool = False,
+) -> dict:
+    """Lock deck_path with fcntl.flock, safely append/prepend bullet items, and atomically replace."""
+    norm_items = [x for x in (_normalize_item(it) for it in items) if x]
+    sec_key, heading = _resolve_target_section(section)
+    deck_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = deck_path.with_name(f".{deck_path.name}.lock")
+
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            now_iso = _iso_utc_now()
+            if deck_path.is_file():
+                raw_text = deck_path.read_text(encoding="utf-8", errors="replace")
+                lines = raw_text.splitlines() if raw_text else _initial_deck_lines(sec_key, heading, now_iso)
+            else:
+                lines = _initial_deck_lines(sec_key, heading, now_iso)
+
+            for i, ln in enumerate(lines[:6]):
+                if ln.startswith("> Updated:"):
+                    if "| Window:" in ln:
+                        tail = ln.split("| Window:", 1)[1]
+                        lines[i] = f"> Updated: `{now_iso}` | Window:{tail}"
+                    else:
+                        lines[i] = f"> Updated: `{now_iso}`"
+                    break
+
+            sec_start = None
+            for i, ln in enumerate(lines):
+                if _matches_heading(ln, sec_key, heading):
+                    sec_start = i
+                    break
+
+            if sec_start is None:
+                if lines and lines[-1].strip() != "":
+                    lines.append("")
+                lines.append(heading)
+                sec_start = len(lines) - 1
+
+            sec_end = len(lines)
+            for j in range(sec_start + 1, len(lines)):
+                if lines[j].lstrip().startswith("## "):
+                    sec_end = j
+                    break
+
+            body = list(lines[sec_start + 1 : sec_end])
+            # Trim trailing blank lines inside section body; we'll restore separator cleanly.
+            had_following_section = sec_end < len(lines)
+            while body and body[-1].strip() == "":
+                body.pop()
+
+            existing_clean = {ln.strip() for ln in body if ln.strip() and ln.strip() != "- (none)"}
+            added_items: list[str] = []
+            skipped_dup = 0
+            for item in norm_items:
+                if not allow_dup and item in existing_clean:
+                    skipped_dup += 1
+                    continue
+                existing_clean.add(item)
+                added_items.append(item)
+
+            if added_items:
+                body = [ln for ln in body if ln.strip() != "- (none)"]
+                if prepend:
+                    # Insert after any leading blank lines
+                    ins_idx = 0
+                    while ins_idx < len(body) and body[ins_idx].strip() == "":
+                        ins_idx += 1
+                    for offset, item in enumerate(added_items):
+                        body.insert(ins_idx + offset, item)
+                else:
+                    body.extend(added_items)
+
+            if had_following_section:
+                body.append("")
+
+            new_lines = lines[: sec_start + 1] + body + lines[sec_end:]
+            rendered = "\n".join(new_lines).rstrip("\n") + "\n"
+            _atomic_write_text(deck_path, rendered)
+            return {
+                "ok": True,
+                "path": str(deck_path),
+                "section": heading,
+                "added": len(added_items),
+                "skipped_dup": skipped_dup,
+                "bytes": len(rendered.encode("utf-8")),
+            }
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="wm-deck-append",
+        description="Atomically append entries to REVIEW_DECK.md under fcntl.flock.",
+    )
+    ap.add_argument("positional", nargs="*", help="Item text(s) to append")
+    ap.add_argument("--deck", default="", help="Target deck markdown path (default: WM_REVIEW_DECK_PATH or ~/SharedWorkspace/REVIEW_DECK.md)")
+    ap.add_argument("--section", default="shipped", help="Target section key (red|shipped|discoveries) or heading (default: shipped)")
+    ap.add_argument("--item", action="append", default=[], help="Item text to append (repeatable)")
+    ap.add_argument("--text", default="", help="Single item text to append")
+    ap.add_argument("--stdin", action="store_true", help="Read newline-delimited items from stdin")
+    ap.add_argument("--prepend", action="store_true", help="Prepend to the top of the target section")
+    ap.add_argument("--allow-dup", action="store_true", help="Allow duplicate entries in the section")
+    ap.add_argument("--json", action="store_true", help="Emit JSON result summary")
+    args = ap.parse_args(argv)
+
+    items: list[str] = []
+    if args.text:
+        items.append(args.text)
+    items.extend(args.item)
+    items.extend(args.positional)
+    if args.stdin:
+        for ln in sys.stdin.read().splitlines():
+            if ln.strip():
+                items.append(ln)
+
+    if not items:
+        ap.error("no items provided (pass positional text, --item, --text, or --stdin)")
+
+    deck_path = Path(args.deck).expanduser() if args.deck else _default_deck_path()
+    res = append_deck_items(
+        deck_path,
+        items,
+        section=args.section,
+        prepend=args.prepend,
+        allow_dup=args.allow_dup,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(f"wm-deck-append: +{res['added']} (dup={res['skipped_dup']}) -> {res['path']} [{res['section']}] ({res['bytes']}B)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

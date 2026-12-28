@@ -3011,7 +3011,7 @@ def _is_reversible_draft_path(raw_path: str) -> bool:
 
 
 def check_large_write_guard(tool_name, args):
-    """force_ask when an inline write_file payload exceeds the byte cap (25 KB code/config, 64 KB reversible drafts)."""
+    """force_ask when an inline write_file payload exceeds the byte cap (15 KB code/config, 64 KB reversible drafts or opted-out markdown RFCs)."""
     if tool_name != "write_file" or os.environ.get("WM_ALLOW_LARGE_WRITE") == "1":
         return None
     try:
@@ -3020,22 +3020,33 @@ def check_large_write_guard(tool_name, args):
             args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("file_path") or args.get("target_file") or ""
         )
         is_draft = _is_reversible_draft_path(target_path)
+        is_md = target_path.strip().lower().endswith(".md")
+        md_opt_out = is_md and (
+            os.environ.get("WM_ALLOW_LARGE_MARKDOWN") == "1"
+            or os.environ.get("WM_ALLOW_RFC_WRITE") == "1"
+        )
         env_cap = os.environ.get("WM_MAX_WRITE_BYTES", "").strip()
         if env_cap:
             max_bytes = int(env_cap)
         else:
-            max_bytes = 65536 if is_draft else 25600
+            max_bytes = 65536 if (is_draft or md_opt_out) else 15360
     except Exception:
         return None
     if nbytes > max_bytes:
         cap_kb = max_bytes // 1024
-        kind = "reversible .md/.json draft" if is_draft else "code/config"
+        if is_draft:
+            kind = "reversible .md/.json draft"
+        elif md_opt_out:
+            kind = "markdown RFC (opt-out)"
+        else:
+            kind = "code/config"
+        opt_hint = " (or set WM_ALLOW_LARGE_MARKDOWN=1 for markdown RFCs)" if (is_md and not is_draft and not md_opt_out) else ""
         return {
             "decision": "force_ask",
             "reason": (
                 f"[Large Write Guard] Inline write_file payload is {nbytes / 1024:.1f} KB (>{cap_kb} KB cap for {kind}), "
-                "causing context spills. Script-first fix: write via a short python3/cat heredoc in run_command "
-                "(e.g. `cat <<'EOF' > <path>` or `python3 -c \"from pathlib import Path; Path(...).write_text(...)\"`), "
+                f"causing context spills. Script-first fix: write via a short python3/cat heredoc in run_command "
+                f"(e.g. `cat <<'EOF' > <path>` or `python3 -c \"from pathlib import Path; Path(...).write_text(...)\"`){opt_hint}, "
                 "or confirm to write inline."
             ),
         }
@@ -3877,6 +3888,87 @@ def _headless_webview_deny(tool_label: str, reason_tag: str) -> dict:
     }
 
 
+def _detect_coord_hub(payload, transcript_path: str = ""):
+    """Detect whether the current session is a coordination hub (20/80 thin-coordination split)."""
+    if os.environ.get("WM_ALLOW_HUB_SWARM") == "1":
+        return False, ""
+    import re
+
+    role_env = os.environ.get("WM_SESSION_ROLE", "").strip().lower()
+    if role_env in ("coord_hub", "coordination_hub", "coordinator_hub"):
+        return True, "WM_SESSION_ROLE=coord_hub"
+
+    title_re = re.compile(
+        r"(?:^|[^A-Za-z0-9])C-0\d{2,}(?:[^A-Za-z0-9]|$)|\bCOORDINATION\b|\bCOORD_HUB\b",
+        re.IGNORECASE,
+    )
+    track_re = re.compile(r"(?:^|[_\-\s])(?:coordination|coord_hub)(?:$|[_\-\s])", re.IGNORECASE)
+
+    if isinstance(payload, dict):
+        for rk in ("sessionRole", "session_role", "role"):
+            rval = str(payload.get(rk) or "").strip().lower()
+            if rval in ("coord_hub", "coordination_hub", "coordinator_hub"):
+                return True, f"payload:{rk}={rval}"
+        for tk in ("sessionTitle", "session_title", "conversationTitle", "conversation_title", "title"):
+            tval = str(payload.get(tk) or "").strip()
+            if tval and title_re.search(tval):
+                return True, f"payload:{tk}={tval[:48]}"
+        t_track = str(payload.get("track") or "").strip()
+        if t_track and track_re.search(t_track):
+            return True, f"payload:track={t_track[:48]}"
+
+    env_title = os.environ.get("WM_SESSION_TITLE", "").strip()
+    if env_title and title_re.search(env_title):
+        return True, f"env:WM_SESSION_TITLE={env_title[:48]}"
+    env_track = os.environ.get("WM_TRACK", "").strip()
+    if env_track and track_re.search(env_track):
+        return True, f"env:WM_TRACK={env_track[:48]}"
+
+    if transcript_path and os.path.isfile(transcript_path):
+        try:
+            with open(transcript_path, "rb") as fh:
+                for _ in range(4):
+                    raw = fh.readline(32768)
+                    if not raw:
+                        break
+                    s = raw.decode("utf-8", errors="replace").strip()
+                    if not s.startswith("{"):
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    for rk in ("sessionRole", "session_role", "role"):
+                        rval = str(obj.get(rk) or "").strip().lower()
+                        if rval in ("coord_hub", "coordination_hub", "coordinator_hub"):
+                            return True, f"transcript:{rk}={rval}"
+                    for tk in ("sessionTitle", "session_title", "conversationTitle", "conversation_title", "title"):
+                        tval = str(obj.get(tk) or "").strip()
+                        if tval and title_re.search(tval):
+                            return True, f"transcript:{tk}={tval[:48]}"
+        except Exception:
+            pass
+
+    return False, ""
+
+
+def _coord_hub_block_decision(call_label: str, match_tag: str, payload) -> dict:
+    cid = str((payload or {}).get("conversationId") or "").strip() if isinstance(payload, dict) else ""
+    cid8 = cid[:8] if cid else "<hub_cid8>"
+    return {
+        "decision": "deny",
+        "reason": (
+            f"[Coord-Hub Split Guard] Coordination hub ({match_tag}) intercepted direct depth=1 `{call_label}`. "
+            "Hubs keep <=20% ecosystem share & zero direct subagents (`20/80` split). Dispatch an autonomous sibling instead:\n"
+            f'  wm-sangha-dispatch spawn --track <track_slug> --title "<mission_title>" --prompt "<brief_or_file>" '
+            f"--model gemini-4-hydrogen-medium --watch-by {cid8}\n"
+            "(Override only via explicit operator env WM_ALLOW_HUB_SWARM=1.)"
+        ),
+    }
+
+
 def handle_swarm_and_subagent(tool_name, args, payload):
     """Enforce Orchestrator & /swarm cost/bloat guardrails."""
     if os.environ.get("WM_SWARM_GUARD_OFF") == "1":
@@ -3886,6 +3978,9 @@ def handle_swarm_and_subagent(tool_name, args, payload):
     if tool_name == "swarm":
         action = str(args.get("action") or "").strip().lower()
         if action == "add":
+            is_hub, hub_tag = _detect_coord_hub(payload, transcript)
+            if is_hub:
+                return _coord_hub_block_decision("swarm(action='add')", hub_tag, payload)
             hop = _to_int(os.environ.get("WM_SWARM_HOP", "0"))
             max_hop = _to_int(os.environ.get("WM_SWARM_MAX_HOP", "2"))
             if hop is None:
@@ -3952,6 +4047,9 @@ def handle_swarm_and_subagent(tool_name, args, payload):
     if tool_name == "invoke_subagent":
         tname = str(args.get("TypeName") or "").strip().lower()
         m_arg = str(args.get("Model") or "").strip().lower()
+        is_hub, hub_tag = _detect_coord_hub(payload, transcript)
+        if is_hub:
+            return _coord_hub_block_decision(f"invoke_subagent(TypeName='{tname or 'default'}')", hub_tag, payload)
         if tname == "browser":
             is_headless, h_tag = _detect_headless_or_spawned(payload)
             if is_headless:

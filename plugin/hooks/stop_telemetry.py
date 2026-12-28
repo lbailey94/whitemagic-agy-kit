@@ -360,8 +360,24 @@ def summarize_tail(transcript_path):
     if not p.is_file():
         return None
     sz = p.stat().st_size
+    head_first_ts = None
     with open(p, "rb") as f:
         if sz > 131072:
+            head_chunk = f.read(8192).decode("utf-8", errors="replace")
+            for hline in head_chunk.splitlines():
+                if not hline.startswith("{"):
+                    continue
+                try:
+                    ho = json.loads(hline)
+                except Exception:
+                    continue
+                hts = ho.get("created_at") or ho.get("timestamp")
+                if hts:
+                    try:
+                        head_first_ts = datetime.fromisoformat(str(hts).replace("Z", "+00:00"))
+                        break
+                    except Exception:
+                        pass
             f.seek(sz - 131072)
         chunk = f.read().decode("utf-8", errors="replace")
 
@@ -370,14 +386,18 @@ def summarize_tail(transcript_path):
     cac_sum = 0
     out_sum = 0
     max_single_unc = 0
+    max_ctx = 0
     model_flips = 0
     gaps_30s = 0
     compactions = 0
     spills = 0
+    retry_count = 0
+    cpr_received = False
     last_ctx = 0
     last_hit = None
     model = ""
     prev_model = ""
+    first_ts = None
     prev_ts = None
 
     for line in chunk.splitlines():
@@ -388,18 +408,34 @@ def summarize_tail(transcript_path):
         except Exception:
             continue
         t = o.get("type", "")
+        status_u = str(o.get("status") or "").strip().upper()
+        if status_u == "ERROR" or o.get("is_error") is True:
+            retry_count += 1
         if t == "PLANNER_RESPONSE":
             unc = int(o.get("input_tokens") or 0)
             cac = int(o.get("cache_read_tokens") or 0)
             out = int(o.get("output_tokens") or 0)
             ctx = unc + cac
             cur_m = str(o.get("model") or "")
+            c_txt = str(o.get("content") or "")
+            if c_txt and ("[cpr" in c_txt.lower() or _CPR_HEADER_RE.search(c_txt)):
+                cpr_received = True
+            for tc in o.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                tc_name = str(tc.get("name") or "").lower()
+                if "sangha_say" in tc_name or "post_message" in tc_name:
+                    tc_args = str(tc.get("arguments") or tc.get("args") or "")
+                    if "[cpr" in tc_args.lower() or "handoff" in tc_args.lower() or "cpr" in tc_args.lower():
+                        cpr_received = True
             if ctx > 0:
                 turns += 1
                 unc_sum += unc
                 cac_sum += cac
                 out_sum += out
                 last_ctx = ctx
+                if ctx > max_ctx:
+                    max_ctx = ctx
                 last_hit = round(100.0 * cac / ctx, 1)
                 if unc > max_single_unc:
                     max_single_unc = unc
@@ -411,8 +447,20 @@ def summarize_tail(transcript_path):
                 if ts_s:
                     try:
                         dt = datetime.fromisoformat(str(ts_s).replace("Z", "+00:00"))
+                        if first_ts is None:
+                            first_ts = dt
                         if prev_ts is not None and (dt - prev_ts).total_seconds() >= 30.0:
                             gaps_30s += 1
+                        prev_ts = dt
+                    except Exception:
+                        pass
+            else:
+                ts_s = o.get("created_at") or o.get("timestamp")
+                if ts_s:
+                    try:
+                        dt = datetime.fromisoformat(str(ts_s).replace("Z", "+00:00"))
+                        if first_ts is None:
+                            first_ts = dt
                         prev_ts = dt
                     except Exception:
                         pass
@@ -427,10 +475,17 @@ def summarize_tail(transcript_path):
 
     if turns == 0:
         return None
+    start_ts = head_first_ts or first_ts
+    duration_s = (
+        round(max(0.0, (prev_ts - start_ts).total_seconds()), 1)
+        if (start_ts is not None and prev_ts is not None)
+        else 0.0
+    )
     return {
         "model": model,
         "sampled_turns": turns,
         "last_ctx": last_ctx,
+        "max_ctx": max_ctx,
         "last_hit_pct": last_hit,
         "session_uncached": unc_sum,
         "session_cached": cac_sum,
@@ -440,6 +495,9 @@ def summarize_tail(transcript_path):
         "gaps_30s": gaps_30s,
         "compactions": compactions,
         "spills": spills,
+        "duration_s": duration_s,
+        "cpr_received": cpr_received,
+        "retry_count": retry_count,
         "_last_ts_epoch": prev_ts.timestamp() if prev_ts is not None else None,
     }
 
@@ -1482,6 +1540,63 @@ def evaluate_lakshmi_valve(payload: dict, stats: dict, now: float) -> dict:
     return res
 
 
+KILL_REASON_ENUM = (
+    "completed_cleanup",
+    "idle_retired",
+    "stalled_timeout",
+    "error_abort",
+    "context_cap_rollover",
+    "operator_cancel",
+    "policy_abort",
+)
+
+
+def classify_kill_reason(
+    payload: dict | None,
+    stats: dict | None = None,
+    *,
+    cpr_received: bool = False,
+    retry_count: int = 0,
+    max_ctx: int = 0,
+    valve: dict | None = None,
+    age_s: int = 0,
+) -> str:
+    """Return a mandatory structured kill_reason from KILL_REASON_ENUM."""
+    p = payload if isinstance(payload, dict) else {}
+    s = stats if isinstance(stats, dict) else {}
+    explicit = str(p.get("kill_reason") or p.get("killReason") or "").strip().lower()
+    if explicit in KILL_REASON_ENUM:
+        return explicit
+
+    raw = str(p.get("terminationReason") or p.get("reason") or p.get("status") or "").strip().upper()
+    if any(tok in raw for tok in ("POLICY", "DENIED", "BLOCKED", "VIOLATION")):
+        return "policy_abort"
+    if any(tok in raw for tok in ("CANCEL", "OPERATOR", "SIGINT", "USER_ABORT", "ABORTED")):
+        return "operator_cancel"
+    if any(tok in raw for tok in ("TIMEOUT", "TIMED_OUT", "STALLED", "WATCHDOG")):
+        return "stalled_timeout"
+    if any(tok in raw for tok in ("ROLLOVER", "CONTEXT_CAP", "COMPACTION_CAP")):
+        return "context_cap_rollover"
+    if any(tok in raw for tok in ("ERROR", "FAIL", "CRASH", "EXCEPTION")):
+        return "error_abort"
+
+    if isinstance(valve, dict) and valve.get("stage") == "orange_rollover":
+        return "context_cap_rollover"
+    model_l = str(s.get("model") or p.get("model") or "").lower()
+    is_neon = "neon" in model_l
+    eff_max_ctx = max(int(max_ctx or 0), int(s.get("max_ctx") or 0), int(s.get("last_ctx") or 0))
+    if not cpr_received and ((is_neon and eff_max_ctx >= 135_000) or eff_max_ctx >= 200_000):
+        return "context_cap_rollover"
+
+    if cpr_received:
+        return "completed_cleanup"
+    if retry_count > 0:
+        return "error_abort"
+    if age_s >= 300:
+        return "stalled_timeout"
+    return "idle_retired"
+
+
 def main():
     host = "agy"
     args = sys.argv[1:]
@@ -1503,6 +1618,16 @@ def main():
             roots = payload.get("workspace_roots")
             cwd = payload.get("cwd") or (roots[0] if isinstance(roots, list) and roots else "")
             conv_id = str(payload.get("conversation_id") or payload.get("session_id") or "")[:16]
+            cpr_received = bool(payload.get("cpr_received"))
+            retry_count = int(payload.get("retry_count") or 0)
+            max_ctx = int(payload.get("max_ctx") or 0)
+            duration_s = float(payload.get("duration_s") or 0.0)
+            kill_reason = classify_kill_reason(
+                payload,
+                cpr_received=cpr_received,
+                retry_count=retry_count,
+                max_ctx=max_ctx,
+            )
             rec = {
                 "ts": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
                 "ts_epoch": int(now),
@@ -1512,6 +1637,11 @@ def main():
                 "reason": str(payload.get("status") or ""),
                 "loop_count": int(payload.get("loop_count") or 0),
                 "cwd": str(cwd or ""),
+                "kill_reason": kill_reason,
+                "duration_s": round(max(0.0, duration_s), 1),
+                "max_ctx": max(0, max_ctx),
+                "cpr_received": cpr_received,
+                "retry_count": max(0, retry_count),
             }
             TELEM_PATH.parent.mkdir(parents=True, exist_ok=True)
             with open(TELEM_PATH, "a", encoding="utf-8") as f:
@@ -1532,6 +1662,7 @@ def main():
             surface = _detect_surface(tp)
             is_neon = "neon" in str(stats.get("model") or "").lower()
             last_ctx = int(stats.get("last_ctx") or 0)
+            max_ctx = max(int(stats.get("max_ctx") or 0), int(payload.get("max_ctx") or 0), last_ctx)
             flips = int(stats.get("model_flips") or 0)
             try:
                 budget_warn = int(os.environ.get("WM_UNCACHED_BUDGET_WARN") or "0")
@@ -1551,16 +1682,48 @@ def main():
                 ls_policy = "seal_idle"
             else:
                 ls_policy = "hold"
+            cid = str(payload.get("conversationId") or "")
+            valve = None
+            try:
+                valve = evaluate_lakshmi_valve(payload, stats, now)
+            except Exception:
+                valve = None
+            cpr_received = bool(payload.get("cpr_received")) or bool(stats.get("cpr_received"))
+            if not cpr_received and cid:
+                try:
+                    cpr_received = _valve_has_post_cpr_complete(cid, tp)
+                except Exception:
+                    pass
+            retry_count = max(int(stats.get("retry_count") or 0), int(payload.get("retry_count") or 0))
+            duration_s = (
+                float(payload["duration_s"])
+                if payload.get("duration_s") is not None
+                else float(stats.get("duration_s") or 0.0)
+            )
+            kill_reason = classify_kill_reason(
+                payload,
+                stats,
+                cpr_received=cpr_received,
+                retry_count=retry_count,
+                max_ctx=max_ctx,
+                valve=valve,
+                age_s=age_s,
+            )
             rec = {
                 "ts": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
                 "ts_epoch": int(now),
-                "conv_id": str(payload.get("conversationId") or "")[:16],
+                "conv_id": cid[:16],
                 "surface": surface,
                 "regime": regime,
                 "reason": str(payload.get("terminationReason") or ""),
                 "cwd": str(payload.get("cwd") or ""),
                 "portal_kv_prefix_stable": portal_stable,
                 "lazysweep_policy": ls_policy,
+                "kill_reason": kill_reason,
+                "duration_s": round(max(0.0, duration_s), 1),
+                "max_ctx": max(0, max_ctx),
+                "cpr_received": cpr_received,
+                "retry_count": max(0, retry_count),
                 **stats,
             }
             if is_neon:
@@ -1573,11 +1736,6 @@ def main():
                 _maybe_auto_crystal(payload, stats, now)
             except Exception:
                 pass
-            valve = None
-            try:
-                valve = evaluate_lakshmi_valve(payload, stats, now)
-            except Exception:
-                valve = None
             try:
                 _write_vitals(payload, stats, surface, regime, recommended_action, now, last_ts_epoch, valve)
             except Exception:

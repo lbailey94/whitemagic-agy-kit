@@ -32,21 +32,21 @@ def test_large_write_guard_caps_and_script_hint(monkeypatch) -> None:
     monkeypatch.delenv("WM_ALLOW_LARGE_WRITE", raising=False)
     guard = _load_mod(KIT / "plugin" / "hooks" / "pre_tool_guard.py", "pre_tool_guard_c070")
 
-    # Code/config files stay capped at 25 KB (25,600 B)
+    # Code/config files stay capped at 15 KB (15,360 B)
     res_code_ok = guard.check_large_write_guard(
         "write_file",
-        {"Path": "/tmp/app.py", "Content": "x" * 25_000},
+        {"Path": "/tmp/app.py", "Content": "x" * 15_000},
     )
     assert res_code_ok is None
 
     res_code_over = guard.check_large_write_guard(
         "write_file",
-        {"Path": "/tmp/app.py", "Content": "x" * 26_000},
+        {"Path": "/tmp/app.py", "Content": "x" * 16_000},
     )
     assert res_code_over is not None
     assert res_code_over["decision"] == "force_ask"
     assert "Script-first fix:" in res_code_over["reason"]
-    assert ">25 KB cap" in res_code_over["reason"]
+    assert ">15 KB cap" in res_code_over["reason"]
 
     # Reversible .md/.json drafts in SharedWorkspace/drafts/ & antigravity/brain/*/scratch/ allow up to 64 KB
     for draft_path in (
@@ -69,11 +69,11 @@ def test_large_write_guard_caps_and_script_hint(monkeypatch) -> None:
         assert ">64 KB cap" in over["reason"]
         assert "Script-first fix:" in over["reason"]
 
-    # Non-.md/.json in drafts/ stays at 25 KB
+    # Non-.md/.json in drafts/ stays at 15 KB
     assert (
         guard.check_large_write_guard(
             "write_file",
-            {"Path": "/home/lucas/SharedWorkspace/drafts/gen.py", "Content": "z" * 30_000},
+            {"Path": "/home/lucas/SharedWorkspace/drafts/gen.py", "Content": "z" * 16_000},
         )
         is not None
     )
