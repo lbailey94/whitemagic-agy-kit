@@ -4489,6 +4489,101 @@ _COLAB_READONLY_TOOLS = {
     "get_session",
 }
 
+CUA_DEFAULT_TIMEOUT_MS = 15_000
+CUA_MAX_TIMEOUT_MS = 30_000
+COLAB_MCP_DEFAULT_TIMEOUT_S = 300
+COLAB_EXEC_MAX_TIMEOUT_S = 600
+
+
+def _check_cua_colab_timeout_hygiene(server: str, mtool: str, parsed_args: dict):
+    """Enforce bounded timeout defaults and actionable error hints for cua/colab MCP calls."""
+    if os.environ.get("WM_TIMEOUT_HYGIENE_OFF") == "1":
+        return None
+    srv_low = server.strip().lower()
+    tool_low = mtool.strip().lower()
+
+    if srv_low == "cua" or tool_low == "cua_dispatch":
+        params = parsed_args.get("params") if isinstance(parsed_args.get("params"), dict) else {}
+        for k_ms in ("timeoutMs", "timeout_ms"):
+            raw_ms = params.get(k_ms) if k_ms in params else parsed_args.get(k_ms)
+            if raw_ms is not None:
+                try:
+                    ms_val = float(raw_ms)
+                except (TypeError, ValueError):
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[CUA Timeout Hygiene] Invalid `{k_ms}={raw_ms!r}` on `cua_dispatch`: "
+                            f"must be numeric in [100, {CUA_MAX_TIMEOUT_MS}] ms (default {CUA_DEFAULT_TIMEOUT_MS}ms)."
+                        ),
+                    }
+                if ms_val <= 0 or ms_val > CUA_MAX_TIMEOUT_MS:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[CUA Timeout Hygiene] Unbounded `{k_ms}={int(ms_val)}` ms on `cua_dispatch`: "
+                            f"cap to <= {CUA_MAX_TIMEOUT_MS} ms (default {CUA_DEFAULT_TIMEOUT_MS}ms) or split into "
+                            "compact `observe(mode='delta')` + `wait_for` steps."
+                        ),
+                    }
+        for k_s in ("timeoutSec", "timeout_sec", "timeout"):
+            raw_s = params.get(k_s) if k_s in params else parsed_args.get(k_s)
+            if raw_s is not None:
+                try:
+                    s_val = float(raw_s)
+                except (TypeError, ValueError):
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[CUA Timeout Hygiene] Invalid `{k_s}={raw_s!r}` on `cua_dispatch`: "
+                            f"must be numeric in (0, {CUA_MAX_TIMEOUT_MS // 1000}] s (default {CUA_DEFAULT_TIMEOUT_MS // 1000}s)."
+                        ),
+                    }
+                if s_val <= 0 or s_val > (CUA_MAX_TIMEOUT_MS / 1000.0):
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[CUA Timeout Hygiene] Unbounded `{k_s}={s_val}`s on `cua_dispatch`: "
+                            f"cap to <= {CUA_MAX_TIMEOUT_MS // 1000}s (default {CUA_DEFAULT_TIMEOUT_MS // 1000}s); "
+                            "never block a turn waiting on slow page loads."
+                        ),
+                    }
+        return None
+
+    if srv_low == "colab" or srv_low.startswith("colab_") or srv_low.startswith("colab-"):
+        for k_s in ("timeout", "timeoutSec", "timeout_sec", "timeout_s"):
+            if k_s in parsed_args and parsed_args[k_s] is not None:
+                try:
+                    s_val = float(parsed_args[k_s])
+                except (TypeError, ValueError):
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[Colab Timeout Hygiene] Invalid `{k_s}={parsed_args[k_s]!r}` on `colab/{mtool}`: "
+                            f"use bounded seconds <= {COLAB_EXEC_MAX_TIMEOUT_S}s (bridge default COLAB_MCP_TIMEOUT={COLAB_MCP_DEFAULT_TIMEOUT_S}s)."
+                        ),
+                    }
+                if s_val <= 0 or s_val > COLAB_EXEC_MAX_TIMEOUT_S:
+                    return {
+                        "decision": "deny",
+                        "reason": (
+                            f"[Colab Timeout Hygiene] `{k_s}={s_val}`s exceeds Colab kernel cap ({COLAB_EXEC_MAX_TIMEOUT_S}s DEADLINE_EXCEEDED). "
+                            f"Keep calls <= {COLAB_MCP_DEFAULT_TIMEOUT_S}s (COLAB_MCP_TIMEOUT) or pass UUID `executionId` + `session` to reattach."
+                        ),
+                    }
+        if tool_low == "execute_code" and parsed_args.get("session") and not (
+            parsed_args.get("executionId") or parsed_args.get("execution_id")
+        ):
+            return {
+                "decision": "allow",
+                "reason": (
+                    f"[Colab Timeout Hygiene] `colab/execute_code` on `session` without `executionId`: "
+                    f"pass a new UUID `executionId` so >{COLAB_MCP_DEFAULT_TIMEOUT_S}s/600s `DEADLINE_EXCEEDED` calls can reattach cleanly "
+                    "(recover wedged kernels via `colab restart-kernel -s <name>`)."
+                ),
+            }
+    return None
+
 
 def _unquote_mcp_str(val) -> str:
     if not isinstance(val, str):
@@ -4718,6 +4813,10 @@ def handle_call_mcp_tool(args, payload):
                         "(check `colab/list_runtimes` and `colab/list_runtime_specs` first to reuse or pick an eligible spec)."
                     ),
                 }
+
+    to_dec = _check_cua_colab_timeout_hygiene(server, mtool, parsed_args)
+    if to_dec is not None:
+        return to_dec
 
     return {"decision": "allow"}
 
@@ -5226,10 +5325,15 @@ def main():
         emit(handle_update_steps(args, payload))
         return
 
-    # 3e. call_mcp_tool Precondition guard (colab lease collision + ServerName/ToolName/Arguments shape)
+    # 3e. call_mcp_tool Precondition guard (colab lease collision + ServerName/ToolName/Arguments shape + cua/colab timeout hygiene)
     if tool_name == "call_mcp_tool":
         emit(handle_call_mcp_tool(args, payload))
         return
+    if tool_name == "mcp_cua_cua_dispatch":
+        to_dec = _check_cua_colab_timeout_hygiene("cua", "cua_dispatch", args)
+        if to_dec is not None:
+            emit(to_dec)
+            return
 
     # 4. WhiteMagic, Research Engine & Firecrawl MCP auto-budget & read-only write guard
     _tl_main = tool_name.strip().lower()

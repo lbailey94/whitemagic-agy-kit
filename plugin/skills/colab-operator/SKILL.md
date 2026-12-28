@@ -82,7 +82,9 @@ by running `uv tool install google-colab-cli` or `pip install google-colab-cli`.
 - Local state lives in `~/.config/colab-cli/sessions.json` (settings in `settings.json`, history in `history/*.jsonl`). Don't edit by hand.
 - **Isolate parallel/agent runs** with the global `--config <path>` flag to point session state at a scratch file (e.g. `colab --config /tmp/agent.json new -s job`).
 
-## Recovery
-- "Session not found" / 404 / 401 on exec: the backend pruned the VM. `colab exec`/`repl` detect this and clean up local state automatically — run `colab sessions` and re-create with `colab new`.
-- Execution timeout or wedged kernel: `colab restart-kernel -s <name>` (keeps the VM, resets the kernel), or `colab stop` then `colab new`.
+## Timeout Hygiene & Recovery
+- **Bounded Defaults:** `colab-mcp-bridge` defaults to `COLAB_MCP_TIMEOUT=300`s; Colab `execute_code` hard-cuts at `600s` (`DEADLINE_EXCEEDED`). Always pass a fresh UUID `executionId` on stateful `session` calls so timed-out runs reattach instead of re-executing.
+- **Recovery:**
+  - "Session not found" / 404 / 401 on exec: the backend pruned the VM. `colab exec`/`repl` detect this and clean up local state automatically — run `colab sessions` and re-create with `colab new`.
+  - `DEADLINE_EXCEEDED` / wedged kernel: repeat the identical `(session, executionId)` call to reattach; if still wedged, run `colab restart-kernel -s <name>` (keeps VM) or `colab stop` then `colab new`.
 
