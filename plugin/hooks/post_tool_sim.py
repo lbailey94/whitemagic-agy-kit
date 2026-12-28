@@ -323,10 +323,15 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
         if hook_dir not in sys.path:
             sys.path.insert(0, hook_dir)
         from lane_promoter import (
+            GREEN_SURPRISE_MAX,
+            MIN_DISTINCT_SESSIONS,
+            MUTATING_CLEAN_THRESHOLD,
+            READ_CLEAN_THRESHOLD,
             _connect_rw,
             _invalidate_cache,
             _now_iso,
             canonical_skeleton,
+            compute_surprise_score,
             default_lakshmi_dir,
             ensure_ledger_schema,
             extract_commands,
@@ -339,7 +344,17 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
         cmds = extract_commands(args)
         skel = canonical_skeleton(tool_name, args, payload, cmds)
         agent_id = str(payload.get("agentId") or os.environ.get("WM_AGENT_ID") or "hydrogen-builder")
-        session_id = str(payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or "")[:32]
+        session_id = str(
+            payload.get("conversationId")
+            or payload.get("conversation_id")
+            or payload.get("session_id")
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+            or os.environ.get("WM_SESSION_ID")
+            or ""
+        ).strip()[:32]
+        posture = str(payload.get("posture") or os.environ.get("WM_POSTURE") or "off_clock")
+        if posture not in ("on_clock", "off_clock"):
+            posture = "off_clock"
         db_path = ensure_ledger_schema()
         now_iso = _now_iso()
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
@@ -347,7 +362,7 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
         con = _connect_rw(db_path)
         try:
             prow = con.execute(
-                "SELECT alpha, beta, n_clean, d_sessions, non_promotable FROM patterns WHERE agent_id=? AND pattern_hash=?",
+                "SELECT alpha, beta, n_clean, d_sessions, non_promotable, promoted_at FROM patterns WHERE agent_id=? AND pattern_hash=?",
                 (agent_id, skel["pattern_hash"]),
             ).fetchone()
             alpha = float(prow["alpha"]) if prow else 1.0
@@ -355,20 +370,41 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
             n_clean = int(prow["n_clean"]) if prow else 0
             d_sessions = int(prow["d_sessions"]) if prow else 0
             non_prom = bool(prow["non_promotable"]) if prow else bool(skel["non_promotable"])
+            prev_promoted_at = prow["promoted_at"] if prow else None
 
             if not err:
                 alpha += 1.0
                 n_clean += 1
-                con.execute(
-                    "INSERT OR IGNORE INTO pattern_session_days (agent_id, pattern_hash, session_date) VALUES (?,?,?)",
-                    (agent_id, skel["pattern_hash"], today),
-                )
-                d_sessions = int(
+                if session_id:
                     con.execute(
-                        "SELECT COUNT(DISTINCT session_date) FROM pattern_session_days WHERE agent_id=? AND pattern_hash=?",
-                        (agent_id, skel["pattern_hash"]),
-                    ).fetchone()[0]
-                )
+                        """
+                        INSERT INTO pattern_sessions (agent_id, pattern_hash, session_id, posture, clean_runs, first_seen_at)
+                        VALUES (?,?,?,?,1,?)
+                        ON CONFLICT(agent_id, pattern_hash, session_id, posture) DO UPDATE SET
+                            clean_runs = pattern_sessions.clean_runs + 1
+                        """,
+                        (agent_id, skel["pattern_hash"], session_id, posture, now_iso),
+                    )
+                    d_sessions = int(
+                        con.execute(
+                            "SELECT COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=?",
+                            (agent_id, skel["pattern_hash"]),
+                        ).fetchone()[0]
+                    )
+                else:
+                    con.execute(
+                        "INSERT OR IGNORE INTO pattern_session_days (agent_id, pattern_hash, session_date) VALUES (?,?,?)",
+                        (agent_id, skel["pattern_hash"], today),
+                    )
+                    d_sessions = max(
+                        d_sessions,
+                        int(
+                            con.execute(
+                                "SELECT COUNT(DISTINCT session_date) FROM pattern_session_days WHERE agent_id=? AND pattern_hash=?",
+                                (agent_id, skel["pattern_hash"]),
+                            ).fetchone()[0]
+                        ),
+                    )
             else:
                 beta += 5.0
                 n_clean = 0
@@ -376,13 +412,36 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
                 if any(tok in err_up for tok in ("KEKKAI", "SECRET", "DATA-LOSS", "DATA_LOSS", "VETO")):
                     non_prom = True
 
+            s_score = round(
+                float(
+                    compute_surprise_score(
+                        alpha=alpha,
+                        beta=beta,
+                        n_clean=n_clean,
+                        touches_network=bool(skel["touches_network"]),
+                        payload_bucket=str(skel["payload_bucket"]),
+                    )
+                ),
+                4,
+            )
+            req_n = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
+            promoted = (
+                (not non_prom)
+                and (not err)
+                and s_score < GREEN_SURPRISE_MAX
+                and n_clean >= req_n
+                and d_sessions >= MIN_DISTINCT_SESSIONS
+            )
+            last_lane = "green" if promoted else "amber"
+            promoted_at = (prev_promoted_at or now_iso) if promoted else prev_promoted_at
+
             con.execute(
                 """
                 INSERT INTO patterns (
                     agent_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class,
                     mutates_disk, touches_network, payload_bucket, alpha, beta, n_clean, d_sessions,
-                    non_promotable, last_session_id, last_lane, last_s_score, updated_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    non_promotable, last_session_id, last_lane, last_s_score, promoted_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(agent_id, pattern_hash) DO UPDATE SET
                     alpha=excluded.alpha,
                     beta=excluded.beta,
@@ -390,6 +449,9 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
                     d_sessions=excluded.d_sessions,
                     non_promotable=MAX(patterns.non_promotable, excluded.non_promotable),
                     last_session_id=excluded.last_session_id,
+                    last_lane=excluded.last_lane,
+                    last_s_score=excluded.last_s_score,
+                    promoted_at=COALESCE(patterns.promoted_at, excluded.promoted_at),
                     updated_at=excluded.updated_at
                 """,
                 (
@@ -408,8 +470,9 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
                     d_sessions,
                     int(non_prom),
                     session_id,
-                    "amber",
-                    0.5,
+                    last_lane,
+                    s_score,
+                    promoted_at,
                     now_iso,
                 ),
             )
