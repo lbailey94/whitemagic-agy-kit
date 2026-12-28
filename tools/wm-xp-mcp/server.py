@@ -89,13 +89,14 @@ def tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "wm_xp_update_loadout",
             "title": "Update NaviCust AP Loadout",
-            "description": "App-only tool running deterministic NaviCust preflight and updating equipped nodes or posture.",
+            "description": "App-only tool running deterministic NaviCust preflight (dry_run supported) and updating equipped nodes or posture.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "agent_id": {"type": "string"},
                     "equipped_ap_nodes": {"type": "array", "items": {"type": "string"}},
                     "posture": {"type": "string", "enum": ["on_clock", "off_clock"]},
+                    "dry_run": {"type": "boolean"},
                 },
                 "required": ["agent_id"],
                 "additionalProperties": False,
@@ -116,6 +117,35 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "max_spend_usdc": {"type": "number"},
                 },
                 "required": ["agent_id", "allowed_operations", "scope_root"],
+                "additionalProperties": False,
+            },
+            "_meta": {"ui": {"visibility": ["app"]}},
+        },
+        {
+            "name": "wm_xp_get_loom",
+            "title": "Get OPEN_LOOPS Loom Constellation",
+            "description": "App-only tool returning parsed OPEN_LOOPS.md constellation items and ring counts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+            "_meta": {"ui": {"visibility": ["app"]}},
+        },
+        {
+            "name": "wm_xp_loom_action",
+            "title": "Execute OPEN_LOOPS Loom Action",
+            "description": "App-only tool executing validated promote, snooze, or resolve via wm-loom.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": {"type": "string"},
+                    "action": {"type": "string", "enum": ["promote", "snooze", "resolve"]},
+                    "days": {"type": "integer", "minimum": 1, "maximum": 365},
+                    "ref": {"type": "string"},
+                    "dry_run": {"type": "boolean"},
+                },
+                "required": ["thread_id", "action"],
                 "additionalProperties": False,
             },
             "_meta": {"ui": {"visibility": ["app"]}},
@@ -151,14 +181,42 @@ def handle_tool_call(name: str, args: dict[str, Any], lakshmi_dir: Path | None =
         snap = engine.get_snapshot(agent_id=agent_id, lakshmi_dir=lakshmi_dir)
         active = snap["active_agent"]
         ap = active["ap"]
+        loom_items = len((snap.get("loom") or {}).get("items") or [])
         summary = (
             f"{active['agent_id']} Lv.{active['level']} T{active['sphere_tier']} | "
             f"AP {ap['used_session']}/{ap['effective_max']} ({ap['host_regime']}) | "
-            f"Queue: {len(snap['novelty_queue'])}"
+            f"Queue: {len(snap['novelty_queue'])} | Loops: {loom_items}"
         )
         return {
             "content": [{"type": "text", "text": summary}],
             "structuredContent": snap,
+        }
+
+    if name == "wm_xp_get_loom":
+        loom = engine.read_open_loops()
+        return {
+            "content": [{"type": "text", "text": json.dumps(loom)}],
+            "structuredContent": loom,
+        }
+
+    if name == "wm_xp_loom_action":
+        raw_days = args.get("days")
+        if raw_days is not None and not isinstance(raw_days, bool):
+            try:
+                raw_days = int(raw_days)
+            except (TypeError, ValueError):
+                pass
+        res = engine.loom_action(
+            thread_id=str(args.get("thread_id") or ""),
+            action=str(args.get("action") or ""),
+            days=raw_days,
+            ref=args.get("ref"),
+            dry_run=bool(args.get("dry_run", False)),
+        )
+        return {
+            "content": [{"type": "text", "text": json.dumps(res)}],
+            "structuredContent": res,
+            "isError": not bool(res.get("ok")),
         }
 
     if name == "wm_xp_triage_decision":
@@ -180,6 +238,7 @@ def handle_tool_call(name: str, args: dict[str, Any], lakshmi_dir: Path | None =
             agent_id=agent_id,
             equipped_ap_nodes=args.get("equipped_ap_nodes"),
             posture=args.get("posture"),
+            dry_run=bool(args.get("dry_run", False)),
             lakshmi_dir=lakshmi_dir,
         )
         return {
@@ -193,6 +252,7 @@ def handle_tool_call(name: str, args: dict[str, Any], lakshmi_dir: Path | None =
             agent_id=agent_id,
             allowed_operations=list(args.get("allowed_operations") or []),
             scope_root=str(args.get("scope_root") or ""),
+            net_allowlist=list(args.get("net_allowlist") or []),
             ttl_s=int(args.get("ttl_s") or 900),
             max_spend_usdc=float(args.get("max_spend_usdc") or 0.0),
             lakshmi_dir=lakshmi_dir,

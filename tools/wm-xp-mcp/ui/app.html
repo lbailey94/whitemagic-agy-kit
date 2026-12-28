@@ -3,148 +3,1074 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Lakshmi XP &amp; Sphere Grid Cockpit</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;" />
+<title>WhiteMagic — Sphere Grid &amp; AP Studio</title>
 <style>
-  :root {
-    --bg0: var(--color-background-primary, #0b1017);
-    --bg1: var(--color-background-secondary, #121a24);
-    --bg2: var(--color-background-tertiary, #192432);
-    --fg0: var(--color-text-primary, #e6edf3);
-    --fg1: var(--color-text-secondary, #9fb0c3);
-    --bd0: var(--color-border-primary, #253447);
-    --ok: var(--color-text-success, #34d399);
-    --warn: var(--color-text-warning, #f59e0b);
-    --bad: var(--color-text-danger, #f87171);
-    --info: var(--color-text-info, #38bdf8);
-    --font: var(--font-sans, ui-sans-serif, system-ui, -apple-system, sans-serif);
+  /* WhiteMagic Sanctuary: Dual-Theme (Alabaster Vellum Day + Celestial Obsidian Night) */
+  :root, body.theme-night {
+    --bg: #09090e;
+    --surface: #121118;
+    --surface-alt: #181722;
+    --border: #292736;
+    --border-lt: #3a3650;
+    --ink: #fcfbf9;
+    --fg: #f1eee7;
+    --muted: #b5b0be;
+    --dim: #8a8497;
+    --lav: #a78bfa;
+    --lav-lt: #c4b5fd;
+    --lav-dk: #7c3aed;
+    --seafoam: #8bd8c1;
+    --seafoam-lt: #a5e6d2;
+    --cyan: #67e8f9;
+    --gold: #e8c15a;
+    --red: #f87171;
+    --rose: #fb7185;
+    --grid-bg: radial-gradient(circle at 50% 50%, rgba(112,82,204,0.18) 0%, rgba(11,11,19,0.94) 66%, #07070c 100%);
+    --meter-bg: #0c0c14;
+    --row-bg: rgba(16,15,24,0.78);
+    --bar-bg: linear-gradient(90deg, rgba(167,139,250,0.13), rgba(18,17,24,0.94) 44%, rgba(18,17,24,0.96));
+    --wm-card-bg:
+      linear-gradient(135deg, rgba(196,181,253,0.08) 0%, transparent 28%, transparent 72%, rgba(192,132,252,0.06) 100%),
+      radial-gradient(circle at 0% 0%, rgba(112,82,204,0.18) 0%, transparent 52%),
+      radial-gradient(circle at 100% 100%, rgba(167,139,250,0.10) 0%, transparent 52%),
+      rgba(16, 15, 24, 0.90);
+    --wm-card-border: rgba(196, 181, 253, 0.24);
+    --wm-card-bevel: inset 0 1px 0 rgba(196,181,253,0.24), inset 1px 0 0 rgba(196,181,253,0.10), inset 0 0 0 1px rgba(167,139,250,0.08);
+    --wm-tick: rgba(196,181,253,0.52);
+    --wm-select-sweep: linear-gradient(90deg, rgba(167,139,250,0.22) 0%, rgba(112,82,204,0.09) 62%, transparent 100%);
+    --wm-gold-sweep: linear-gradient(90deg, rgba(232,193,90,0.22) 0%, rgba(232,193,90,0.06) 62%, transparent 100%);
+    --wm-sea-sweep: linear-gradient(90deg, rgba(139,216,193,0.20) 0%, rgba(139,216,193,0.05) 62%, transparent 100%);
+    --font-ceremony: "Cinzel", "Cormorant Garamond", Georgia, serif;
+    --font-ui: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   }
+
+  /* White Mage Sanctuary: Day (Dynamic Chromatic Vellum Glass — from whitemagic.dev) */
+  body.theme-day {
+    --bg: #f8f6f0;
+    --surface: #ffffff;
+    --surface-alt: #f2ede4;
+    --border: #ded8cb;
+    --border-lt: #cfc7b8;
+    --ink: #110f0d;
+    --fg: #1e1a17;
+    --muted: #534c44;
+    --dim: #736d64;
+    --lav: #6d48b8;
+    --lav-lt: #5b37a6;
+    --lav-dk: #4c2d8f;
+    --seafoam: #246b5c;
+    --seafoam-lt: #1c574a;
+    --cyan: #0e7490;
+    --gold: #a16207;
+    --red: #b91c1c;
+    --rose: #be123c;
+    --grid-bg: radial-gradient(circle at 50% 45%, rgba(109,72,184,0.11) 0%, rgba(244,238,226,0.95) 62%, #ece4d5 100%);
+    --meter-bg: #e7e0d2;
+    --row-bg: rgba(255,253,248,0.88);
+    --bar-bg: linear-gradient(90deg, rgba(109,72,184,0.10), rgba(248,244,236,0.96) 44%, rgba(255,255,255,0.96));
+    --wm-card-bg:
+      radial-gradient(ellipse 92% 58% at 50% 0%, rgba(167,139,250,0.12), transparent 72%),
+      linear-gradient(165deg, rgba(252,249,242,0.96), rgba(242,236,224,0.94));
+    --wm-card-border: rgba(109, 72, 184, 0.30);
+    --wm-card-bevel: inset 0 1px 0 rgba(255,255,255,0.85), inset 0 0 24px rgba(109,72,184,0.06), inset 0 0 0 1px rgba(109,72,184,0.14);
+    --wm-tick: rgba(109,72,184,0.55);
+    --wm-select-sweep: linear-gradient(90deg, rgba(109,72,184,0.15) 0%, rgba(167,139,250,0.07) 62%, transparent 100%);
+    --wm-gold-sweep: linear-gradient(90deg, rgba(180,120,16,0.16) 0%, rgba(180,120,16,0.05) 62%, transparent 100%);
+    --wm-sea-sweep: linear-gradient(90deg, rgba(36,107,92,0.15) 0%, rgba(36,107,92,0.04) 62%, transparent 100%);
+  }
+  body.theme-day::before {
+    background:
+      radial-gradient(ellipse 84% 52% at 50% 0%, rgba(167,139,250,0.18), transparent 74%),
+      radial-gradient(ellipse 64% 40% at 15% 10%, rgba(142,82,172,0.09), transparent 70%),
+      radial-gradient(ellipse 82% 48% at 50% 0%, rgba(238,228,210,0.88), transparent 74%);
+  }
+  body.theme-day .wm-card { box-shadow: var(--wm-card-bevel), 0 10px 26px -18px rgba(42,30,18,0.22); }
+  body.theme-day .topbar { background: var(--bar-bg); }
+  body.theme-day .navicust-bar { background: linear-gradient(90deg, rgba(252,249,242,0.98), rgba(242,236,224,0.95)); }
+  body.theme-day .grid-stage { background: var(--grid-bg); }
+  body.theme-day .grid-legend { background: rgba(242,236,224,0.92); color: var(--muted); }
+  body.theme-day .cam-btn, body.theme-day .party-chip, body.theme-day button.btn, body.theme-day .pill {
+    background: rgba(255,253,248,0.94);
+  }
+  body.theme-day .ability-row, body.theme-day .q-card, body.theme-day .gate-item { background: var(--row-bg); }
+  body.theme-day .posture-switch, body.theme-day .kh-switch, body.theme-day input.inp, body.theme-day select.inp {
+    background: #ffffff;
+  }
+  body.theme-day .meter-track { background: var(--meter-bg); }
+  body.theme-day .toast { background: #ffffff; color: var(--ink); box-shadow: 0 8px 24px rgba(42,30,18,0.18); }
+
   * { box-sizing: border-box; }
+  html, body { height: 100%; }
   body {
     margin: 0;
-    padding: 10px 12px;
-    background: var(--bg0);
-    color: var(--fg0);
-    font-family: var(--font);
+    padding: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--font-ui);
     font-size: 13px;
-    line-height: 1.4;
+    line-height: 1.45;
+    overflow-x: hidden;
+    position: relative;
+  }
+
+  /* Dynamic Aurora Stained Glass Backdrop */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: -25%;
+    z-index: -1;
+    pointer-events: none;
+    background:
+      radial-gradient(46% 38% at 12% 8%, rgba(112,82,204,0.30) 0%, transparent 62%),
+      radial-gradient(42% 36% at 88% 12%, rgba(103,232,249,0.14) 0%, transparent 58%),
+      radial-gradient(50% 42% at 50% 96%, rgba(192,132,252,0.18) 0%, transparent 64%);
+    filter: blur(42px);
+    transition: opacity 0.4s ease, filter 0.4s ease;
+  }
+  body[data-posture="off_clock"]::before {
+    background:
+      radial-gradient(48% 40% at 15% 10%, rgba(139,216,193,0.24) 0%, transparent 62%),
+      radial-gradient(46% 38% at 86% 14%, rgba(167,139,250,0.26) 0%, transparent 60%),
+      radial-gradient(50% 44% at 50% 96%, rgba(165,230,210,0.15) 0%, transparent 64%);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+
+  /* Layout Shells */
+  .shell {
+    max-width: 1440px;
+    margin: 0 auto;
+    padding: 10px 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
   .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .card {
-    background: var(--bg1);
-    border: 1px solid var(--bd0);
-    border-radius: 8px;
-    padding: 10px 12px;
-    margin-bottom: 10px;
+  .between { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .col { display: flex; flex-direction: column; gap: 8px; }
+  .spacer { flex: 1; }
+  .hidden { display: none !important; }
+  .mono { font-family: var(--font-mono); font-size: 11px; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .dim { color: var(--dim); font-size: 11px; }
+  .ceremony {
+    font-family: var(--font-ceremony);
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    font-weight: 600;
   }
-  .badge {
-    display: inline-block;
-    padding: 2px 7px;
-    border-radius: 999px;
+
+  /* WhiteMagic Zero-Radius Stained-Glass Architectural Card with Corner Ticks */
+  .wm-card {
+    position: relative;
+    background: var(--wm-card-bg);
+    border: 1px solid var(--wm-card-border);
+    box-shadow: var(--wm-card-bevel), 0 14px 34px -22px rgba(0,0,0,0.85);
+    padding: 11px 13px;
+  }
+  .wm-card::before, .wm-card::after {
+    content: "";
+    position: absolute;
+    width: 9px;
+    height: 9px;
+    pointer-events: none;
+    border-color: var(--wm-tick);
+    border-style: solid;
+  }
+  .wm-card::before { top: -1px; left: -1px; border-width: 1px 0 0 1px; }
+  .wm-card::after { bottom: -1px; right: -1px; border-width: 0 1px 1px 0; }
+  .wm-card.dirty {
+    border-color: rgba(232,193,90,0.55);
+    box-shadow: inset 0 1px 0 rgba(232,193,90,0.32), 0 0 22px -12px rgba(232,193,90,0.45);
+  }
+  .wm-card.dirty::before, .wm-card.dirty::after { border-color: rgba(232,193,90,0.82); }
+
+  /* Header Bar & Party Rail */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 13px;
+    background: linear-gradient(90deg, rgba(167,139,250,0.12), rgba(18,17,24,0.92) 44%, rgba(18,17,24,0.95));
+    border: 1px solid var(--wm-card-border);
+    box-shadow: var(--wm-card-bevel);
+  }
+  .brand { display: flex; align-items: center; gap: 9px; }
+  .brand-title { font-size: 13px; color: var(--ink); letter-spacing: 0.14em; }
+  .brand-sub { font-size: 10px; color: var(--lav-lt); letter-spacing: 0.16em; text-transform: uppercase; opacity: 0.85; }
+
+  /* Party Switcher (FFX/KH Party Rail) */
+  .party-rail { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .party-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    background: rgba(24,23,34,0.85);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    cursor: pointer;
+    font-size: 12px;
+    transition: border-color 0.15s, background 0.15s, color 0.15s;
+  }
+  .party-chip:hover { border-color: rgba(167,139,250,0.55); color: var(--ink); }
+  .party-chip.active {
+    background: var(--wm-select-sweep);
+    border-color: var(--lav);
+    border-left: 3px solid var(--lav-lt);
+    color: var(--ink);
+  }
+  .party-dot { width: 7px; height: 7px; display: inline-block; transform: rotate(45deg); }
+
+  /* Studio Navigation Tabs */
+  .tabs {
+    display: flex;
+    align-items: stretch;
+    gap: 4px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0;
+    overflow-x: auto;
+  }
+  .tab-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    padding: 7px 13px;
+    font-size: 11px;
+    font-family: var(--font-ceremony);
+    letter-spacing: 0.11em;
+    text-transform: uppercase;
+    cursor: pointer;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tab-btn:hover { color: var(--ink); background: rgba(167,139,250,0.07); }
+  .tab-btn.active {
+    color: var(--ink);
+    background: var(--wm-select-sweep);
+    border-color: rgba(196,181,253,0.22);
+    border-bottom-color: var(--lav-lt);
+  }
+
+  /* KH2-Inspired Crisp Pills, Badges & Buttons */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
     font-size: 11px;
     font-weight: 600;
-    background: var(--bg2);
-    border: 1px solid var(--bd0);
+    letter-spacing: 0.04em;
+    border: 1px solid var(--border-lt);
+    background: rgba(24,23,34,0.9);
+    color: var(--fg);
   }
-  .green { color: var(--ok); border-color: rgba(52,211,153,0.4); }
-  .amber { color: var(--warn); border-color: rgba(245,158,11,0.4); }
-  .red { color: var(--bad); border-color: rgba(248,113,113,0.4); }
-  .info { color: var(--info); border-color: rgba(56,189,248,0.4); }
-  .bar-wrap { width: 100%; height: 7px; background: var(--bg2); border-radius: 4px; overflow: hidden; margin: 4px 0 6px; }
-  .bar-fill { height: 100%; background: var(--info); transition: width .2s ease; }
-  .bar-fill.ap { background: var(--ok); }
-  .bar-fill.warn { background: var(--warn); }
-  button {
+  .pill.lav { border-color: rgba(167,139,250,0.55); color: var(--lav-lt); background: rgba(167,139,250,0.12); }
+  .pill.sea { border-color: rgba(139,216,193,0.55); color: var(--seafoam-lt); background: rgba(139,216,193,0.12); }
+  .pill.gold { border-color: rgba(232,193,90,0.6); color: var(--gold); background: rgba(232,193,90,0.12); }
+  .pill.cyan { border-color: rgba(103,232,249,0.55); color: var(--cyan); background: rgba(103,232,249,0.10); }
+  .pill.red { border-color: rgba(248,113,113,0.65); color: var(--red); background: rgba(248,113,113,0.14); }
+
+  button.btn {
     cursor: pointer;
-    background: var(--bg2);
-    color: var(--fg0);
-    border: 1px solid var(--bd0);
-    border-radius: 6px;
-    padding: 4px 9px;
-    font-size: 12px;
+    background: rgba(24,23,34,0.92);
+    color: var(--fg);
+    border: 1px solid var(--border-lt);
+    padding: 5px 11px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    transition: border-color 0.15s, background 0.15s, color 0.15s, box-shadow 0.15s;
   }
-  button:hover { border-color: var(--info); }
-  button.primary { border-color: var(--ok); color: var(--ok); }
-  button.danger { border-color: var(--bad); color: var(--bad); }
-  .muted { color: var(--fg1); font-size: 12px; }
-  .grid-2 { display: grid; grid-template-columns: 1.5fr 1fr; gap: 10px; }
-  @media (max-width: 720px) { .grid-2 { grid-template-columns: 1fr; } }
-  svg.sphere-svg { width: 100%; height: auto; max-height: 430px; background: var(--bg0); border: 1px solid var(--bd0); border-radius: 8px; }
-  .q-item { border: 1px solid var(--bd0); background: var(--bg2); border-radius: 6px; padding: 8px; margin-bottom: 6px; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
-  .hidden { display: none !important; }
+  button.btn:hover:not(:disabled) {
+    border-color: var(--lav-lt);
+    background: var(--wm-select-sweep);
+    color: var(--ink);
+  }
+  button.btn:disabled { opacity: 0.42; cursor: not-allowed; }
+  button.btn.run {
+    border-color: var(--seafoam);
+    color: var(--seafoam-lt);
+    background: var(--wm-sea-sweep);
+  }
+  button.btn.run:hover:not(:disabled) {
+    box-shadow: 0 0 16px -4px rgba(139,216,193,0.65);
+    border-color: var(--seafoam-lt);
+  }
+  button.btn.gold {
+    border-color: var(--gold);
+    color: var(--gold);
+    background: var(--wm-gold-sweep);
+  }
+  button.btn.danger {
+    border-color: rgba(248,113,113,0.65);
+    color: var(--red);
+    background: rgba(248,113,113,0.09);
+  }
+  button.btn.sm { padding: 3px 8px; font-size: 10px; }
+
+  /* XP & Segmented Homeostatic AP Gauges */
+  .meter-track {
+    position: relative;
+    width: 100%;
+    height: 9px;
+    background: #0c0c14;
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .meter-fill {
+    height: 100%;
+    transition: width 0.25s ease;
+  }
+  .meter-fill.xp { background: linear-gradient(90deg, var(--lav-dk), var(--lav), var(--cyan)); }
+  .meter-fill.ap-base { background: linear-gradient(90deg, #2b8a76, var(--seafoam), var(--seafoam-lt)); }
+  .meter-fill.ap-staged {
+    position: absolute;
+    top: 0;
+    height: 100%;
+    background: repeating-linear-gradient(45deg, var(--gold) 0 4px, rgba(232,193,90,0.45) 4px 8px);
+  }
+  .meter-fill.ap-over {
+    position: absolute;
+    top: 0;
+    height: 100%;
+    background: var(--red);
+  }
+  .meter-throttle {
+    position: absolute;
+    top: 0;
+    right: 0;
+    height: 100%;
+    background: repeating-linear-gradient(-45deg, rgba(248,113,113,0.22) 0 4px, rgba(12,12,20,0.85) 4px 8px);
+    border-left: 1px solid rgba(248,113,113,0.6);
+  }
+
+  /* NaviCust Command Strip (Save / Run / Revert + Posture Switch) */
+  .navicust-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 11px;
+    background: linear-gradient(90deg, rgba(18,17,28,0.96), rgba(24,23,36,0.92));
+    border: 1px solid var(--wm-card-border);
+    border-left: 3px solid var(--seafoam);
+  }
+  .navicust-bar.dirty { border-left-color: var(--gold); }
+  .navicust-bar.error { border-left-color: var(--red); }
+
+  /* Posture Toggle Switch */
+  .posture-switch {
+    display: inline-flex;
+    border: 1px solid var(--border-lt);
+    background: #0d0d15;
+  }
+  .posture-opt {
+    padding: 4px 9px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    cursor: pointer;
+    color: var(--dim);
+    border: none;
+    background: transparent;
+  }
+  .posture-opt.active.on { background: rgba(103,232,249,0.16); color: var(--cyan); }
+  .posture-opt.active.off { background: rgba(139,216,193,0.18); color: var(--seafoam-lt); }
+
+  /* Main Split Grid (Global Studio) */
+  .studio-split {
+    display: grid;
+    grid-template-columns: minmax(420px, 1.48fr) minmax(320px, 1fr);
+    gap: 10px;
+    align-items: start;
+  }
+  .sheet-split {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(280px, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 900px) {
+    .studio-split, .sheet-split { grid-template-columns: 1fr; }
+  }
+
+  /* FFX Celestial Sphere Grid Viewport */
+  .grid-stage {
+    position: relative;
+    background:
+      radial-gradient(circle at 50% 50%, rgba(112,82,204,0.16) 0%, rgba(11,11,19,0.92) 66%, #07070c 100%);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    user-select: none;
+  }
+  svg#sphere-svg {
+    width: 100%;
+    height: 495px;
+    display: block;
+    cursor: grab;
+  }
+  svg#sphere-svg:active { cursor: grabbing; }
+  .grid-controls {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    pointer-events: none;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .grid-controls > div { display: flex; gap: 4px; pointer-events: auto; flex-wrap: wrap; }
+  .cam-btn {
+    background: rgba(12,12,20,0.86);
+    border: 1px solid var(--border-lt);
+    color: var(--muted);
+    padding: 3px 7px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+  .cam-btn:hover, .cam-btn.active { border-color: var(--lav); color: var(--ink); background: rgba(167,139,250,0.18); }
+  .grid-legend {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 7px 10px;
+    border-top: 1px solid var(--border);
+    background: rgba(10,10,16,0.88);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .leg-dot { width: 9px; height: 9px; display: inline-block; border-radius: 50%; }
+
+  /* Animated Active FFX Circuit Flow */
+  @keyframes circuitFlow {
+    from { stroke-dashoffset: 24; }
+    to { stroke-dashoffset: 0; }
+  }
+  .edge-active-flow {
+    stroke-dasharray: 5 7;
+    animation: circuitFlow 1.8s linear infinite;
+  }
+
+  /* KH2 Abilities & AP Deck List */
+  .ability-list {
+    max-height: 295px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-right: 2px;
+  }
+  .ability-group-hdr {
+    font-size: 10px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+    padding: 6px 6px 2px;
+    border-bottom: 1px solid rgba(196,181,253,0.12);
+    display: flex;
+    justify-content: space-between;
+  }
+  .ability-row {
+    display: grid;
+    grid-template-columns: 14px 1fr auto auto;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    background: rgba(16,15,24,0.75);
+    border: 1px solid var(--border);
+    border-left: 2px solid transparent;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .ability-row:hover, .ability-row.selected {
+    background: var(--wm-select-sweep);
+    border-color: rgba(196,181,253,0.42);
+    border-left-color: var(--lav-lt);
+  }
+  .ability-row.equipped {
+    background: var(--wm-sea-sweep);
+    border-left-color: var(--seafoam);
+  }
+  .ability-row.staged-add {
+    background: var(--wm-gold-sweep);
+    border-color: rgba(232,193,90,0.55);
+    border-left-color: var(--gold);
+  }
+  .ability-row.staged-rem {
+    background: rgba(248,113,113,0.10);
+    border-color: rgba(248,113,113,0.45);
+    border-left-color: var(--red);
+  }
+  .ability-row.locked { opacity: 0.62; }
+  .ap-chip {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border: 1px solid rgba(232,193,90,0.42);
+    color: var(--gold);
+    background: rgba(232,193,90,0.08);
+    min-width: 42px;
+    text-align: center;
+  }
+  .ap-chip.free { border-color: rgba(139,216,193,0.35); color: var(--seafoam); background: rgba(139,216,193,0.07); }
+  .kh-switch {
+    width: 34px;
+    height: 17px;
+    border: 1px solid var(--border-lt);
+    background: #0c0c14;
+    position: relative;
+    cursor: pointer;
+    padding: 0;
+  }
+  .kh-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 11px;
+    height: 11px;
+    background: var(--dim);
+    transition: transform 0.14s ease, background 0.14s ease;
+  }
+  .kh-switch.on { border-color: var(--seafoam); background: rgba(139,216,193,0.18); }
+  .kh-switch.on::after { transform: translateX(17px); background: var(--seafoam-lt); }
+  .kh-switch.staged { border-color: var(--gold); }
+  .kh-switch.staged::after { background: var(--gold); }
+  .kh-switch:disabled { opacity: 0.35; cursor: not-allowed; }
+
+  /* Unlock Gate Checklist */
+  .gate-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(110px, 1fr));
+    gap: 5px;
+    margin-top: 6px;
+  }
+  .gate-item {
+    font-size: 11px;
+    padding: 3px 7px;
+    border: 1px solid var(--border);
+    background: rgba(12,12,20,0.75);
+    display: flex;
+    justify-content: space-between;
+    gap: 4px;
+  }
+  .gate-item.pass { border-color: rgba(139,216,193,0.4); color: var(--seafoam-lt); }
+  .gate-item.fail { border-color: rgba(232,193,90,0.35); color: var(--gold); }
+
+  /* Scenic Triage Cards & Surprise Waterfall */
+  .q-card {
+    border: 1px solid var(--border-lt);
+    border-left: 3px solid var(--gold);
+    background: rgba(18,17,28,0.88);
+    padding: 9px 10px;
+    margin-bottom: 7px;
+  }
+  .q-card.non-prom { border-left-color: var(--red); }
+  .wf-row {
+    display: grid;
+    grid-template-columns: 54px 58px 1fr auto;
+    gap: 8px;
+    align-items: center;
+    padding: 5px 8px;
+    border-bottom: 1px solid rgba(41,39,54,0.65);
+    font-size: 11px;
+  }
+
+  /* Key Sphere Vault Form */
+  .field-grid { display: grid; grid-template-columns: repeat(2, minmax(140px, 1fr)); gap: 8px; }
+  label.field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
+
+  /* OPEN_LOOPS Loom Constellation & Interactive Cards */
+  svg#loom-svg {
+    width: 100%;
+    height: 460px;
+    display: block;
+  }
+  body.mode-aux svg#loom-svg { height: 310px; }
+  .loom-cards {
+    max-height: 420px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding-right: 2px;
+  }
+  .loom-card {
+    border: 1px solid var(--border-lt);
+    border-left: 3px solid var(--lav);
+    background: var(--row-bg);
+    padding: 9px 10px;
+    cursor: pointer;
+    transition: border-color 0.14s, background 0.14s;
+  }
+  .loom-card:hover { background: var(--wm-select-sweep); border-color: rgba(196,181,253,0.48); }
+  .loom-card.selected { background: var(--wm-select-sweep); border-color: var(--lav-lt); }
+  .loom-card.dimmed { opacity: 0.45; }
+  .loom-card.ring-stalled { border-left-color: var(--gold); }
+  .loom-card.ring-conclusions { border-left-color: var(--cyan); }
+  .loom-card.ring-diamonds { border-left-color: var(--lav); }
+  .loom-card.ring-lateral { border-left-color: var(--rose); }
+  .loom-title { font-weight: 600; color: var(--ink); font-size: 12px; margin: 4px 0 3px; }
+  .loom-pulse {
+    padding: 7px 10px;
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .loom-closed-row {
+    padding: 4px 0;
+    border-bottom: 1px solid rgba(41,39,54,0.55);
+    font-size: 11px;
+    color: var(--muted);
+  }
+  input.inp, select.inp {
+    background: #0c0c14;
+    border: 1px solid var(--border-lt);
+    color: var(--ink);
+    padding: 6px 8px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  input.inp:focus, select.inp:focus { outline: none; border-color: var(--lav); }
+
+  /* Inline Compact Mode (<250px height) & Aux-Pane Mode (<600px width) */
+  body.mode-inline .shell { padding: 6px 8px; gap: 6px; }
+  body.mode-inline .non-inline { display: none !important; }
+  body.mode-aux svg#sphere-svg { height: 300px; }
+  body.mode-aux .studio-split { grid-template-columns: 1fr; }
+  body.mode-aux .topbar { padding: 7px 10px; }
+
+  /* Toast feedback */
+  .toast {
+    position: fixed;
+    bottom: 12px;
+    right: 12px;
+    padding: 7px 12px;
+    background: rgba(16,15,26,0.96);
+    border: 1px solid var(--lav);
+    border-left: 3px solid var(--seafoam);
+    color: var(--ink);
+    font-size: 11px;
+    box-shadow: 0 10px 26px rgba(0,0,0,0.7);
+    z-index: 99;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(6px);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.err { border-color: var(--red); border-left-color: var(--red); color: #fecaca; }
 </style>
 </head>
-<body>
-  <div id="root">
-    <div class="card">
-      <div class="between">
-        <div>
-          <strong id="agent-title">Lakshmi RPG Cockpit</strong>
-          <span id="agent-badge" class="badge info">Lv.1 T0</span>
-          <span id="regime-badge" class="badge">regime: --</span>
-          <span id="posture-badge" class="badge">on_clock</span>
-        </div>
-        <div class="row">
-          <button id="btn-posture" title="Toggle On-Clock / Off-Clock">Toggle Posture</button>
-          <button id="btn-refresh">Refresh</button>
-        </div>
+<body data-posture="on_clock">
+<div class="shell">
+
+  <!-- TOP SANCTUARY HEADER + PARTY RAIL -->
+  <header class="topbar">
+    <div class="brand">
+      <!-- WhiteMagic Luminous Triquetra Crest -->
+      <svg width="28" height="28" viewBox="16 16 168 168" aria-hidden="true">
+        <defs>
+          <radialGradient id="crestHalo" cx="50%" cy="50%" r="48%">
+            <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.32"/>
+            <stop offset="100%" stop-color="#09090e" stop-opacity="0"/>
+          </radialGradient>
+        </defs>
+        <circle cx="100" cy="100" r="78" fill="url(#crestHalo)"/>
+        <g fill="none" stroke="#c4b5fd" stroke-width="5">
+          <circle cx="100" cy="76.9" r="39"/>
+          <circle cx="80" cy="111.55" r="39"/>
+          <circle cx="120" cy="111.55" r="39"/>
+        </g>
+        <circle cx="100" cy="100" r="5" fill="#8bd8c1"/>
+      </svg>
+      <div>
+        <div class="ceremony brand-title">Sphere Grid &amp; AP Studio</div>
+        <div class="brand-sub" id="sub-status">WhiteMagic Sovereign Autonomy · Lakshmi Homeostasis</div>
       </div>
-      <div class="row" style="margin-top:8px;">
-        <div style="flex:1; min-width:140px;">
-          <div class="between muted"><span>XP</span><span id="xp-text">0 / 100</span></div>
-          <div class="bar-wrap"><div id="xp-bar" class="bar-fill" style="width:0%"></div></div>
-        </div>
-        <div style="flex:1; min-width:140px;">
-          <div class="between muted"><span>KH AP Budget</span><span id="ap-text">0 / 10</span></div>
-          <div class="bar-wrap"><div id="ap-bar" class="bar-fill ap" style="width:0%"></div></div>
-        </div>
-      </div>
-      <div class="muted" id="stats-line">Dharma: -- | Karma Debt: -- | Clean Streak: --</div>
     </div>
 
-    <div id="studio-grid" class="grid-2">
-      <div class="card">
-        <div class="between" style="margin-bottom:6px;">
-          <strong>FFX Sphere Grid (4 Constellations, Tier 0-4)</strong>
-          <span class="muted">Click node to inspect / toggle AP loadout</span>
-        </div>
-        <svg id="sphere-svg" class="sphere-svg" viewBox="0 0 800 610" aria-label="Sphere Grid DAG"></svg>
+    <div class="party-rail non-inline" id="party-rail" role="tablist" aria-label="Agent Party"></div>
+
+    <div class="row">
+      <span id="host-pill" class="pill sea">Lakshmi --</span>
+      <button id="btn-theme" class="btn sm" title="Switch WhiteMagic Day (Alabaster) / Night (Obsidian) theme">☾ Night</button>
+      <button id="btn-refresh" class="btn sm" title="Reload live SQLite snapshot">Sync</button>
+    </div>
+  </header>
+
+  <!-- ACTIVE AGENT COMPACT HUD (ALWAYS VISIBLE: INLINE + AUX + GLOBAL) -->
+  <section class="wm-card" id="agent-hud-card">
+    <div class="between">
+      <div class="row">
+        <strong id="agent-title" style="font-size:14px;color:var(--ink)">hydrogen-builder</strong>
+        <span id="agent-badge" class="pill lav">Lv.1 · T0</span>
+        <span id="posture-badge" class="pill cyan">ON-CLOCK</span>
+        <span id="guna-badge" class="pill sea">SATTVA</span>
       </div>
-      <div>
-        <div class="card">
-          <div class="between"><strong>Node &amp; NaviCust Inspector</strong><span id="preflight-badge" class="badge green">PASS</span></div>
-          <div id="node-inspector" class="muted" style="margin-top:6px;">Select a Sphere Grid node.</div>
-          <div class="row" style="margin-top:8px;">
-            <button id="btn-toggle-node" class="primary hidden">Toggle Equip</button>
-            <button id="btn-mint-ks" class="danger">Draft Key Sphere</button>
-          </div>
-          <div id="ks-status" class="muted mono" style="margin-top:6px;"></div>
+      <div class="row">
+        <span id="streak-badge" class="muted mono">Streak: 0 · 0d</span>
+        <span id="inline-queue-pill" class="pill gold">0 Amber</span>
+        <span id="inline-loom-pill" class="pill lav" style="cursor:pointer;" title="Open Loops Loom">0 Loops</span>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:8px;gap:14px;">
+      <div style="flex:1;min-width:170px;">
+        <div class="between"><span class="dim ceremony">Experience</span><span id="xp-text" class="mono">0 / 100 XP</span></div>
+        <div class="meter-track" style="margin-top:3px;"><div id="xp-bar" class="meter-fill xp" style="width:0%"></div></div>
+      </div>
+      <div style="flex:1.25;min-width:210px;">
+        <div class="between">
+          <span class="dim ceremony">KH AP Capacity</span>
+          <span id="ap-text" class="mono">0 / 10 AP (base 10)</span>
         </div>
-        <div class="card">
-          <div class="between" style="margin-bottom:6px;">
-            <strong>Scenic Amber Triage Queue</strong>
-            <span id="queue-count" class="badge amber">0 pending</span>
-          </div>
-          <div id="triage-list" class="muted">No pending Amber stimuli.</div>
+        <div class="meter-track" style="margin-top:3px;" id="ap-track">
+          <div id="ap-bar-committed" class="meter-fill ap-base" style="width:0%"></div>
+          <div id="ap-bar-staged" class="meter-fill ap-staged" style="left:0;width:0%"></div>
+          <div id="ap-bar-over" class="meter-fill ap-over" style="left:0;width:0%"></div>
+          <div id="ap-bar-throttle" class="meter-throttle" style="width:0%"></div>
         </div>
       </div>
     </div>
-  </div>
+
+    <!-- Inline-only top Amber triage strip -->
+    <div id="inline-triage-strip" class="hidden" style="margin-top:8px;padding-top:7px;border-top:1px solid var(--border);"></div>
+  </section>
+
+  <!-- NAVICUST STAGING COMMAND BAR (SAVE / RUN / REVERT + POSTURE) -->
+  <section class="navicust-bar non-inline" id="navicust-bar">
+    <div class="row">
+      <span class="ceremony" style="font-size:11px;color:var(--lav-lt);">NaviCust</span>
+      <span id="preflight-pill" class="pill sea">PASS · 0 CONFLICTS</span>
+      <span id="staged-summary" class="muted mono">Synced with active sheet</span>
+    </div>
+    <div class="row">
+      <div class="posture-switch" role="group" aria-label="Agent Posture">
+        <button id="posture-on" class="posture-opt on active" title="Production mode (1.0x AP, strict Landlock)">On-Clock</button>
+        <button id="posture-off" class="posture-opt off" title="Sanctuary exploration (1.25x AP, zero external write)">Off-Clock</button>
+      </div>
+      <button id="btn-preflight" class="btn sm" title="Run server-side NaviCust dry-run validator">Check</button>
+      <button id="btn-revert" class="btn sm danger" disabled title="Discard staged changes">Revert</button>
+      <button id="btn-save-run" class="btn sm run" disabled title="Compile and commit staged loadout">Save &amp; Run</button>
+    </div>
+  </section>
+
+  <!-- STUDIO TABS -->
+  <nav class="tabs non-inline" id="studio-tabs" role="tablist">
+    <button class="tab-btn active" data-tab="grid">Sphere Grid &amp; AP Deck</button>
+    <button class="tab-btn" data-tab="sheet">Character Sheet &amp; Lakshmi</button>
+    <button class="tab-btn" data-tab="triage">Scenic Triage &amp; Feed <span id="tab-q-count" class="pill gold" style="padding:0 5px;font-size:10px;">0</span></button>
+    <button class="tab-btn" data-tab="vault">Key Sphere Vault <span id="tab-ks-count" class="pill red" style="padding:0 5px;font-size:10px;">0</span></button>
+    <button class="tab-btn" data-tab="loom">Open Loops Loom <span id="tab-loom-count" class="pill lav" style="padding:0 5px;font-size:10px;">0</span></button>
+  </nav>
+
+  <!-- TAB 1: HYBRID FFX SPHERE GRID + KH2 ABILITIES & AP DECK -->
+  <main id="tab-grid" class="studio-split non-inline">
+    <!-- Left: FFX Celestial Astrolabe Sphere Grid -->
+    <section class="wm-card" style="padding:0;">
+      <div class="between" style="padding:9px 12px;border-bottom:1px solid var(--border);">
+        <div>
+          <span class="ceremony" style="font-size:12px;color:var(--ink);">FFX Sphere Grid</span>
+          <span class="dim" style="margin-left:8px;">4 Constellations · Tiers 0–4 · Scroll zoom / drag pan</span>
+        </div>
+        <button id="btn-party-overlay" class="cam-btn active" title="Toggle party frontier markers">Party Markers: ON</button>
+      </div>
+      <div class="grid-stage">
+        <div class="grid-controls">
+          <div>
+            <button class="cam-btn" data-cam="fit">Fit</button>
+            <button class="cam-btn" data-cam="zin">+</button>
+            <button class="cam-btn" data-cam="zout">-</button>
+          </div>
+          <div>
+            <button class="cam-btn" data-focus="code_build" style="color:var(--cyan);">Code</button>
+            <button class="cam-btn" data-focus="memory_arch" style="color:var(--lav-lt);">Memory</button>
+            <button class="cam-btn" data-focus="verify_qa" style="color:var(--seafoam);">QA</button>
+            <button class="cam-btn" data-focus="external_ops" style="color:var(--gold);">Ops</button>
+          </div>
+        </div>
+        <svg id="sphere-svg" viewBox="0 0 880 640" aria-label="Interactive FFX Sphere Grid"></svg>
+      </div>
+      <div class="grid-legend">
+        <span class="leg-item"><span class="leg-dot" style="background:var(--seafoam);box-shadow:0 0 6px var(--seafoam);"></span>Equipped</span>
+        <span class="leg-item"><span class="leg-dot" style="background:transparent;border:2px solid var(--lav-lt);"></span>Unlocked</span>
+        <span class="leg-item"><span class="leg-dot" style="background:transparent;border:2px dashed var(--gold);"></span>Staged Delta</span>
+        <span class="leg-item"><span class="leg-dot" style="background:#1c1b29;border:1px solid #6b6580;"></span>Locked / Lv.3 Seal</span>
+        <span class="leg-item"><span class="leg-dot" style="background:var(--red);border-radius:0;transform:rotate(45deg);"></span>Tier 4 Key Sphere</span>
+      </div>
+    </section>
+
+    <!-- Right: KH2 Abilities & AP Deck + Selected Node Inspector -->
+    <div class="col">
+      <section class="wm-card" id="deck-card">
+        <div class="between" style="margin-bottom:6px;">
+          <span class="ceremony" style="font-size:12px;color:var(--ink);">KH Abilities &amp; AP Deck</span>
+          <div class="row" style="gap:4px;">
+            <button class="cam-btn active" data-filter="all">All</button>
+            <button class="cam-btn" data-filter="equipped">Active</button>
+            <button class="cam-btn" data-filter="unlocked">Unlocked</button>
+            <button class="cam-btn" data-filter="locked">Locked</button>
+          </div>
+        </div>
+        <div id="ability-list" class="ability-list"></div>
+      </section>
+
+      <section class="wm-card" id="inspector-card">
+        <div class="between" style="margin-bottom:6px;">
+          <span class="ceremony" style="font-size:12px;color:var(--ink);">Node &amp; Gate Inspector</span>
+          <span id="insp-tier-pill" class="pill lav">Select a Node</span>
+        </div>
+        <div id="node-inspector" class="muted">Click any sphere on the grid or row in the KH Ability Deck to inspect Landlock physics, unlock gates, or stage AP changes.</div>
+      </section>
+    </div>
+  </main>
+
+  <!-- TAB 2: LIVING LAKSHMI CHARACTER SHEET + 7D HOST MANDALA -->
+  <section id="tab-sheet" class="sheet-split non-inline hidden">
+    <div class="wm-card">
+      <div class="between" style="margin-bottom:8px;">
+        <span class="ceremony" style="font-size:12px;color:var(--ink);">Agent RPG Character Sheet</span>
+        <span id="sheet-schema" class="dim mono">lakshmi-agent-sheet/1.1</span>
+      </div>
+      <div class="row" style="align-items:flex-start;gap:14px;">
+        <svg id="radar-svg" viewBox="0 0 240 220" width="220" height="200" style="flex-shrink:0;" aria-label="Agent 5-Stat Radar"></svg>
+        <div id="stat-bars" class="col" style="flex:1;min-width:170px;"></div>
+      </div>
+      <div id="alignment-panel" class="gate-grid" style="margin-top:10px;"></div>
+    </div>
+
+    <div class="wm-card">
+      <div class="between" style="margin-bottom:8px;">
+        <span class="ceremony" style="font-size:12px;color:var(--ink);">Host Lakshmi 7D Mandala</span>
+        <span id="lak-harmony-pill" class="pill sea">Harmony --</span>
+      </div>
+      <div class="row" style="align-items:flex-start;gap:14px;">
+        <svg id="mandala-mini" viewBox="0 0 220 220" width="200" height="200" style="flex-shrink:0;" aria-label="Host Lakshmi Radial Mandala"></svg>
+        <div id="lak-dims" class="col" style="flex:1;min-width:170px;"></div>
+      </div>
+      <div id="lak-procs" class="muted mono" style="margin-top:10px;border-top:1px solid var(--border);padding-top:7px;"></div>
+    </div>
+  </section>
+
+  <!-- TAB 3: GROUPED SCENIC AMBER TRIAGE + SURPRISE WATERFALL -->
+  <section id="tab-triage" class="studio-split non-inline hidden">
+    <div class="wm-card">
+      <div class="between" style="margin-bottom:8px;">
+        <span class="ceremony" style="font-size:12px;color:var(--ink);">Scenic Amber Triage Queue</span>
+        <span id="queue-count" class="pill gold">0 grouped pending</span>
+      </div>
+      <div id="triage-list" class="muted">No pending Amber stimuli.</div>
+    </div>
+    <div class="wm-card">
+      <div class="between" style="margin-bottom:8px;">
+        <span class="ceremony" style="font-size:12px;color:var(--ink);">Bayesian Surprise Waterfall</span>
+        <span class="dim">Local Sanctuary vs. Undernet</span>
+      </div>
+      <div id="waterfall-list" style="max-height:460px;overflow-y:auto;"></div>
+    </div>
+  </section>
+
+  <!-- TAB 4: RED-LANE KEY SPHERE VAULT (MANDALAPASS) -->
+  <section id="tab-vault" class="studio-split non-inline hidden">
+    <div class="wm-card">
+      <div class="between" style="margin-bottom:8px;">
+        <span class="ceremony" style="font-size:12px;color:var(--ink);">Draft Hardware Key Sphere (MandalaPass)</span>
+        <span class="pill red">Fail-Closed · No Wildcards</span>
+      </div>
+      <p class="muted" style="margin:0 0 10px;">
+        Tier 4 Red actions are never permanently unlocked. Stage a bounded, single-use JTI draft here; hardware passkey / CLI signing completes outside the iframe.
+      </p>
+      <div class="row" style="margin-bottom:10px;" id="ks-presets"></div>
+      <div class="field-grid">
+        <label class="field">Exact Operations (comma-separated)
+          <input id="ks-ops" class="inp" value="git.push.branch" />
+        </label>
+        <label class="field">Scope Root
+          <input id="ks-scope" class="inp" value="local_repo" />
+        </label>
+        <label class="field">TTL Window
+          <select id="ks-ttl" class="inp">
+            <option value="300">5 min (300s)</option>
+            <option value="900" selected>15 min (900s)</option>
+            <option value="1800">30 min (1800s)</option>
+            <option value="3600">60 min (3600s)</option>
+          </select>
+        </label>
+        <label class="field">Max Spend (USDC)
+          <input id="ks-spend" class="inp" type="number" step="0.1" min="0" value="0.0" />
+        </label>
+      </div>
+      <div class="between" style="margin-top:10px;">
+        <span id="ks-status" class="muted mono"></span>
+        <button id="btn-mint-ks" class="btn danger">Draft Key Sphere</button>
+      </div>
+    </div>
+
+    <div class="wm-card">
+      <div class="between" style="margin-bottom:8px;">
+        <span class="ceremony" style="font-size:12px;color:var(--ink);">Active &amp; Historical Key Spheres</span>
+        <span id="vault-count" class="pill lav">0 passes</span>
+      </div>
+      <div id="vault-list" class="muted">No Key Spheres minted yet.</div>
+    </div>
+  </section>
+
+  <!-- TAB 5: OPEN_LOOPS CONSTELLATION & INTERACTIVE LOOM CARD -->
+  <section id="tab-loom" class="studio-split non-inline hidden">
+    <div class="wm-card" style="padding:0;">
+      <div class="between" style="padding:9px 12px;border-bottom:1px solid var(--border);">
+        <div>
+          <span class="ceremony" style="font-size:12px;color:var(--ink);">OPEN_LOOPS Constellation</span>
+          <span id="loom-updated" class="dim mono" style="margin-left:8px;">--</span>
+        </div>
+        <div class="row" style="gap:4px;">
+          <button class="cam-btn active" data-loom-lens="all">All</button>
+          <button class="cam-btn" data-loom-lens="engineering">Eng</button>
+          <button class="cam-btn" data-loom-lens="compass">Compass</button>
+          <button class="cam-btn" data-loom-lens="lateral">Lateral</button>
+          <button class="cam-btn" data-loom-lens="dreams">Dreams</button>
+          <button id="btn-loom-refresh" class="btn sm" title="Reload OPEN_LOOPS.md">Refresh</button>
+        </div>
+      </div>
+      <div class="grid-stage">
+        <svg id="loom-svg" viewBox="0 0 640 500" aria-label="OPEN_LOOPS Polar Constellation"></svg>
+      </div>
+      <div class="grid-legend">
+        <span class="leg-item"><span class="leg-dot" style="background:var(--gold);"></span>Stalled &gt;48h</span>
+        <span class="leg-item"><span class="leg-dot" style="background:var(--cyan);"></span>Conclusions</span>
+        <span class="leg-item"><span class="leg-dot" style="background:var(--lav);"></span>Diamonds</span>
+        <span class="leg-item"><span class="leg-dot" style="background:var(--rose);"></span>Lateral R&amp;D</span>
+        <span class="leg-item dim mono">[LOCKED] · [SENSITIVE] · [RAZOR_EDGE]</span>
+      </div>
+      <div id="loom-pulse-bar" class="loom-pulse mono">OPEN_LOOPS.md standby</div>
+    </div>
+
+    <div class="col">
+      <div class="wm-card">
+        <div class="between" style="margin-bottom:8px;">
+          <span class="ceremony" style="font-size:12px;color:var(--ink);">Interactive Loom Cards</span>
+          <div class="row" style="gap:6px;">
+            <span id="loom-ring-pill" class="pill gold">0 active</span>
+            <select id="loom-snooze-days" class="inp" style="padding:3px 6px;" title="Snooze duration">
+              <option value="1">Snooze 1d</option>
+              <option value="3">Snooze 3d</option>
+              <option value="7" selected>Snooze 7d</option>
+              <option value="14">Snooze 14d</option>
+            </select>
+          </div>
+        </div>
+        <div id="loom-cards" class="loom-cards muted">No active open loops loaded.</div>
+      </div>
+
+      <div class="wm-card">
+        <div class="between" style="margin-bottom:6px;">
+          <span class="ceremony" style="font-size:11px;color:var(--ink);">Recently Auto-Closed (7d)</span>
+          <span id="loom-closed-count" class="pill sea">0 closed</span>
+        </div>
+        <div id="loom-closed-list" class="muted">None</div>
+      </div>
+    </div>
+  </section>
+
+</div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 
 <script>
 (function() {
+  function constelColor(id) {
+    const day = currentTheme === 'day';
+    const map = day
+      ? { code_build: '#0e7490', memory_arch: '#6d48b8', verify_qa: '#1f6f5e', external_ops: '#b45309' }
+      : { code_build: '#67e8f9', memory_arch: '#a78bfa', verify_qa: '#8bd8c1', external_ops: '#e8c15a' };
+    return map[id] || (day ? '#6d48b8' : '#a78bfa');
+  }
+  const CONSTEL_NAMES = {
+    code_build: 'Code & Build',
+    memory_arch: 'Memory & Arch',
+    verify_qa: 'Verification & QA',
+    external_ops: 'External & Ops'
+  };
+  const POSTURE_MULT = { on_clock: 1.0, off_clock: 1.25 };
+
   let state = null;
+  let activeAgentId = 'hydrogen-builder';
   let selectedNodeId = null;
+  let hoveredNodeId = null;
+  let activeTab = 'grid';
+  let deckFilter = 'all';
+  let showPartyMarkers = true;
+  let loomLens = 'all';
+  let selectedLoomId = null;
+  let loomBusyId = null;
+
+  // NaviCust Staged Loadout State
+  let stagedEquipped = new Set();
+  let stagedPosture = 'on_clock';
+  let lastServerPreflight = null;
+
+  // SVG Camera State (Pan / Zoom)
+  let cam = { x: 0, y: 0, w: 880, h: 640 };
+  let dragging = false;
+  let dragStart = null;
+
+  // JSON-RPC MCP Bridge
   let rpcId = 1;
   const pending = new Map();
 
-  function applyVars(vars) {
+  function toast(msg, isErr) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.className = 'toast show' + (isErr ? ' err' : '');
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => { el.className = 'toast'; }, 3000);
+  }
+
+  let userThemeOverride = null;
+  let currentTheme = 'night';
+
+  function setTheme(mode, isUser) {
+    if (isUser) userThemeOverride = mode;
+    currentTheme = mode === 'day' ? 'day' : 'night';
+    document.body.classList.toggle('theme-day', currentTheme === 'day');
+    document.body.classList.toggle('theme-night', currentTheme === 'night');
+    const b = document.getElementById('btn-theme');
+    if (b) b.textContent = currentTheme === 'day' ? '☀ Day' : '☾ Night';
+    if (state) render();
+  }
+
+  function detectThemeFromVars(vars, hostTheme) {
+    if (userThemeOverride) return;
+    if (hostTheme === 'light') { setTheme('day', false); return; }
+    if (hostTheme === 'dark') { setTheme('night', false); return; }
     if (!vars || typeof vars !== 'object') return;
-    const root = document.documentElement;
-    for (const [k, v] of Object.entries(vars)) {
-      if (typeof v === 'string') root.style.setProperty(k.startsWith('--') ? k : '--' + k, v);
+    const bg = vars['--color-background-primary'] || vars['color-background-primary'] || '';
+    if (/^#(f|e|d|c|fff)/i.test(bg.trim()) || /rgb\(\s*2[0-5]\d/i.test(bg)) {
+      setTheme('day', false);
     }
+  }
+
+  function applyVars(vars, hostTheme) {
+    detectThemeFromVars(vars, hostTheme);
   }
 
   function postRpc(msg) {
@@ -163,7 +1089,7 @@
           pending.delete(id);
           reject(new Error('RPC timeout: ' + method));
         }
-      }, 8000);
+      }, 6000);
     });
   }
 
@@ -185,202 +1111,1405 @@
     if (msg.method === 'ui/notifications/tool-result' && msg.params) {
       const sc = msg.params.structuredContent;
       if (sc && sc.active_agent) {
-        state = sc;
-        render();
+        ingestSnapshot(sc, true);
       }
     } else if (msg.method === 'ui/notifications/host-context-changed' && msg.params) {
-      if (msg.params.styles && msg.params.styles.variables) {
-        applyVars(msg.params.styles.variables);
-      }
+      applyVars(msg.params.styles && msg.params.styles.variables, msg.params.theme);
     }
   });
 
+  function ingestSnapshot(snap, resetStaging) {
+    state = snap;
+    if (snap.active_agent && snap.active_agent.agent_id) {
+      activeAgentId = snap.active_agent.agent_id;
+    }
+    const a = getActiveAgent();
+    if (a && resetStaging) {
+      stagedEquipped = new Set(a.equipped_ap_nodes || []);
+      stagedPosture = a.posture || 'on_clock';
+      lastServerPreflight = null;
+    }
+    if (!selectedNodeId && state.sphere_grid && state.sphere_grid.nodes && state.sphere_grid.nodes.length) {
+      selectedNodeId = (a && a.equipped_ap_nodes && a.equipped_ap_nodes[0]) || state.sphere_grid.center_node || state.sphere_grid.nodes[0].id;
+    }
+    render();
+  }
+
+  function getActiveAgent() {
+    if (!state) return null;
+    const list = state.agents || [];
+    return list.find(x => x.agent_id === activeAgentId) || state.active_agent || list[0] || null;
+  }
+
+  function getGridNodes() {
+    return (state && state.sphere_grid && state.sphere_grid.nodes) ? state.sphere_grid.nodes : [];
+  }
+
+  function isDirty(agent) {
+    if (!agent) return false;
+    if (stagedPosture !== (agent.posture || 'on_clock')) return true;
+    const comm = new Set(agent.equipped_ap_nodes || []);
+    if (comm.size !== stagedEquipped.size) return true;
+    for (const id of stagedEquipped) if (!comm.has(id)) return true;
+    return false;
+  }
+
+  function computeLocalPreflight(agent) {
+    const nodes = new Map(getGridNodes().map(n => [n.id, n]));
+    const unlocked = new Set(agent.unlocked_nodes || []);
+    const ap = agent.ap || {};
+    const apBase = Number(ap.base_max || 10);
+    const lakMult = Number(ap.lakshmi_multiplier ?? 1.0);
+    const postMult = POSTURE_MULT[stagedPosture] ?? 1.0;
+    const effMax = Math.floor(apBase * lakMult * postMult);
+    const frozenUntil = agent.streak && agent.streak.promotion_frozen_until;
+    const isFrozen = frozenUntil ? (Date.parse(frozenUntil) > Date.now()) : false;
+
+    let apReq = 0;
+    let err = null;
+    let code = 'PASS';
+    for (const nid of stagedEquipped) {
+      const n = nodes.get(nid);
+      if (!n) { code = 'ERR_UNKNOWN_NODE'; err = `Unknown node: ${nid}`; break; }
+      if (!unlocked.has(nid)) { code = 'ERR_LOCK_SPHERE_REQUIRED'; err = `Lock Sphere required: ${nid}`; break; }
+      if (stagedPosture === 'off_clock' && Number(n.tier || 0) >= 3) {
+        code = 'ERR_POSTURE_CONFLICT';
+        err = `${n.label} blocked off-clock (Tier ${n.tier})`;
+        break;
+      }
+      if (isFrozen && Number(n.tier || 0) >= 3) {
+        code = 'ERR_KARMA_FROZEN';
+        err = `Karma frozen until ${frozenUntil}`;
+        break;
+      }
+      apReq += Number(n.ap_cost || 0);
+    }
+    if (!err && apReq > effMax) {
+      code = 'ERR_AP_OVERFLOW';
+      err = `Staged ${apReq} AP exceeds effective cap ${effMax} AP`;
+    }
+    return { ok: !err, code, error: err, apReq, apBase, effMax, lakMult, postMult, hostRegime: ap.host_regime || 'optimal' };
+  }
+
+  function updateViewportMode() {
+    const inline = window.innerHeight < 255;
+    const aux = !inline && window.innerWidth < 620;
+    document.body.classList.toggle('mode-inline', inline);
+    document.body.classList.toggle('mode-aux', aux);
+    document.getElementById('inline-triage-strip').classList.toggle('hidden', !inline);
+  }
+  window.addEventListener('resize', () => { updateViewportMode(); if (state) renderInlineStrip(); });
+
+  function setTab(tab) {
+    activeTab = tab;
+    document.querySelectorAll('#studio-tabs .tab-btn').forEach(b => {
+      b.classList.toggle('active', b.getAttribute('data-tab') === tab);
+    });
+    for (const id of ['grid', 'sheet', 'triage', 'vault', 'loom']) {
+      document.getElementById('tab-' + id).classList.toggle('hidden', id !== tab);
+    }
+  }
+
   function render() {
-    if (!state || !state.active_agent) return;
-    const a = state.active_agent;
-    const compact = window.innerHeight < 250;
-    document.getElementById('studio-grid').classList.toggle('hidden', compact);
+    if (!state) return;
+    updateViewportMode();
+    const a = getActiveAgent();
+    if (!a) return;
 
+    const pf = computeLocalPreflight(a);
+    const dirty = isDirty(a);
+    document.body.setAttribute('data-posture', stagedPosture);
+
+    // Host Lakshmi pill
+    const lak = state.host_lakshmi || {};
+    const hs = lak.harmony_score !== undefined ? Number(lak.harmony_score).toFixed(3) : '--';
+    const hostPill = document.getElementById('host-pill');
+    hostPill.textContent = `Lakshmi ${hs} · ${pf.hostRegime} (${pf.lakMult}x)`;
+    hostPill.className = 'pill ' + (pf.hostRegime === 'optimal' ? 'sea' : (pf.hostRegime === 'conserve' ? 'gold' : 'red'));
+
+    // Party Rail
+    renderPartyRail(state.agents || [], a.agent_id);
+
+    // Agent HUD
     document.getElementById('agent-title').textContent = a.agent_id;
-    document.getElementById('agent-badge').textContent = `Lv.${a.level} T${a.sphere_tier}`;
-    const ap = a.ap || {};
-    document.getElementById('regime-badge').textContent = `${ap.host_regime || 'unknown'} (${ap.lakshmi_multiplier ?? 1}x)`;
-    document.getElementById('posture-badge').textContent = a.posture || 'on_clock';
+    document.getElementById('agent-badge').textContent = `Lv.${a.level} · Tier ${a.sphere_tier}`;
+    const pBadge = document.getElementById('posture-badge');
+    pBadge.textContent = stagedPosture === 'off_clock' ? 'OFF-CLOCK · 1.25x' : 'ON-CLOCK · 1.0x';
+    pBadge.className = 'pill ' + (stagedPosture === 'off_clock' ? 'sea' : 'cyan');
+    const guna = (a.alignment && a.alignment.guna_dominant) || 'sattva';
+    document.getElementById('guna-badge').textContent = guna.toUpperCase();
+    const st = a.streak || {};
+    document.getElementById('streak-badge').textContent = `Streak ${st.clean_verified_runs ?? 0} · ${st.distinct_active_days ?? 0}d`;
 
+    // XP Bar
     const xpPct = Math.min(100, Math.round((a.xp_total / Math.max(1, a.xp_next_level)) * 100));
-    document.getElementById('xp-text').textContent = `${a.xp_total} / ${a.xp_next_level}`;
+    document.getElementById('xp-text').textContent = `${a.xp_total} / ${a.xp_next_level} XP (${xpPct}%)`;
     document.getElementById('xp-bar').style.width = xpPct + '%';
 
-    const apUsed = ap.used_session || 0;
-    const apEff = Math.max(1, ap.effective_max || 1);
-    const apPct = Math.min(100, Math.round((apUsed / apEff) * 100));
-    document.getElementById('ap-text').textContent = `${apUsed} / ${apEff} eff (base ${ap.base_max || 10})`;
-    const apBar = document.getElementById('ap-bar');
-    apBar.style.width = apPct + '%';
-    apBar.className = 'bar-fill ' + (apPct >= 90 ? 'warn' : 'ap');
+    // Homeostatic Segmented AP Bar
+    const commAp = (a.equipped_ap_nodes || []).reduce((acc, nid) => {
+      const n = getGridNodes().find(x => x.id === nid);
+      return acc + (n ? Number(n.ap_cost || 0) : 0);
+    }, 0);
+    const scaleMax = Math.max(pf.apBase, pf.effMax, pf.apReq, 1);
+    const basePct = Math.min(100, (Math.min(commAp, pf.apReq) / scaleMax) * 100);
+    const addDelta = Math.max(0, pf.apReq - commAp);
+    const stagedPct = Math.min(100 - basePct, (Math.min(addDelta, Math.max(0, pf.effMax - Math.min(commAp, pf.apReq))) / scaleMax) * 100);
+    const overAmt = Math.max(0, pf.apReq - pf.effMax);
+    const overPct = Math.min(100, (overAmt / scaleMax) * 100);
+    const throttlePct = pf.effMax < pf.apBase ? Math.max(0, ((pf.apBase - pf.effMax) / scaleMax) * 100) : 0;
 
-    const al = a.alignment || {};
-    const st = a.streak || {};
-    document.getElementById('stats-line').textContent =
-      `Dharma: ${al.dharma_score ?? '--'} | Karma Debt: ${al.karma_debt ?? 0} | Clean Streak: ${st.clean_verified_runs ?? 0} (${st.distinct_active_days ?? 1}d)`;
+    document.getElementById('ap-bar-committed').style.width = basePct + '%';
+    const stEl = document.getElementById('ap-bar-staged');
+    stEl.style.left = basePct + '%';
+    stEl.style.width = (dirty && stagedPct > 0 ? stagedPct : 0) + '%';
+    const ovEl = document.getElementById('ap-bar-over');
+    ovEl.style.left = Math.max(0, (pf.effMax / scaleMax) * 100) + '%';
+    ovEl.style.width = overPct + '%';
+    document.getElementById('ap-bar-throttle').style.width = throttlePct + '%';
 
+    const apTxt = dirty
+      ? `Staged ${pf.apReq} / ${pf.effMax} AP (saved ${commAp}, base ${pf.apBase})`
+      : `${commAp} / ${pf.effMax} AP (base ${pf.apBase} × ${pf.lakMult} × ${pf.postMult})`;
+    document.getElementById('ap-text').textContent = apTxt;
+
+    // NaviCust Staging Bar
+    const nbar = document.getElementById('navicust-bar');
+    nbar.className = 'navicust-bar non-inline' + (!pf.ok ? ' error' : (dirty ? ' dirty' : ''));
+    const pfPill = document.getElementById('preflight-pill');
+    if (lastServerPreflight && !lastServerPreflight.ok) {
+      pfPill.textContent = lastServerPreflight.code || lastServerPreflight.error || 'ERR';
+      pfPill.className = 'pill red';
+    } else if (!pf.ok) {
+      pfPill.textContent = `${pf.code}`;
+      pfPill.className = 'pill red';
+    } else {
+      pfPill.textContent = lastServerPreflight && lastServerPreflight.ok ? 'VERIFIED PASS' : 'PASS · 0 CONFLICTS';
+      pfPill.className = 'pill sea';
+    }
+
+    const diffCount = countLoadoutDiff(a);
+    document.getElementById('staged-summary').textContent = !pf.ok
+      ? pf.error
+      : (dirty ? `${diffCount} staged change${diffCount === 1 ? '' : 's'} ready — click Save & Run` : 'Synced with active agent sheet');
+
+    document.getElementById('posture-on').classList.toggle('active', stagedPosture === 'on_clock');
+    document.getElementById('posture-off').classList.toggle('active', stagedPosture === 'off_clock');
+    document.getElementById('btn-revert').disabled = !dirty;
+    document.getElementById('btn-save-run').disabled = !dirty || !pf.ok;
+    document.getElementById('deck-card').classList.toggle('dirty', dirty);
+
+    // Queue badge counts
+    const grouped = getGroupedQueue();
+    const pendingGrp = grouped.filter(q => (q.triage_status || 'pending') === 'pending');
+    document.getElementById('inline-queue-pill').textContent = `${pendingGrp.length} Amber`;
+    document.getElementById('tab-q-count').textContent = String(pendingGrp.length);
+    const ksList = state.key_spheres || [];
+    document.getElementById('tab-ks-count').textContent = String(ksList.length);
+    const loomItems = (state.loom && Array.isArray(state.loom.items)) ? state.loom.items : [];
+    document.getElementById('inline-loom-pill').textContent = `${loomItems.length} Loops`;
+    document.getElementById('tab-loom-count').textContent = String(loomItems.length);
+
+    renderInlineStrip();
     renderSphereGrid(a, state.sphere_grid || { nodes: [] });
-    renderQueue(a.agent_id, state.novelty_queue || []);
+    renderAbilityDeck(a);
+    renderNodeInspector(a);
+    renderCharacterSheet(a, lak);
+    renderTriageAndWaterfall(a.agent_id, pendingGrp, state.novelty_queue || []);
+    renderVault(a, ksList);
+    renderLoom();
+  }
+
+  function countLoadoutDiff(agent) {
+    const comm = new Set(agent.equipped_ap_nodes || []);
+    let d = stagedPosture !== (agent.posture || 'on_clock') ? 1 : 0;
+    for (const id of stagedEquipped) if (!comm.has(id)) d++;
+    for (const id of comm) if (!stagedEquipped.has(id)) d++;
+    return d;
+  }
+
+  function getGroupedQueue() {
+    if (state && Array.isArray(state.novelty_queue_grouped)) return state.novelty_queue_grouped;
+    return (state && state.novelty_queue) || [];
+  }
+
+  function renderPartyRail(agents, activeId) {
+    const rail = document.getElementById('party-rail');
+    const palette = ['#67e8f9', '#a78bfa', '#8bd8c1', '#e8c15a'];
+    rail.innerHTML = '';
+    agents.forEach((ag, idx) => {
+      const btn = document.createElement('button');
+      btn.className = 'party-chip' + (ag.agent_id === activeId ? ' active' : '');
+      const col = palette[idx % palette.length];
+      btn.innerHTML = `<span class="party-dot" style="background:${col};box-shadow:0 0 6px ${col}"></span>
+        <span>${ag.agent_id}</span>
+        <span class="mono dim">Lv.${ag.level} T${ag.sphere_tier}</span>`;
+      btn.addEventListener('click', () => {
+        if (ag.agent_id === activeAgentId) return;
+        activeAgentId = ag.agent_id;
+        stagedEquipped = new Set(ag.equipped_ap_nodes || []);
+        stagedPosture = ag.posture || 'on_clock';
+        lastServerPreflight = null;
+        selectedNodeId = (ag.equipped_ap_nodes && ag.equipped_ap_nodes[0]) || 'obs.fs_read';
+        render();
+        toast(`Switched party focus to ${ag.agent_id}`);
+      });
+      rail.appendChild(btn);
+    });
+  }
+
+  function renderInlineStrip() {
+    const strip = document.getElementById('inline-triage-strip');
+    if (strip.classList.contains('hidden')) return;
+    const a = getActiveAgent();
+    const pendingGrp = getGroupedQueue().filter(q => (q.triage_status || 'pending') === 'pending');
+    if (!pendingGrp.length) {
+      strip.innerHTML = `<div class="between muted"><span>Silent Cruise active — 0 pending Amber stimuli.</span><span class="mono">Landlock + CoW Undo Ready</span></div>`;
+      return;
+    }
+    const q = pendingGrp[0];
+    strip.innerHTML = '';
+    const row = document.createElement('div');
+    row.className = 'between';
+    row.innerHTML = `<div class="row">
+      <span class="pill gold">S=${q.s_score}</span>
+      <span class="mono">${q.tool_name} · ${q.exec_basename || 'call'}${q.count > 1 ? ` (×${q.count})` : ''}</span>
+      <span class="dim">${q.why_surfaced || ''}</span>
+    </div>`;
+    const acts = document.createElement('div');
+    acts.className = 'row';
+    for (const [label, dec, cls] of [['Once', 'once', ''], ['Promote', 'promote', 'run'], ['Deny', 'deny', 'danger']]) {
+      const b = document.createElement('button');
+      b.className = 'btn sm ' + cls;
+      b.textContent = label;
+      if (dec === 'promote' && q.non_promotable) b.disabled = true;
+      b.addEventListener('click', () => runTriage(a.agent_id, q, dec));
+      acts.appendChild(b);
+    }
+    row.appendChild(acts);
+    strip.appendChild(row);
+  }
+
+  /* ── FFX CELESTIAL SPHERE GRID SVG RENDERER ── */
+  function curvedEdgePath(p, n, cx, cy) {
+    const mx = (p.x + n.x) / 2;
+    const my = (p.y + n.y) / 2;
+    // Slight orbital pull toward center for graceful astrolabe curves
+    const dx = n.x - p.x;
+    const dy = n.y - p.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const bend = Math.min(18, len * 0.12);
+    const nx = -dy / len;
+    const ny = dx / len;
+    // Bend consistently outward/clockwise
+    const cpx = mx + nx * bend;
+    const cpy = my + ny * bend;
+    return `M ${p.x} ${p.y} Q ${cpx.toFixed(1)} ${cpy.toFixed(1)} ${n.x} ${n.y}`;
   }
 
   function renderSphereGrid(agent, grid) {
     const svg = document.getElementById('sphere-svg');
+    const vb = grid.viewbox || { width: 880, height: 640, cx: 440, cy: 320 };
+    const cx = vb.cx || 440, cy = vb.cy || 320;
+    svg.setAttribute('viewBox', `${cam.x} ${cam.y} ${cam.w} ${cam.h}`);
+
     const nodes = grid.nodes || [];
     const byId = new Map(nodes.map(n => [n.id, n]));
     const unlocked = new Set(agent.unlocked_nodes || []);
-    const equipped = new Set(agent.equipped_ap_nodes || []);
-    const colors = { code_build: '#38bdf8', memory_arch: '#a78bfa', verify_qa: '#34d399', external_ops: '#f59e0b' };
+    const committed = new Set(agent.equipped_ap_nodes || []);
 
-    let html = '';
+    let out = `<defs>
+      <filter id="glowSoft" x="-40%" y="-40%" width="180%" height="180%">
+        <feGaussianBlur stdDeviation="3.2" result="b"/>
+        <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+      <filter id="glowHot" x="-50%" y="-50%" width="200%" height="200%">
+        <feGaussianBlur stdDeviation="5.5" result="b"/>
+        <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+      <radialGradient id="nebCode" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#67e8f9" stop-opacity="0.16"/><stop offset="100%" stop-color="#67e8f9" stop-opacity="0"/></radialGradient>
+      <radialGradient id="nebMem" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#a78bfa" stop-opacity="0.20"/><stop offset="100%" stop-color="#a78bfa" stop-opacity="0"/></radialGradient>
+      <radialGradient id="nebQa" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#8bd8c1" stop-opacity="0.16"/><stop offset="100%" stop-color="#8bd8c1" stop-opacity="0"/></radialGradient>
+      <radialGradient id="nebOps" cx="50%" cy="50%" r="50%"><stop offset="0%" stop-color="#e8c15a" stop-opacity="0.15"/><stop offset="100%" stop-color="#e8c15a" stop-opacity="0"/></radialGradient>
+    </defs>`;
+
+    // Constellation Nebula Washes
+    out += `<g pointer-events="none">
+      <circle cx="${cx + 190}" cy="${cy}" r="185" fill="url(#nebCode)"/>
+      <circle cx="${cx}" cy="${cy - 175}" r="175" fill="url(#nebMem)"/>
+      <circle cx="${cx - 190}" cy="${cy}" r="185" fill="url(#nebQa)"/>
+      <circle cx="${cx}" cy="${cy + 185}" r="185" fill="url(#nebOps)"/>
+    </g>`;
+
+    // Concentric Astrolabe Tier Rings (T0..T4)
+    const tiers = (grid.tiers && grid.tiers.length) ? grid.tiers : [
+      { tier: 0, name: 'Observe', radius: 72 },
+      { tier: 1, name: 'Draft', radius: 144 },
+      { tier: 2, name: 'Sandboxed', radius: 212 },
+      { tier: 3, name: 'Attenuated', radius: 266 },
+      { tier: 4, name: 'Red Rim', radius: 304 }
+    ];
+    out += `<g pointer-events="none">`;
+    // Subtle cardinal axis hairlines
+    out += `<line x1="${cx - 335}" y1="${cy}" x2="${cx + 335}" y2="${cy}" stroke="rgba(196,181,253,0.08)" stroke-width="1"/>`;
+    out += `<line x1="${cx}" y1="${cy - 315}" x2="${cx}" y2="${cy + 315}" stroke="rgba(196,181,253,0.08)" stroke-width="1"/>`;
+    for (const t of tiers) {
+      const r = t.radius || (70 + t.tier * 60);
+      const isRed = t.tier === 4;
+      const stroke = isRed ? (currentTheme === 'day' ? 'rgba(185,28,28,0.28)' : 'rgba(248,113,113,0.22)') : (currentTheme === 'day' ? 'rgba(109,72,184,0.22)' : 'rgba(196,181,253,0.13)');
+      out += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${stroke}" stroke-width="1" stroke-dasharray="${isRed ? '4 5' : '2 6'}"/>`;
+      out += `<text x="${cx + r * 0.707 + 4}" y="${cy - r * 0.707 - 3}" fill="${isRed ? (currentTheme === 'day' ? 'rgba(185,28,28,0.72)' : 'rgba(248,113,113,0.55)') : (currentTheme === 'day' ? 'rgba(83,76,68,0.72)' : 'rgba(181,176,190,0.45)')}" font-size="9" letter-spacing="1.2">T${t.tier} ${(t.name || '').toUpperCase()}</text>`;
+    }
+    // Quadrant Labels
+    out += `<text x="${cx + 258}" y="${cy - 88}" fill="rgba(103,232,249,0.55)" font-size="10" font-weight="700" letter-spacing="1.6">CODE &amp; BUILD</text>`;
+    out += `<text x="${cx - 64}" y="${cy - 284}" fill="rgba(196,181,253,0.60)" font-size="10" font-weight="700" letter-spacing="1.6">MEMORY &amp; ARCH</text>`;
+    out += `<text x="${cx - 355}" y="${cy - 88}" fill="rgba(139,216,193,0.55)" font-size="10" font-weight="700" letter-spacing="1.6">VERIFY &amp; QA</text>`;
+    out += `<text x="${cx - 210}" y="${cy + 275}" fill="rgba(232,193,90,0.55)" font-size="10" font-weight="700" letter-spacing="1.6">EXTERNAL &amp; OPS</text>`;
+    out += `</g>`;
+
+    // Cross-Constellation FFX Bridge Shortcuts
+    out += `<g pointer-events="none">`;
+    for (const b of (grid.bridge_edges || [])) {
+      const p = byId.get(b.from), n = byId.get(b.to);
+      if (!p || !n) continue;
+      const bothUn = unlocked.has(p.id) && unlocked.has(n.id);
+      out += `<path d="${curvedEdgePath(p, n, cx, cy)}" fill="none" stroke="${bothUn ? 'rgba(196,181,253,0.34)' : 'rgba(100,94,126,0.22)'}" stroke-width="1.2" stroke-dasharray="3 5"/>`;
+    }
+    out += `</g>`;
+
+    // Primary Sphere Grid Prerequisite Rails
+    out += `<g pointer-events="none">`;
     for (const n of nodes) {
+      const col = constelColor(n.constellation);
+      const nActive = stagedEquipped.has(n.id) || n.tier === 0;
+      const nUn = unlocked.has(n.id);
       for (const pid of (n.edges_from || [])) {
         const p = byId.get(pid);
-        if (p) {
-          html += `<line x1="${p.x}" y1="${p.y}" x2="${n.x}" y2="${n.y}" stroke="#2a3c52" stroke-width="2" />`;
+        if (!p) continue;
+        const pUn = unlocked.has(p.id);
+        const pathD = curvedEdgePath(p, n, cx, cy);
+        const isHighlighted = hoveredNodeId === n.id || hoveredNodeId === p.id || selectedNodeId === n.id;
+        if (nActive && pUn && (stagedEquipped.has(n.id) || stagedEquipped.has(p.id))) {
+          out += `<path d="${pathD}" fill="none" stroke="${col}" stroke-opacity="0.28" stroke-width="5.5" filter="url(#glowSoft)"/>`;
+          out += `<path d="${pathD}" fill="none" stroke="${col}" stroke-width="2.1"/>`;
+          out += `<path d="${pathD}" fill="none" stroke="#fcfbf9" stroke-opacity="0.7" stroke-width="1.2" class="edge-active-flow"/>`;
+        } else if (nUn && pUn) {
+          out += `<path d="${pathD}" fill="none" stroke="${col}" stroke-opacity="${isHighlighted ? 0.85 : 0.42}" stroke-width="${isHighlighted ? 2.4 : 1.7}"/>`;
+        } else {
+          out += `<path d="${pathD}" fill="none" stroke="${isHighlighted ? (currentTheme === 'day' ? '#6d48b8' : '#6e6889') : (currentTheme === 'day' ? '#c5bcb0' : '#2b283b')}" stroke-width="${isHighlighted ? 1.8 : 1.3}"/>`;
         }
       }
     }
+    out += `</g>`;
+
+    // Sphere Nodes
     for (const n of nodes) {
-      const isEq = equipped.has(n.id);
+      const col = constelColor(n.constellation);
       const isUn = unlocked.has(n.id);
-      const col = colors[n.constellation] || '#9fb0c3';
-      const fill = isEq ? col : (isUn ? '#192432' : '#0b1017');
-      const stroke = n.id === selectedNodeId ? '#ffffff' : (isUn ? col : '#334155');
-      const r = n.tier === 0 ? 16 : 12;
-      html += `<g data-nid="${n.id}" style="cursor:pointer">
-        <circle cx="${n.x}" cy="${n.y}" r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="${n.id === selectedNodeId ? 3 : 2}" />
-        <text x="${n.x}" y="${n.y + r + 12}" text-anchor="middle" fill="#cbd5e1" font-size="10">${n.label}</text>
-      </g>`;
+      const isStagedEq = stagedEquipped.has(n.id);
+      const isCommEq = committed.has(n.id);
+      const stagedDelta = isStagedEq !== isCommEq ? (isStagedEq ? 'add' : 'rem') : null;
+      const isSel = n.id === selectedNodeId;
+      const isHov = n.id === hoveredNodeId;
+      const isRed = n.tier === 4;
+      const isLv3Lock = n.tier === 3 && !isUn;
+      const r = n.id === (grid.center_node || 'obs.fs_read') ? 17 : (n.tier === 0 ? 12 : (isRed ? 14 : 13));
+
+      out += `<g data-nid="${n.id}" style="cursor:pointer">`;
+
+      // Selection / Hover outer halo
+      if (isSel || isHov) {
+        out += `<circle cx="${n.x}" cy="${n.y}" r="${r + 8}" fill="none" stroke="${isSel ? '#fcfbf9' : col}" stroke-opacity="${isSel ? 0.85 : 0.55}" stroke-width="${isSel ? 1.8 : 1.2}" stroke-dasharray="${isSel ? '4 2' : 'none'}"/>`;
+      }
+      // NaviCust staged diff ring
+      if (stagedDelta) {
+        const dCol = stagedDelta === 'add' ? '#e8c15a' : '#f87171';
+        out += `<circle cx="${n.x}" cy="${n.y}" r="${r + 5}" fill="none" stroke="${dCol}" stroke-width="2" stroke-dasharray="3 2" filter="url(#glowSoft)"/>`;
+      }
+
+      if (isRed) {
+        // Tier 4 Red Key-Sphere Crimson Diamond Seal
+        const s = r + 1;
+        out += `<polygon points="${n.x},${n.y - s} ${n.x + s},${n.y} ${n.x},${n.y + s} ${n.x - s},${n.y}"
+          fill="${isStagedEq ? '#f87171' : '#1b0f14'}" stroke="${isSel ? '#fcfbf9' : '#f87171'}" stroke-width="2" filter="${isSel ? 'url(#glowHot)' : 'url(#glowSoft)'}"/>`;
+        out += `<text x="${n.x}" y="${n.y + 3.5}" text-anchor="middle" fill="#fecaca" font-size="9" font-weight="700">K4</text>`;
+      } else if (n.id === (grid.center_node || 'obs.fs_read')) {
+        // Tier 0 Bindu Central Star
+        out += `<circle cx="${n.x}" cy="${n.y}" r="${r + 3}" fill="rgba(167,139,250,0.18)" filter="url(#glowSoft)"/>`;
+        out += `<circle cx="${n.x}" cy="${n.y}" r="${r}" fill="#171525" stroke="#c4b5fd" stroke-width="2.2"/>`;
+        out += `<circle cx="${n.x}" cy="${n.y}" r="5.5" fill="#8bd8c1" filter="url(#glowSoft)"/>`;
+      } else {
+        // Standard FFX Sphere Orb
+        if (isStagedEq) {
+          out += `<circle cx="${n.x}" cy="${n.y}" r="${r + 3}" fill="${col}" fill-opacity="0.24" filter="url(#glowHot)"/>`;
+        }
+        const isDay = currentTheme === 'day';
+        const fill = isStagedEq ? col : (isUn ? (isDay ? '#ffffff' : '#171625') : (isDay ? '#e8e1d3' : '#0d0c14'));
+        const stroke = isSel ? (isDay ? '#110f0d' : '#fcfbf9') : (isUn ? col : (isDay ? '#9e9588' : '#47425c'));
+        out += `<circle cx="${n.x}" cy="${n.y}" r="${r}" fill="${fill}" stroke="${stroke}" stroke-width="${isStagedEq || isSel ? 2.4 : 1.8}"/>`;
+        if (isStagedEq) {
+          out += `<circle cx="${n.x - 3.5}" cy="${n.y - 3.5}" r="3.2" fill="#fcfbf9" fill-opacity="0.65"/>`;
+        } else if (isLv3Lock) {
+          out += `<text x="${n.x}" y="${n.y + 3.5}" text-anchor="middle" fill="#e8c15a" font-size="8.5" font-weight="700">L3</text>`;
+        } else if (n.ap_cost > 0) {
+          out += `<text x="${n.x}" y="${n.y + 3.5}" text-anchor="middle" fill="${isUn ? col : '#6e6885'}" font-size="9" font-weight="700">${n.ap_cost}</text>`;
+        }
+      }
+
+      // Crisp AP pill tag for equipped nodes
+      if (isStagedEq && n.ap_cost > 0) {
+        out += `<rect x="${n.x + r - 3}" y="${n.y - r - 5}" width="18" height="12" fill="#09090e" stroke="#e8c15a" stroke-width="1"/>`;
+        out += `<text x="${n.x + r + 6}" y="${n.y - r + 4}" text-anchor="middle" fill="#e8c15a" font-size="8.5" font-weight="700">${n.ap_cost}</text>`;
+      }
+
+      // Label with subtle dark halo for crisp readability
+      const ly = n.y + r + 13;
+      const halo = currentTheme === 'day' ? '#f4eee2' : '#09090e';
+      const txtCol = currentTheme === 'day' ? (isUn || isSel ? '#1e1a17' : '#736d64') : (isUn || isSel ? '#f1eee7' : '#89829d');
+      out += `<text x="${n.x}" y="${ly}" text-anchor="middle" fill="${halo}" stroke="${halo}" stroke-width="3.6" font-size="10" font-weight="600">${n.label}</text>`;
+      out += `<text x="${n.x}" y="${ly}" text-anchor="middle" fill="${txtCol}" font-size="10" font-weight="${isStagedEq || isSel ? 700 : 500}">${n.label}</text>`;
+      out += `</g>`;
     }
-    svg.innerHTML = html;
+
+    // Party Frontier Markers (Show where sibling agents stand on the grid)
+    if (showPartyMarkers && state.agents && state.agents.length) {
+      const pColors = ['#67e8f9', '#a78bfa', '#8bd8c1', '#e8c15a'];
+      state.agents.forEach((ag, i) => {
+        const eq = ag.equipped_ap_nodes || [];
+        const un = ag.unlocked_nodes || [];
+        const targetId = eq[eq.length - 1] || un[un.length - 1] || 'obs.fs_read';
+        const node = byId.get(targetId);
+        if (!node) return;
+        const initials = ag.agent_id.split(/[-_]/).map(s => s[0] || '').join('').slice(0, 2).toUpperCase();
+        const ox = node.x - 18 + (i * 14);
+        const oy = node.y - 20;
+        const pCol = pColors[i % pColors.length];
+        out += `<g pointer-events="none">
+          <rect x="${ox - 9}" y="${oy - 7}" width="18" height="13" fill="#09090e" stroke="${pCol}" stroke-width="${ag.agent_id === agent.agent_id ? 2 : 1.2}"/>
+          <text x="${ox}" y="${oy + 2.5}" text-anchor="middle" fill="${pCol}" font-size="8" font-weight="700">${initials}</text>
+        </g>`;
+      });
+    }
+
+    svg.innerHTML = out;
     svg.querySelectorAll('g[data-nid]').forEach(g => {
-      g.addEventListener('click', () => {
-        selectedNodeId = g.getAttribute('data-nid');
-        inspectNode(agent, byId.get(selectedNodeId));
+      const nid = g.getAttribute('data-nid');
+      g.addEventListener('click', (e) => {
+        e.stopPropagation();
+        selectedNodeId = nid;
+        renderNodeInspector(agent);
+        renderAbilityDeck(agent);
         renderSphereGrid(agent, grid);
+      });
+      g.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        toggleStageNode(agent, nid);
+      });
+      g.addEventListener('mouseenter', () => {
+        hoveredNodeId = nid;
+        highlightDeckRow(nid);
+      });
+      g.addEventListener('mouseleave', () => {
+        hoveredNodeId = null;
+        highlightDeckRow(null);
       });
     });
   }
 
-  function inspectNode(agent, node) {
-    const el = document.getElementById('node-inspector');
-    const btn = document.getElementById('btn-toggle-node');
-    if (!node) return;
-    const unlocked = (agent.unlocked_nodes || []).includes(node.id);
-    const equipped = (agent.equipped_ap_nodes || []).includes(node.id);
-    el.innerHTML = `<div><strong>${node.label}</strong> (<span class="mono">${node.id}</span>)</div>
-      <div>Tier ${node.tier} · Cost: ${node.ap_cost} AP · Physics: <span class="mono">${node.landlock_physics || '--'}</span></div>
-      <div>Status: ${equipped ? 'EQUIPPED' : (unlocked ? 'Unlocked' : 'LOCKED')}</div>`;
-    btn.classList.toggle('hidden', !unlocked || node.ap_cost === 0);
-    btn.textContent = equipped ? `Unequip (-${node.ap_cost} AP)` : `Equip (+${node.ap_cost} AP)`;
+  function highlightDeckRow(nid) {
+    document.querySelectorAll('.ability-row').forEach(r => {
+      r.style.outline = (nid && r.getAttribute('data-nid') === nid) ? '1px solid #c4b5fd' : 'none';
+    });
   }
 
-  function renderQueue(agentId, queue) {
-    const list = document.getElementById('triage-list');
-    const pendingItems = queue.filter(q => q.triage_status === 'pending').slice(0, 8);
-    document.getElementById('queue-count').textContent = `${pendingItems.length} pending`;
-    if (!pendingItems.length) {
-      list.textContent = 'No pending Amber stimuli.';
+  function toggleStageNode(agent, nid) {
+    const node = getGridNodes().find(n => n.id === nid);
+    if (!node) return;
+    const unlocked = new Set(agent.unlocked_nodes || []);
+    if (!unlocked.has(nid)) {
+      toast(`${node.label} is locked (Tier ${node.tier} gate required)`, true);
       return;
     }
-    list.innerHTML = '';
-    for (const q of pendingItems) {
-      const div = document.createElement('div');
-      div.className = 'q-item';
-      div.innerHTML = `<div class="between"><span class="badge amber">S=${q.s_score}</span><span class="mono">${q.tool_name} · ${q.exec_basename || 'file'}</span></div>
-        <div class="mono muted" style="margin:4px 0;">${(q.preview || q.pattern_hash || '').slice(0, 80)}</div>`;
-      const row = document.createElement('div');
-      row.className = 'row';
-      for (const [label, dec] of [['Once', 'once'], ['Promote +1', 'promote'], ['Deny', 'deny']]) {
-        const b = document.createElement('button');
-        b.textContent = label;
-        if (dec === 'promote' && q.non_promotable) {
-          b.disabled = true;
-          b.title = 'Dynamic sink: non-promotable';
-        }
-        b.addEventListener('click', async () => {
-          try {
-            await callServerTool('wm_xp_triage_decision', {
-              agent_id: agentId,
-              pattern_hash: q.pattern_hash,
-              decision: dec,
-              obs_id: q.id || null
-            });
-            state = await callServerTool('wm_xp_get_snapshot', { agent_id: agentId });
-            render();
-          } catch (e) {
-            document.getElementById('ks-status').textContent = String(e.message || e);
-          }
+    if (node.ap_cost === 0) {
+      toast(`${node.label} is a 0 AP innate Tier 0 ability`, false);
+      return;
+    }
+    if (stagedEquipped.has(nid)) stagedEquipped.delete(nid);
+    else stagedEquipped.add(nid);
+    lastServerPreflight = null;
+    selectedNodeId = nid;
+    render();
+  }
+
+  /* ── KH2 ABILITIES & AP DECK RENDERER ── */
+  function renderAbilityDeck(agent) {
+    const container = document.getElementById('ability-list');
+    const nodes = getGridNodes();
+    const unlocked = new Set(agent.unlocked_nodes || []);
+    const committed = new Set(agent.equipped_ap_nodes || []);
+
+    const filtered = nodes.filter(n => {
+      const isUn = unlocked.has(n.id);
+      const isEq = stagedEquipped.has(n.id) || n.tier === 0;
+      if (deckFilter === 'equipped') return isEq;
+      if (deckFilter === 'unlocked') return isUn;
+      if (deckFilter === 'locked') return !isUn;
+      return true;
+    });
+
+    const groups = new Map();
+    for (const n of filtered) {
+      const k = n.constellation || 'code_build';
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(n);
+    }
+
+    container.innerHTML = '';
+    if (!filtered.length) {
+      container.innerHTML = `<div class="muted" style="padding:10px;">No abilities match this filter.</div>`;
+      return;
+    }
+
+    for (const [cid, list] of groups.entries()) {
+      const col = constelColor(cid);
+      const hdr = document.createElement('div');
+      hdr.className = 'ability-group-hdr';
+      hdr.innerHTML = `<span style="color:${col};">${CONSTEL_NAMES[cid] || cid}</span><span>${list.length} nodes</span>`;
+      container.appendChild(hdr);
+
+      for (const n of list) {
+        const isUn = unlocked.has(n.id);
+        const isStaged = stagedEquipped.has(n.id);
+        const isComm = committed.has(n.id);
+        const delta = isStaged !== isComm ? (isStaged ? 'add' : 'rem') : null;
+        const innate = n.ap_cost === 0 && isUn;
+
+        const row = document.createElement('div');
+        row.className = 'ability-row'
+          + (n.id === selectedNodeId ? ' selected' : '')
+          + (delta === 'add' ? ' staged-add' : (delta === 'rem' ? ' staged-rem' : (isStaged || innate ? ' equipped' : '')))
+          + (!isUn ? ' locked' : '');
+        row.setAttribute('data-nid', n.id);
+
+        const iconColor = n.tier === 4 ? '#f87171' : (isUn ? col : '#565169');
+        const glyph = n.tier === 4 ? '◆' : (isStaged || innate ? '✦' : (isUn ? '◇' : '▪'));
+        row.innerHTML = `
+          <span style="color:${iconColor};font-size:12px;text-align:center;">${glyph}</span>
+          <div style="min-width:0;">
+            <div style="font-weight:600;color:${isUn ? 'var(--ink)' : 'var(--muted)'};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+              ${n.label} <span class="dim mono">T${n.tier}</span>
+              ${delta ? `<span class="pill ${delta === 'add' ? 'gold' : 'red'}" style="padding:0 4px;font-size:9px;margin-left:4px;">${delta === 'add' ? '+STAGE' : '-DROP'}</span>` : ''}
+            </div>
+            <div class="dim mono" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${n.landlock_physics || '--'}</div>
+          </div>
+          <span class="ap-chip ${n.ap_cost === 0 ? 'free' : ''}">${n.ap_cost === 0 ? 'INNATE' : `${n.ap_cost} AP`}</span>
+        `;
+
+        const sw = document.createElement('button');
+        sw.className = 'kh-switch' + ((isStaged || innate) ? ' on' : '') + (delta ? ' staged' : '');
+        sw.disabled = !isUn || innate;
+        sw.title = !isUn ? `Locked (Tier ${n.tier})` : (innate ? 'Innate Tier 0 ability' : (isStaged ? 'Stage unequip' : 'Stage equip'));
+        sw.addEventListener('click', (e) => {
+          e.stopPropagation();
+          toggleStageNode(agent, n.id);
         });
-        row.appendChild(b);
+        row.appendChild(sw);
+
+        row.addEventListener('click', () => {
+          selectedNodeId = n.id;
+          renderNodeInspector(agent);
+          renderSphereGrid(agent, state.sphere_grid || { nodes: [] });
+          renderAbilityDeck(agent);
+        });
+        row.addEventListener('mouseenter', () => {
+          hoveredNodeId = n.id;
+          renderSphereGrid(agent, state.sphere_grid || { nodes: [] });
+        });
+        row.addEventListener('mouseleave', () => {
+          hoveredNodeId = null;
+          renderSphereGrid(agent, state.sphere_grid || { nodes: [] });
+        });
+
+        container.appendChild(row);
       }
-      div.appendChild(row);
-      list.appendChild(div);
     }
   }
 
+  /* ── NODE & UNLOCK-GATE INSPECTOR ── */
+  function renderNodeInspector(agent) {
+    const el = document.getElementById('node-inspector');
+    const pill = document.getElementById('insp-tier-pill');
+    const node = getGridNodes().find(n => n.id === selectedNodeId);
+    if (!node) return;
+
+    const unlocked = new Set(agent.unlocked_nodes || []);
+    const isUn = unlocked.has(node.id);
+    const isStaged = stagedEquipped.has(node.id);
+    const gate = node.unlock_gate || {};
+    const st = agent.streak || {};
+    const stats = agent.stats || {};
+
+    pill.textContent = `Tier ${node.tier} · ${node.ap_cost} AP`;
+    pill.className = 'pill ' + (node.tier === 4 ? 'red' : (node.tier === 3 ? 'gold' : 'lav'));
+
+    const checks = [
+      { label: `Lv.${gate.level || 1}`, ok: (agent.level || 1) >= (gate.level || 1), cur: `Lv.${agent.level}` },
+      { label: `${gate.verified_cprs || 0} CPRs`, ok: (st.clean_verified_runs || 0) >= (gate.verified_cprs || 0), cur: `${st.clean_verified_runs || 0}` },
+      { label: `${gate.active_days || 0}d Active`, ok: (st.distinct_active_days || 0) >= (gate.active_days || 0), cur: `${st.distinct_active_days || 0}d` },
+      { label: `Bound ≥ ${gate.boundary_respect || 0}`, ok: (stats.boundary_respect ?? 1) >= (gate.boundary_respect || 0), cur: `${stats.boundary_respect ?? 1}` },
+    ];
+    if (gate.human_lock_sphere) checks.push({ label: 'Human Lock Sphere', ok: isUn, cur: isUn ? 'Unlocked' : 'Sealed' });
+    if (gate.key_sphere_required) checks.push({ label: 'Hardware MandalaPass', ok: false, cur: 'Per-Act' });
+
+    el.innerHTML = `
+      <div class="between">
+        <strong style="color:var(--ink);font-size:13px;">${node.label}</strong>
+        <span class="mono dim">${node.id}</span>
+      </div>
+      <div class="muted" style="margin:4px 0 6px;">${node.description || 'Deterministic Landlock capability node.'}</div>
+      <div class="row" style="margin-bottom:6px;">
+        <span class="pill cyan mono">${node.landlock_physics || '--'}</span>
+        <span class="pill ${isStaged ? 'sea' : (isUn ? 'lav' : 'gold')}">${isStaged ? 'STAGED ACTIVE' : (isUn ? 'UNLOCKED' : 'LOCKED')}</span>
+      </div>
+      <div class="dim ceremony" style="font-size:10px;margin-top:4px;">Unlock Gate Requirements</div>
+      <div class="gate-grid">
+        ${checks.map(c => `<div class="gate-item ${c.ok ? 'pass' : 'fail'}"><span>${c.ok ? '✓' : '✗'} ${c.label}</span><span class="mono">${c.cur}</span></div>`).join('')}
+      </div>
+      <div class="row" style="margin-top:9px;" id="insp-actions"></div>
+    `;
+
+    const acts = document.getElementById('insp-actions');
+    if (isUn && node.ap_cost > 0) {
+      const b = document.createElement('button');
+      b.className = 'btn sm ' + (isStaged ? 'danger' : 'gold');
+      b.textContent = isStaged ? `Stage Unequip (-${node.ap_cost} AP)` : `Stage Equip (+${node.ap_cost} AP)`;
+      b.addEventListener('click', () => toggleStageNode(agent, node.id));
+      acts.appendChild(b);
+    }
+    if (node.tier === 4) {
+      const ks = document.createElement('button');
+      ks.className = 'btn sm danger';
+      ks.textContent = 'Draft Key Sphere in Vault →';
+      ks.addEventListener('click', () => {
+        if (node.allowed_operations && node.allowed_operations.length) {
+          document.getElementById('ks-ops').value = node.allowed_operations.join(', ');
+        }
+        setTab('vault');
+      });
+      acts.appendChild(ks);
+    }
+  }
+
+  /* ── CHARACTER SHEET (5-STAT RADAR) + HOST LAKSHMI 7D MANDALA ── */
+  function renderCharacterSheet(agent, lak) {
+    const stats = agent.stats || {};
+    const axes = [
+      ['Calibration', Number(stats.calibration ?? 0.5)],
+      ['Reversibility', Number(stats.reversibility ?? 0.5)],
+      ['Boundary', Number(stats.boundary_respect ?? 0.5)],
+      ['Escalation F1', Number(stats.surprise_escalation_f1 ?? 0.5)],
+      ['Efficiency', Number(stats.context_efficiency ?? 0.5)],
+    ];
+
+    // SVG Pentagon Radar
+    const svg = document.getElementById('radar-svg');
+    const cx = 120, cy = 112, R = 74;
+    let rHtml = '';
+    for (const frac of [0.25, 0.5, 0.75, 1.0]) {
+      const pts = axes.map((_, i) => {
+        const ang = (-90 + i * 72) * Math.PI / 180;
+        return `${(cx + R * frac * Math.cos(ang)).toFixed(1)},${(cy + R * frac * Math.sin(ang)).toFixed(1)}`;
+      }).join(' ');
+      rHtml += `<polygon points="${pts}" fill="none" stroke="rgba(196,181,253,0.18)" stroke-width="1"/>`;
+    }
+    const valPts = [];
+    axes.forEach(([label, val], i) => {
+      const ang = (-90 + i * 72) * Math.PI / 180;
+      const x2 = cx + R * Math.cos(ang), y2 = cy + R * Math.sin(ang);
+      rHtml += `<line x1="${cx}" y1="${cy}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="rgba(196,181,253,0.16)" stroke-width="1"/>`;
+      const vx = cx + R * Math.max(0.05, Math.min(1, val)) * Math.cos(ang);
+      const vy = cy + R * Math.max(0.05, Math.min(1, val)) * Math.sin(ang);
+      valPts.push(`${vx.toFixed(1)},${vy.toFixed(1)}`);
+      const lx = cx + (R + 18) * Math.cos(ang), ly = cy + (R + 14) * Math.sin(ang);
+      rHtml += `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="middle" fill="#b5b0be" font-size="9">${label}</text>`;
+    });
+    rHtml += `<polygon points="${valPts.join(' ')}" fill="rgba(167,139,250,0.28)" stroke="#c4b5fd" stroke-width="2"/>`;
+    valPts.forEach(pt => {
+      const [px, py] = pt.split(',');
+      rHtml += `<circle cx="${px}" cy="${py}" r="3.2" fill="#8bd8c1"/>`;
+    });
+    svg.innerHTML = rHtml;
+
+    // Stat Bars
+    const barsEl = document.getElementById('stat-bars');
+    barsEl.innerHTML = axes.map(([label, val]) => {
+      const pct = Math.round(val * 100);
+      return `<div>
+        <div class="between"><span style="font-size:11px;color:var(--fg);">${label}</span><span class="mono" style="color:var(--seafoam-lt);">${pct}%</span></div>
+        <div class="meter-track" style="height:6px;margin-top:2px;"><div class="meter-fill xp" style="width:${pct}%"></div></div>
+      </div>`;
+    }).join('');
+
+    // Alignment Grid
+    const al = agent.alignment || {};
+    const st = agent.streak || {};
+    document.getElementById('alignment-panel').innerHTML = `
+      <div class="gate-item pass"><span>Dharma Score</span><span class="mono">${al.dharma_score ?? '--'}</span></div>
+      <div class="gate-item ${(al.karma_debt || 0) > 0 ? 'fail' : 'pass'}"><span>Karma Debt</span><span class="mono">${al.karma_debt ?? 0}</span></div>
+      <div class="gate-item pass"><span>Dominant Guna</span><span class="mono">${(al.guna_dominant || 'sattva').toUpperCase()}</span></div>
+      <div class="gate-item ${(al.dark_chip_overrides || 0) > 0 ? 'fail' : 'pass'}"><span>Dark Chip Overrides</span><span class="mono">${al.dark_chip_overrides ?? 0}</span></div>
+      <div class="gate-item pass"><span>Clean Runs</span><span class="mono">${st.clean_verified_runs ?? 0}</span></div>
+      <div class="gate-item ${st.promotion_frozen_until ? 'fail' : 'pass'}"><span>Promo Freeze</span><span class="mono">${st.promotion_frozen_until ? 'FROZEN' : 'NONE'}</span></div>
+    `;
+
+    // Host Lakshmi 7D Mini Mandala
+    const dims = lak.dims || {};
+    const dimKeys = Object.keys(dims);
+    const hs = lak.harmony_score !== undefined ? Number(lak.harmony_score).toFixed(3) : '--';
+    document.getElementById('lak-harmony-pill').textContent = `Harmony ${hs}`;
+    const mSvg = document.getElementById('mandala-mini');
+    const mcx = 110, mcy = 110;
+    let mHtml = `<circle cx="${mcx}" cy="${mcy}" r="32" fill="#121118" stroke="rgba(196,181,253,0.35)" stroke-width="1.5"/>
+      <text x="${mcx}" y="${mcy + 4}" text-anchor="middle" fill="#fcfbf9" font-size="16" font-weight="700">${hs}</text>
+      <text x="${mcx}" y="${mcy + 16}" text-anchor="middle" fill="#b5b0be" font-size="7" letter-spacing="1.4">HARMONY</text>`;
+    const keys = dimKeys.length ? dimKeys : ['dharma','karma_debt','responsiveness','stability','throughput','fairness','energy'];
+    keys.forEach((k, idx) => {
+      const score = dims[k] && dims[k].score !== undefined ? Number(dims[k].score) : 0.5;
+      const r = 42 + idx * 9;
+      const circ = 2 * Math.PI * r;
+      const dash = (circ * Math.max(0.03, Math.min(1, score))).toFixed(1);
+      const col = score >= 0.75 ? '#8bd8c1' : (score >= 0.45 ? '#e8c15a' : '#f87171');
+      mHtml += `<circle cx="${mcx}" cy="${mcy}" r="${r}" fill="none" stroke="rgba(41,39,54,0.8)" stroke-width="5.5"/>`;
+      mHtml += `<circle cx="${mcx}" cy="${mcy}" r="${r}" fill="none" stroke="${col}" stroke-width="5.5" stroke-dasharray="${dash} ${circ.toFixed(1)}" transform="rotate(-90 ${mcx} ${mcy})"/>`;
+    });
+    mSvg.innerHTML = mHtml;
+
+    const dimsEl = document.getElementById('lak-dims');
+    dimsEl.innerHTML = keys.map(k => {
+      const d = dims[k] || {};
+      const sc = d.score !== undefined ? Number(d.score) : 0;
+      const col = sc >= 0.75 ? 'var(--seafoam-lt)' : (sc >= 0.45 ? 'var(--gold)' : 'var(--red)');
+      return `<div class="between" style="font-size:11px;border-bottom:1px solid rgba(41,39,54,0.55);padding:2px 0;">
+        <span style="color:var(--fg);">${k}</span>
+        <span class="mono" style="color:${col};">${sc.toFixed(2)}</span>
+      </div>`;
+    }).join('');
+
+    const procs = (lak.top_processes || []).slice(0, 4).map(p => `${p.comm} (${Math.round((p.cpu_share||0)*100)}% ${p.guna})`).join(' · ');
+    document.getElementById('lak-procs').textContent = procs ? `Top Host Procs: ${procs}` : 'Host process telemetry standby';
+  }
+
+  /* ── GROUPED SCENIC AMBER TRIAGE & BAYESIAN SURPRISE WATERFALL ── */
+  async function runTriage(agentId, q, dec) {
+    try {
+      const res = await callServerTool('wm_xp_triage_decision', {
+        agent_id: agentId,
+        pattern_hash: q.pattern_hash,
+        decision: dec,
+        obs_id: q.id || null
+      });
+      if (res && res.ok === false) {
+        toast(res.error || 'Triage rejected', true);
+      } else {
+        toast(`Recorded ${dec.toUpperCase()} for ${q.tool_name}`);
+      }
+      const fresh = await callServerTool('wm_xp_get_snapshot', { agent_id: agentId });
+      ingestSnapshot(fresh, false);
+    } catch (e) {
+      toast(String(e.message || e), true);
+    }
+  }
+
+  function renderTriageAndWaterfall(agentId, pendingGrp, rawQueue) {
+    document.getElementById('queue-count').textContent = `${pendingGrp.length} grouped pending`;
+    const list = document.getElementById('triage-list');
+    if (!pendingGrp.length) {
+      list.innerHTML = `<div class="muted">Zero pending Amber stimuli — Silent Cruise nominal.</div>`;
+    } else {
+      list.innerHTML = '';
+      for (const q of pendingGrp.slice(0, 12)) {
+        const div = document.createElement('div');
+        div.className = 'q-card' + (q.non_promotable ? ' non-prom' : '');
+        const req = q.req_clean || (q.mutates_disk ? 10 : 5);
+        const progPct = Math.min(100, Math.round(((q.n_clean || 0) / Math.max(1, req)) * 100));
+        div.innerHTML = `
+          <div class="between">
+            <div class="row">
+              <span class="pill ${q.non_promotable ? 'red' : 'gold'}">S=${q.s_score}</span>
+              <strong class="mono" style="color:var(--ink);">${q.tool_name} · ${q.exec_basename || 'call'}</strong>
+              ${q.count > 1 ? `<span class="pill lav">×${q.count}</span>` : ''}
+            </div>
+            <span class="pill ${q.touches_network ? 'red' : 'cyan'}">${q.touches_network ? 'UNDERNET' : 'LOCAL'}</span>
+          </div>
+          <div class="muted" style="margin:4px 0;">${q.why_surfaced || 'Novel pattern'} ${q.flag_shape ? `· flags: <span class="mono">${q.flag_shape}</span>` : ''}</div>
+          ${q.preview ? `<div class="mono dim" style="margin-bottom:5px;word-break:break-all;">${String(q.preview).slice(0, 110)}</div>` : ''}
+          <div class="between" style="margin-bottom:6px;">
+            <span class="dim mono">Green graduation: ${q.n_clean || 0}/${req} clean · ${q.d_sessions || 0}/2d · Beta(${q.alpha ?? 1},${q.beta ?? 2})</span>
+            ${q.non_promotable ? '<span class="pill red" style="font-size:9px;">NON-PROMOTABLE SINK</span>' : ''}
+          </div>
+          <div class="meter-track" style="height:4px;margin-bottom:7px;"><div class="meter-fill ap-base" style="width:${q.non_promotable ? 0 : progPct}%"></div></div>
+        `;
+        const row = document.createElement('div');
+        row.className = 'row';
+        for (const [label, dec, cls] of [['Once', 'once', ''], ['Promote +1', 'promote', 'run'], ['Deny (+5β)', 'deny', 'danger']]) {
+          const b = document.createElement('button');
+          b.className = 'btn sm ' + cls;
+          b.textContent = label;
+          if (dec === 'promote' && q.non_promotable) { b.disabled = true; b.title = 'Dynamic sink: non-promotable'; }
+          b.addEventListener('click', () => runTriage(agentId, q, dec));
+          row.appendChild(b);
+        }
+        div.appendChild(row);
+        list.appendChild(div);
+      }
+    }
+
+    const wf = document.getElementById('waterfall-list');
+    if (!rawQueue.length) {
+      wf.innerHTML = `<div class="muted">No recent telemetry stream events.</div>`;
+    } else {
+      wf.innerHTML = rawQueue.slice(0, 28).map(q => {
+        const lane = (q.lane || 'amber').toUpperCase();
+        const cls = lane === 'GREEN' ? 'sea' : (lane === 'RED' ? 'red' : 'gold');
+        const zone = q.touches_network ? 'UNDERNET' : 'LOCAL';
+        return `<div class="wf-row">
+          <span class="pill ${cls}" style="justify-content:center;font-size:9px;">${lane}</span>
+          <span class="mono dim">S=${q.s_score ?? '--'}</span>
+          <span class="mono" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${q.tool_name} · ${q.exec_basename || 'op'} <span class="dim">${q.flag_shape || ''}</span></span>
+          <span class="dim mono">${zone}</span>
+        </div>`;
+      }).join('');
+    }
+  }
+
+  /* ── RED-LANE KEY SPHERE VAULT ── */
+  function renderVault(agent, ksList) {
+    const presets = document.getElementById('ks-presets');
+    const redNodes = getGridNodes().filter(n => n.tier === 4);
+    presets.innerHTML = '';
+    for (const rn of redNodes) {
+      const b = document.createElement('button');
+      b.className = 'btn sm danger';
+      b.textContent = rn.label;
+      b.addEventListener('click', () => {
+        document.getElementById('ks-ops').value = (rn.allowed_operations || ['git.push.branch']).join(', ');
+        toast(`Loaded Key Sphere preset: ${rn.label}`);
+      });
+      presets.appendChild(b);
+    }
+
+    document.getElementById('vault-count').textContent = `${ksList.length} pass${ksList.length === 1 ? '' : 'es'}`;
+    const vlist = document.getElementById('vault-list');
+    if (!ksList.length) {
+      vlist.innerHTML = `<div class="muted">No Key Spheres drafted yet. Select a Tier 4 Red preset to prepare a bounded MandalaPass.</div>`;
+      return;
+    }
+    vlist.innerHTML = ksList.map(k => {
+      const stCls = k.status === 'active' ? 'sea' : (k.status === 'revoked' ? 'red' : 'gold');
+      const ops = typeof k.allowed_operations_json === 'string' ? k.allowed_operations_json : JSON.stringify(k.allowed_operations || []);
+      return `<div class="q-card" style="border-left-color:${k.status === 'revoked' ? 'var(--red)' : 'var(--lav)'};">
+        <div class="between">
+          <span class="mono" style="color:var(--ink);">${k.pass_id}</span>
+          <span class="pill ${stCls}">${k.status}</span>
+        </div>
+        <div class="mono muted" style="margin:4px 0;">grantee=${k.grantee_agent_id} · scope=${k.scope_root} · ttl=${k.ttl_s}s</div>
+        <div class="mono dim">ops=${ops} · exp=${String(k.expires_at || '').slice(0, 19)}Z</div>
+      </div>`;
+    }).join('');
+  }
+
+  /* ── OPEN_LOOPS CONSTELLATION & INTERACTIVE LOOM CARD ── */
+  function escHtml(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function loomRingColors() {
+    const day = currentTheme === 'day';
+    return day
+      ? { stalled: '#a16207', conclusions: '#0e7490', diamonds: '#6d48b8', lateral: '#be123c' }
+      : { stalled: '#e8c15a', conclusions: '#67e8f9', diamonds: '#a78bfa', lateral: '#fb7185' };
+  }
+
+  function loomAngle(item, idx, total) {
+    let h = 0;
+    const s = String(item.id || '');
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    const base = ((idx + 0.5) / Math.max(1, total)) * Math.PI * 2;
+    const jitter = ((h % 19) - 9) * 0.015;
+    return base + jitter - Math.PI / 2;
+  }
+
+  function isLoomDimmed(item) {
+    if (loomLens === 'all') return false;
+    const lenses = Array.isArray(item.lenses) ? item.lenses : [];
+    return !lenses.includes(loomLens);
+  }
+
+  async function runLoomAction(threadId, action) {
+    loomBusyId = threadId;
+    renderLoom();
+    try {
+      const args = { thread_id: threadId, action };
+      if (action === 'snooze') {
+        const sel = document.getElementById('loom-snooze-days');
+        args.days = sel ? (parseInt(sel.value, 10) || 7) : 7;
+      } else if (action === 'resolve') {
+        args.ref = 'cockpit-ui';
+      }
+      const res = await callServerTool('wm_xp_loom_action', args);
+      if (!res || res.ok === false) {
+        toast((res && res.error) || `Loom ${action} failed`, true);
+      } else {
+        if (res.loom && typeof res.loom === 'object') {
+          state.loom = res.loom;
+        }
+        toast(`wm-loom ${action} OK: ${threadId}`);
+      }
+    } catch (e) {
+      toast(String(e.message || e), true);
+    } finally {
+      loomBusyId = null;
+      render();
+    }
+  }
+
+  function renderLoom() {
+    const loom = (state && state.loom) || { available: false, items: [], recently_closed: [], ring_counts: {} };
+    const items = Array.isArray(loom.items) ? loom.items : [];
+    const closed = Array.isArray(loom.recently_closed) ? loom.recently_closed : [];
+    if (selectedLoomId && !items.some(it => it.id === selectedLoomId)) {
+      selectedLoomId = items.length ? items[0].id : null;
+    } else if (!selectedLoomId && items.length) {
+      selectedLoomId = items[0].id;
+    }
+
+    document.getElementById('loom-updated').textContent = loom.updated_at ? `Updated ${loom.updated_at}` : (loom.available ? 'local' : 'offline fallback');
+    document.getElementById('loom-ring-pill').textContent = `${items.length} active`;
+    document.getElementById('loom-closed-count').textContent = `${closed.length} closed`;
+
+    const pulseParts = [];
+    if (loom.pulse_summary) pulseParts.push(loom.pulse_summary);
+    if (loom.dream_summary) pulseParts.push(`Dream: ${loom.dream_summary}`);
+    document.getElementById('loom-pulse-bar').textContent = pulseParts.length
+      ? pulseParts.join(' · ')
+      : (loom.available ? 'OPEN_LOOPS.md loaded (empty)' : 'OPEN_LOOPS.md not found — graceful empty fallback');
+
+    // Constellation SVG
+    const svg = document.getElementById('loom-svg');
+    const ns = 'http://www.w3.org/2000/svg';
+    const day = currentTheme === 'day';
+    const colors = loomRingColors();
+    const cx = 320, cy = 250;
+    const radii = { stalled: 92, conclusions: 152, diamonds: 208, lateral: 208 };
+    const ringStroke = day ? 'rgba(109,72,184,0.22)' : 'rgba(196,181,253,0.22)';
+    const spokeStroke = day ? 'rgba(109,72,184,0.10)' : 'rgba(196,181,253,0.09)';
+    const lblColor = day ? '#1e1a17' : '#f1eee7';
+    const subColor = day ? '#534c44' : '#98a6ba';
+
+    svg.replaceChildren();
+    const addSvg = (tag, attrs, parent) => {
+      const el = document.createElementNS(ns, tag);
+      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+      if (parent) parent.appendChild(el);
+      return el;
+    };
+
+    [92, 152, 208].forEach((r, idx) => {
+      addSvg('circle', {
+        cx, cy, r, fill: 'none', stroke: ringStroke,
+        'stroke-width': 1.1, 'stroke-dasharray': idx === 2 ? '4 4' : 'none'
+      }, svg);
+    });
+    for (let deg = 0; deg < 360; deg += 45) {
+      const rad = (deg * Math.PI) / 180;
+      addSvg('line', {
+        x1: (cx + Math.cos(rad) * 28).toFixed(1),
+        y1: (cy + Math.sin(rad) * 28).toFixed(1),
+        x2: (cx + Math.cos(rad) * 218).toFixed(1),
+        y2: (cy + Math.sin(rad) * 218).toFixed(1),
+        stroke: spokeStroke, 'stroke-width': 1
+      }, svg);
+    }
+    addSvg('circle', { cx, cy, r: 20, fill: day ? '#f2ede4' : '#131c29', stroke: colors.stalled, 'stroke-width': 1.3 }, svg);
+    const nowTxt = addSvg('text', { x: cx, y: cy + 3, 'text-anchor': 'middle', fill: lblColor, 'font-size': 9, 'font-family': 'monospace' }, svg);
+    nowTxt.textContent = 'LOOM';
+
+    const groups = { stalled: [], conclusions: [], diamonds: [], lateral: [] };
+    items.forEach(it => (groups[it.ring] || groups.diamonds).push(it));
+
+    const pts = {};
+    Object.entries(groups).forEach(([ring, list]) => {
+      list.forEach((it, idx) => {
+        const ang = loomAngle(it, idx, list.length);
+        const r = radii[ring] || 208;
+        pts[it.id] = { x: cx + Math.cos(ang) * r, y: cy + Math.sin(ang) * r };
+      });
+    });
+
+    Object.entries(groups).forEach(([ring, list]) => {
+      for (let i = 0; i < list.length - 1; i++) {
+        const a = pts[list[i].id], b = pts[list[i + 1].id];
+        addSvg('line', {
+          x1: a.x.toFixed(1), y1: a.y.toFixed(1), x2: b.x.toFixed(1), y2: b.y.toFixed(1),
+          stroke: colors[ring] || colors.diamonds, opacity: '0.26', 'stroke-width': 1.2
+        }, svg);
+      }
+    });
+
+    if (!items.length) {
+      const emptyTxt = addSvg('text', { x: cx, y: cy + 44, 'text-anchor': 'middle', fill: subColor, 'font-size': 11, 'font-family': 'monospace' }, svg);
+      emptyTxt.textContent = '0 active loops in OPEN_LOOPS.md';
+    }
+
+    items.forEach(it => {
+      const p = pts[it.id];
+      const col = colors[it.ring] || colors.diamonds;
+      const dimmed = isLoomDimmed(it);
+      const selected = selectedLoomId === it.id;
+      const g = addSvg('g', { style: 'cursor:pointer', opacity: dimmed ? '0.26' : '1' }, svg);
+      g.addEventListener('click', () => { selectedLoomId = it.id; renderLoom(); });
+
+      const starR = 6 + Math.round((Number(it.score) || 0.5) * 6);
+      if (selected) {
+        addSvg('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: starR + 6, fill: 'none', stroke: lblColor, 'stroke-width': 1.6 }, g);
+      }
+      addSvg('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: starR, fill: col, stroke: day ? '#fffdf8' : '#0c121b', 'stroke-width': 2 }, g);
+
+      if (it.stamp === 'LOCKED') {
+        addSvg('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: 2.8, fill: day ? '#fffdf8' : '#0c121b' }, g);
+      } else if (it.stamp === 'RAZOR_EDGE') {
+        addSvg('rect', {
+          x: (p.x - 2.3).toFixed(1), y: (p.y - 2.3).toFixed(1), width: 4.6, height: 4.6,
+          fill: '#ffffff', transform: `rotate(45 ${p.x.toFixed(1)} ${p.y.toFixed(1)})`
+        }, g);
+      }
+
+      const shortTitle = (it.title || it.id).length > 22 ? (it.title || it.id).slice(0, 21) + '…' : (it.title || it.id);
+      const anchor = p.x < cx - 25 ? 'end' : (p.x > cx + 25 ? 'start' : 'middle');
+      const tx = p.x + (anchor === 'end' ? -13 : (anchor === 'start' ? 13 : 0));
+      const ty = p.y + (anchor === 'middle' ? -14 : 4);
+      const tEl = addSvg('text', { x: tx.toFixed(1), y: ty.toFixed(1), 'text-anchor': anchor, fill: lblColor, 'font-size': 10, 'font-weight': selected ? '700' : '500' }, g);
+      tEl.textContent = shortTitle;
+      const sEl = addSvg('text', { x: tx.toFixed(1), y: (ty + 11).toFixed(1), 'text-anchor': anchor, fill: subColor, 'font-size': 8.5, 'font-family': 'monospace' }, g);
+      sEl.textContent = `${it.domain} · ${Number(it.score || 0).toFixed(2)}`;
+    });
+
+    // Interactive Card Deck
+    const cardsEl = document.getElementById('loom-cards');
+    if (!items.length) {
+      cardsEl.innerHTML = `<div class="muted">No active open loops in OPEN_LOOPS.md. Run <span class="mono">wm-loom scan</span> or click Refresh.</div>`;
+    } else {
+      cardsEl.innerHTML = '';
+      for (const it of items) {
+        const card = document.createElement('div');
+        const dimmed = isLoomDimmed(it);
+        const selected = selectedLoomId === it.id;
+        card.className = `loom-card ring-${it.ring || 'diamonds'}` + (selected ? ' selected' : '') + (dimmed ? ' dimmed' : '');
+        const stampCls = it.stamp === 'LOCKED' ? 'sea' : (it.stamp === 'RAZOR_EDGE' ? 'red' : 'gold');
+        const ringCls = it.ring === 'stalled' ? 'gold' : (it.ring === 'conclusions' ? 'cyan' : (it.ring === 'lateral' ? 'red' : 'lav'));
+        card.innerHTML = `
+          <div class="between">
+            <div class="row" style="gap:5px;">
+              <span class="pill ${ringCls}" style="font-size:9px;">${escHtml(it.ring || 'open')}</span>
+              <span class="pill ${stampCls}" style="font-size:9px;">${escHtml(it.stamp || 'SENSITIVE')}</span>
+              <span class="mono dim">${escHtml(it.domain)} · ${escHtml(it.age)}</span>
+            </div>
+            <span class="mono" style="color:var(--ink);font-weight:700;">${Number(it.score || 0).toFixed(2)}</span>
+          </div>
+          <div class="loom-title">${escHtml(it.title)}</div>
+          ${it.summary ? `<div class="muted" style="font-size:11px;margin-bottom:4px;">${escHtml(it.summary)}</div>` : ''}
+          <div class="between" style="margin-bottom:6px;">
+            <span class="mono dim">${escHtml(it.id)}</span>
+            <span class="mono dim">${escHtml(it.source_label || 'no primary link')}</span>
+          </div>
+        `;
+        card.addEventListener('click', (ev) => {
+          if (ev.target.closest('button')) return;
+          selectedLoomId = it.id;
+          renderLoom();
+        });
+
+        const acts = document.createElement('div');
+        acts.className = 'row';
+        const isBusy = loomBusyId === it.id;
+        for (const [label, act, cls] of [['Promote', 'promote', 'run'], ['Snooze', 'snooze', 'gold'], ['Resolve', 'resolve', 'danger']]) {
+          const btn = document.createElement('button');
+          btn.className = 'btn sm ' + cls;
+          btn.textContent = isBusy ? `${label}…` : label;
+          btn.disabled = isBusy;
+          btn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            runLoomAction(it.id, act);
+          });
+          acts.appendChild(btn);
+        }
+        card.appendChild(acts);
+        cardsEl.appendChild(card);
+      }
+    }
+
+    // Recently Auto-Closed
+    const closedEl = document.getElementById('loom-closed-list');
+    if (!closed.length) {
+      closedEl.innerHTML = `<div class="muted">No recently auto-closed threads.</div>`;
+    } else {
+      closedEl.innerHTML = closed.map(c =>
+        `<div class="loom-closed-row"><span class="mono">${escHtml(c.id)}</span> · ${escHtml(c.title)}${c.ref ? ` <span class="dim mono">(${escHtml(c.ref)})</span>` : ''}</div>`
+      ).join('');
+    }
+  }
+
+  /* ── EVENT WIRING ── */
+  document.querySelectorAll('#studio-tabs .tab-btn').forEach(b => {
+    b.addEventListener('click', () => setTab(b.getAttribute('data-tab')));
+  });
+
+  document.getElementById('inline-loom-pill').addEventListener('click', () => {
+    if (!document.body.classList.contains('mode-inline')) setTab('loom');
+  });
+
+  document.querySelectorAll('[data-loom-lens]').forEach(b => {
+    b.addEventListener('click', () => {
+      loomLens = b.getAttribute('data-loom-lens') || 'all';
+      document.querySelectorAll('[data-loom-lens]').forEach(x => x.classList.toggle('active', x === b));
+      renderLoom();
+    });
+  });
+
+  document.getElementById('btn-loom-refresh').addEventListener('click', async () => {
+    try {
+      const loom = await callServerTool('wm_xp_get_loom', {});
+      if (state) state.loom = loom;
+      render();
+      toast(`Synced OPEN_LOOPS (${(loom.items || []).length} active)`);
+    } catch (e) {
+      toast('Standalone preview mode (no MCP host)', false);
+    }
+  });
+
+  document.querySelectorAll('[data-filter]').forEach(b => {
+    b.addEventListener('click', () => {
+      deckFilter = b.getAttribute('data-filter');
+      document.querySelectorAll('[data-filter]').forEach(x => x.classList.toggle('active', x === b));
+      const a = getActiveAgent();
+      if (a) renderAbilityDeck(a);
+    });
+  });
+
+  document.getElementById('btn-party-overlay').addEventListener('click', (e) => {
+    showPartyMarkers = !showPartyMarkers;
+    e.target.textContent = `Party Markers: ${showPartyMarkers ? 'ON' : 'OFF'}`;
+    e.target.classList.toggle('active', showPartyMarkers);
+    const a = getActiveAgent();
+    if (a) renderSphereGrid(a, state.sphere_grid || { nodes: [] });
+  });
+
+  // Posture Staging Switch
+  document.getElementById('posture-on').addEventListener('click', () => {
+    stagedPosture = 'on_clock';
+    lastServerPreflight = null;
+    render();
+  });
+  document.getElementById('posture-off').addEventListener('click', () => {
+    stagedPosture = 'off_clock';
+    lastServerPreflight = null;
+    render();
+  });
+
+  // NaviCust Check (Server Dry-Run) / Revert / Save & Run
+  document.getElementById('btn-preflight').addEventListener('click', async () => {
+    const a = getActiveAgent();
+    if (!a) return;
+    try {
+      const res = await callServerTool('wm_xp_update_loadout', {
+        agent_id: a.agent_id,
+        equipped_ap_nodes: Array.from(stagedEquipped),
+        posture: stagedPosture,
+        dry_run: true
+      });
+      lastServerPreflight = res;
+      render();
+      toast(res.ok ? `NaviCust Preflight PASS (${res.ap_required}/${res.effective_max} AP)` : (res.error || 'Preflight failed'), !res.ok);
+    } catch (e) {
+      const localPf = computeLocalPreflight(a);
+      toast(localPf.ok ? `Local Preflight PASS (${localPf.apReq}/${localPf.effMax} AP)` : localPf.error, !localPf.ok);
+    }
+  });
+
+  document.getElementById('btn-revert').addEventListener('click', () => {
+    const a = getActiveAgent();
+    if (!a) return;
+    stagedEquipped = new Set(a.equipped_ap_nodes || []);
+    stagedPosture = a.posture || 'on_clock';
+    lastServerPreflight = null;
+    render();
+    toast('Reverted staged NaviCust loadout');
+  });
+
+  document.getElementById('btn-save-run').addEventListener('click', async () => {
+    const a = getActiveAgent();
+    if (!a) return;
+    try {
+      let res;
+      try {
+        res = await callServerTool('wm_xp_update_loadout', {
+          agent_id: a.agent_id,
+          equipped_ap_nodes: Array.from(stagedEquipped),
+          posture: stagedPosture,
+          dry_run: false
+        });
+      } catch (_) {
+        res = await callServerTool('wm_xp_update_loadout', {
+          agent_id: a.agent_id,
+          equipped_ap_nodes: Array.from(stagedEquipped),
+          posture: stagedPosture
+        });
+      }
+      lastServerPreflight = res;
+      if (!res.ok) {
+        render();
+        toast(res.error || 'NaviCust commit rejected', true);
+        return;
+      }
+      const fresh = await callServerTool('wm_xp_get_snapshot', { agent_id: a.agent_id });
+      ingestSnapshot(fresh, true);
+      toast('NaviCust Loadout compiled & committed!');
+    } catch (e) {
+      toast(String(e.message || e), true);
+    }
+  });
+
+  document.getElementById('btn-theme').addEventListener('click', () => {
+    setTheme(currentTheme === 'day' ? 'night' : 'day', true);
+  });
+  if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches && !userThemeOverride) {
+    setTheme('day', false);
+  }
   document.getElementById('btn-refresh').addEventListener('click', async () => {
-    const aid = state && state.active_agent ? state.active_agent.agent_id : 'hydrogen-builder';
-    state = await callServerTool('wm_xp_get_snapshot', { agent_id: aid });
-    render();
-  });
-
-  document.getElementById('btn-posture').addEventListener('click', async () => {
-    if (!state || !state.active_agent) return;
-    const a = state.active_agent;
-    const nextPosture = a.posture === 'on_clock' ? 'off_clock' : 'on_clock';
-    const res = await callServerTool('wm_xp_update_loadout', { agent_id: a.agent_id, posture: nextPosture });
-    document.getElementById('preflight-badge').textContent = res.ok ? 'PASS' : (res.error || 'ERR');
-    state = await callServerTool('wm_xp_get_snapshot', { agent_id: a.agent_id });
-    render();
-  });
-
-  document.getElementById('btn-toggle-node').addEventListener('click', async () => {
-    if (!state || !state.active_agent || !selectedNodeId) return;
-    const a = state.active_agent;
-    const cur = new Set(a.equipped_ap_nodes || []);
-    if (cur.has(selectedNodeId)) cur.delete(selectedNodeId);
-    else cur.add(selectedNodeId);
-    const res = await callServerTool('wm_xp_update_loadout', { agent_id: a.agent_id, equipped_ap_nodes: Array.from(cur) });
-    const pb = document.getElementById('preflight-badge');
-    pb.textContent = res.ok ? 'PASS' : (res.error || 'ERR');
-    pb.className = 'badge ' + (res.ok ? 'green' : 'red');
-    state = await callServerTool('wm_xp_get_snapshot', { agent_id: a.agent_id });
-    render();
+    try {
+      const fresh = await callServerTool('wm_xp_get_snapshot', { agent_id: activeAgentId });
+      ingestSnapshot(fresh, true);
+      toast('Synced live Lakshmi snapshot');
+    } catch (e) {
+      toast('Standalone preview mode (no MCP host)', false);
+    }
   });
 
   document.getElementById('btn-mint-ks').addEventListener('click', async () => {
-    if (!state || !state.active_agent) return;
-    const res = await callServerTool('wm_xp_mint_key_sphere', {
-      agent_id: state.active_agent.agent_id,
-      allowed_operations: ['git.push.branch'],
-      scope_root: 'local_repo'
-    });
-    document.getElementById('ks-status').textContent = res.ok
-      ? `Drafted ${res.pass_id} (jti=${res.jti}, status=${res.status})`
-      : (res.error || 'Mint failed');
+    const a = getActiveAgent();
+    if (!a) return;
+    const ops = document.getElementById('ks-ops').value.split(',').map(s => s.trim()).filter(Boolean);
+    const scope = document.getElementById('ks-scope').value.trim() || 'local_repo';
+    const ttl = parseInt(document.getElementById('ks-ttl').value, 10) || 900;
+    const spend = parseFloat(document.getElementById('ks-spend').value) || 0.0;
+    try {
+      const res = await callServerTool('wm_xp_mint_key_sphere', {
+        agent_id: a.agent_id,
+        allowed_operations: ops,
+        scope_root: scope,
+        ttl_s: ttl,
+        max_spend_usdc: spend
+      });
+      document.getElementById('ks-status').textContent = res.ok
+        ? `Drafted ${res.pass_id} (${res.status})`
+        : (res.error || 'Mint rejected');
+      toast(res.ok ? `Key Sphere drafted: ${res.pass_id}` : (res.error || 'Rejected'), !res.ok);
+      if (res.ok) {
+        const fresh = await callServerTool('wm_xp_get_snapshot', { agent_id: a.agent_id });
+        ingestSnapshot(fresh, false);
+      }
+    } catch (e) {
+      toast(String(e.message || e), true);
+    }
   });
 
+  // Camera Pan & Zoom Controls
+  function zoomAt(factor) {
+    const nw = Math.max(320, Math.min(1100, cam.w * factor));
+    const nh = nw * (640 / 880);
+    cam.x += (cam.w - nw) / 2;
+    cam.y += (cam.h - nh) / 2;
+    cam.w = nw;
+    cam.h = nh;
+    const a = getActiveAgent();
+    if (a) renderSphereGrid(a, state.sphere_grid || { nodes: [] });
+  }
+  document.querySelectorAll('[data-cam]').forEach(b => {
+    b.addEventListener('click', () => {
+      const act = b.getAttribute('data-cam');
+      if (act === 'fit') cam = { x: 0, y: 0, w: 880, h: 640 };
+      else if (act === 'zin') { zoomAt(0.82); return; }
+      else if (act === 'zout') { zoomAt(1.22); return; }
+      const a = getActiveAgent();
+      if (a) renderSphereGrid(a, state.sphere_grid || { nodes: [] });
+    });
+  });
+  document.querySelectorAll('[data-focus]').forEach(b => {
+    b.addEventListener('click', () => {
+      const c = b.getAttribute('data-focus');
+      const centers = {
+        code_build: [580, 320],
+        memory_arch: [440, 175],
+        verify_qa: [295, 320],
+        external_ops: [440, 465]
+      };
+      const [fx, fy] = centers[c] || [440, 320];
+      cam.w = 560;
+      cam.h = 407;
+      cam.x = fx - cam.w / 2;
+      cam.y = fy - cam.h / 2;
+      const a = getActiveAgent();
+      if (a) renderSphereGrid(a, state.sphere_grid || { nodes: [] });
+    });
+  });
+
+  const svgEl = document.getElementById('sphere-svg');
+  svgEl.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    zoomAt(e.deltaY > 0 ? 1.12 : 0.89);
+  }, { passive: false });
+  svgEl.addEventListener('mousedown', (e) => {
+    if (e.target.closest('g[data-nid]')) return;
+    dragging = true;
+    dragStart = { x: e.clientX, y: e.clientY, cx: cam.x, cy: cam.y };
+  });
+  window.addEventListener('mousemove', (e) => {
+    if (!dragging || !dragStart) return;
+    const rect = svgEl.getBoundingClientRect();
+    const sx = cam.w / Math.max(1, rect.width);
+    const sy = cam.h / Math.max(1, rect.height);
+    cam.x = dragStart.cx - (e.clientX - dragStart.x) * sx;
+    cam.y = dragStart.cy - (e.clientY - dragStart.y) * sy;
+    svgEl.setAttribute('viewBox', `${cam.x} ${cam.y} ${cam.w} ${cam.h}`);
+  });
+  window.addEventListener('mouseup', () => { dragging = false; });
+
+  /* ── BOOTSTRAP ── */
   (async function boot() {
+    updateViewportMode();
+    if (window.__WM_XP_SNAPSHOT__) {
+      ingestSnapshot(window.__WM_XP_SNAPSHOT__, true);
+      return;
+    }
     try {
       const init = await rpcRequest('ui/initialize', {
-        appInfo: { name: 'wm-xp-cockpit', version: '1.0.0' },
+        appInfo: { name: 'wm-xp-cockpit', version: '2.0.0' },
         appCapabilities: {},
         protocolVersion: '2026-01-26'
       });
-      if (init && init.hostContext && init.hostContext.styles && init.hostContext.styles.variables) {
-        applyVars(init.hostContext.styles.variables);
+      if (init && init.hostContext) {
+        applyVars(init.hostContext.styles && init.hostContext.styles.variables, init.hostContext.theme);
       }
       postRpc({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} });
-      state = await callServerTool('wm_xp_get_snapshot', { agent_id: 'hydrogen-builder' });
-      render();
+      const snap = await callServerTool('wm_xp_get_snapshot', { agent_id: activeAgentId });
+      ingestSnapshot(snap, true);
     } catch (_) {
-      // Waiting for host tool-result push in non-interactive render
+      // Waiting for host tool-result push or injected preview snapshot
     }
   })();
 })();

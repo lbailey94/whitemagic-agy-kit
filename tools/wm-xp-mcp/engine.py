@@ -7,8 +7,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
+import subprocess
+import sys
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -57,6 +61,36 @@ def default_lakshmi_dir() -> Path:
     if env:
         return Path(env).expanduser()
     return Path.home() / ".local" / "share" / "lakshmi"
+
+
+DEFAULT_OPEN_LOOPS_PATH = Path("/home/lucas/SharedWorkspace/OPEN_LOOPS.md")
+DEFAULT_WM_LOOM_BIN = Path("/home/lucas/.local/bin/wm-loom")
+ALLOWED_LOOM_ACTIONS = ("promote", "snooze", "resolve")
+LOOM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,79}$")
+LOOM_REF_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,120}$")
+
+_LOOM_ITEM_RE = re.compile(
+    r"^- \*\*`(?P<id>[^`]+)`\*\* \((?P<score>[0-9.]+), `(?P<domain>[^`]+)`, (?P<age>[^)]+)\) "
+    r"\*\*(?P<title>.+?)\*\* — (?P<rest>.*)$"
+)
+_LOOM_CLOSED_RE = re.compile(
+    r"^- `(?P<id>[^`]+)` (?P<title>.+?)(?: \*\(ref: `(?P<ref>[^`]+)`\)\*)?$"
+)
+_LOOM_LINK_RE = re.compile(r"\[(?P<label>[^\]]+)\]\((?P<url>[^)]+)\)")
+
+
+def default_open_loops_path() -> Path:
+    env = os.environ.get("WM_OPEN_LOOPS_PATH")
+    if env:
+        return Path(env).expanduser()
+    return DEFAULT_OPEN_LOOPS_PATH
+
+
+def default_wm_loom_bin() -> Path:
+    env = os.environ.get("WM_LOOM_BIN")
+    if env:
+        return Path(env).expanduser()
+    return DEFAULT_WM_LOOM_BIN
 
 
 def xp_required_for_level(level: int) -> int:
@@ -662,14 +696,50 @@ def triage_decision(
         pcon.close()
 
 
-def update_loadout(
+def _read_live_host_homeostat(base: Path) -> dict[str, Any] | None:
+    latest_path = base / "latest.json"
+    if not latest_path.is_file():
+        return None
+    try:
+        raw = json.loads(latest_path.read_text(encoding="utf-8"))
+        snap = raw.get("snapshot", raw) if isinstance(raw, dict) else {}
+        hs = snap.get("harmony_score")
+        if hs is None:
+            return {"regime": "unknown", "ap_multiplier": LAKSHMI_REGIME_MULTIPLIER["unknown"], "harmony_score": None}
+        score = float(hs)
+        if score >= 0.70:
+            regime = "optimal"
+        elif score >= 0.45:
+            regime = "conserve"
+        else:
+            regime = "critical"
+        return {
+            "regime": regime,
+            "ap_multiplier": LAKSHMI_REGIME_MULTIPLIER[regime],
+            "harmony_score": round(score, 3),
+        }
+    except Exception:
+        return None
+
+
+def _is_karma_frozen(frozen_until: str | None) -> bool:
+    if not frozen_until:
+        return False
+    try:
+        dt = datetime.fromisoformat(frozen_until.replace("Z", "+00:00"))
+        return dt > datetime.now(timezone.utc)
+    except Exception:
+        return True
+
+
+def preflight_loadout(
     agent_id: str,
     *,
     equipped_ap_nodes: list[str] | None = None,
     posture: str | None = None,
     lakshmi_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """NaviCust preflight validator + atomic loadout update."""
+    """Deterministic NaviCust preflight compiler (dry-run safe)."""
     base = ensure_lakshmi_dbs(lakshmi_dir)
     grid = load_sphere_grid(base)
     nodes_by_id = {n["id"]: n for n in grid.get("nodes", [])}
@@ -677,43 +747,135 @@ def update_loadout(
     con = sqlite3.connect(base / "agent_sheets.db")
     try:
         sheet = _row_to_agent_sheet(_ensure_agent_row(con, agent_id))
-        new_posture = posture if posture is not None else sheet["posture"]
-        if new_posture not in POSTURE_MULTIPLIER:
-            return {"ok": False, "error": f"ERR_INVALID_POSTURE: {new_posture}"}
+    finally:
+        con.close()
 
-        new_equipped = list(equipped_ap_nodes) if equipped_ap_nodes is not None else list(sheet["equipped_ap_nodes"])
-        unlocked = set(sheet["unlocked_nodes"])
-        ap_base = int(sheet["ap"]["base_max"])
+    new_posture = posture if posture is not None else sheet["posture"]
+    if new_posture not in POSTURE_MULTIPLIER:
+        return {"ok": False, "code": "ERR_INVALID_POSTURE", "error": f"ERR_INVALID_POSTURE: {new_posture}"}
+
+    # Deduplicate while preserving order
+    raw_eq = list(equipped_ap_nodes) if equipped_ap_nodes is not None else list(sheet["equipped_ap_nodes"])
+    new_equipped: list[str] = []
+    seen: set[str] = set()
+    for nid in raw_eq:
+        if nid not in seen:
+            seen.add(nid)
+            new_equipped.append(nid)
+
+    unlocked = set(sheet["unlocked_nodes"])
+    ap_base = int(sheet["ap"]["base_max"])
+    live_host = _read_live_host_homeostat(base)
+    if live_host is not None:
+        lak_mult = float(live_host["ap_multiplier"])
+        host_regime = str(live_host["regime"])
+    else:
         lak_mult = float(sheet["ap"]["lakshmi_multiplier"])
-        post_mult = POSTURE_MULTIPLIER[new_posture]
-        eff_max = int(math.floor(ap_base * lak_mult * post_mult))
+        host_regime = str(sheet["ap"]["host_regime"])
 
-        ap_sum = 0
-        for nid in new_equipped:
-            if nid not in nodes_by_id:
-                return {"ok": False, "error": f"ERR_UNKNOWN_NODE: {nid}"}
-            node = nodes_by_id[nid]
-            if nid not in unlocked:
-                return {"ok": False, "error": f"ERR_LOCK_SPHERE_REQUIRED: {nid}"}
-            if new_posture == "off_clock" and int(node.get("tier", 0)) >= 3:
-                return {"ok": False, "error": f"ERR_POSTURE_CONFLICT: {nid} not allowed off_clock"}
-            ap_sum += int(node.get("ap_cost", 0))
+    post_mult = POSTURE_MULTIPLIER[new_posture]
+    eff_max = int(math.floor(ap_base * lak_mult * post_mult))
+    frozen_until = sheet["streak"].get("promotion_frozen_until")
+    is_frozen = _is_karma_frozen(frozen_until)
 
-        if ap_sum > eff_max:
-            return {"ok": False, "error": "ERR_AP_OVERFLOW", "ap_required": ap_sum, "effective_max": eff_max}
+    ap_sum = 0
+    conflicts: list[dict[str, Any]] = []
+    for nid in new_equipped:
+        if nid not in nodes_by_id:
+            return {"ok": False, "code": "ERR_UNKNOWN_NODE", "error": f"ERR_UNKNOWN_NODE: {nid}"}
+        node = nodes_by_id[nid]
+        if nid not in unlocked:
+            return {"ok": False, "code": "ERR_LOCK_SPHERE_REQUIRED", "error": f"ERR_LOCK_SPHERE_REQUIRED: {nid}"}
+        if new_posture == "off_clock" and int(node.get("tier", 0)) >= 3:
+            return {"ok": False, "code": "ERR_POSTURE_CONFLICT", "error": f"ERR_POSTURE_CONFLICT: {nid} not allowed off_clock"}
+        if is_frozen and int(node.get("tier", 0)) >= 3:
+            return {
+                "ok": False,
+                "code": "ERR_KARMA_FROZEN",
+                "error": f"ERR_KARMA_FROZEN: {nid} blocked until {frozen_until}",
+            }
+        ap_sum += int(node.get("ap_cost", 0))
 
+    if ap_sum > eff_max:
+        return {
+            "ok": False,
+            "code": "ERR_AP_OVERFLOW",
+            "error": "ERR_AP_OVERFLOW",
+            "ap_required": ap_sum,
+            "ap_base_max": ap_base,
+            "effective_max": eff_max,
+            "host_regime": host_regime,
+            "lakshmi_multiplier": lak_mult,
+            "posture_modifier": post_mult,
+            "conflicts": conflicts,
+        }
+
+    return {
+        "ok": True,
+        "code": "PASS",
+        "preflight": "PASS",
+        "equipped_ap_nodes": new_equipped,
+        "posture": new_posture,
+        "ap_required": ap_sum,
+        "ap_base_max": ap_base,
+        "effective_max": eff_max,
+        "host_regime": host_regime,
+        "lakshmi_multiplier": lak_mult,
+        "posture_modifier": post_mult,
+        "conflicts": conflicts,
+    }
+
+
+def update_loadout(
+    agent_id: str,
+    *,
+    equipped_ap_nodes: list[str] | None = None,
+    posture: str | None = None,
+    dry_run: bool = False,
+    lakshmi_dir: Path | None = None,
+) -> dict[str, Any]:
+    """NaviCust preflight validator + atomic loadout update (or dry_run check)."""
+    check = preflight_loadout(
+        agent_id,
+        equipped_ap_nodes=equipped_ap_nodes,
+        posture=posture,
+        lakshmi_dir=lakshmi_dir,
+    )
+    if not check["ok"] or dry_run:
+        return check
+
+    base = ensure_lakshmi_dbs(lakshmi_dir)
+    con = sqlite3.connect(base / "agent_sheets.db")
+    try:
+        _ensure_agent_row(con, agent_id)
         now_iso = datetime.now(timezone.utc).isoformat()
         con.execute(
             """
             UPDATE agent_sheets
-            SET equipped_ap_nodes_json=?, posture=?, ap_posture_modifier=?,
-                ap_effective_max=?, ap_used_session=?, updated_at=?
+            SET equipped_ap_nodes_json=?, posture=?, ap_lakshmi_multiplier=?,
+                ap_posture_modifier=?, ap_effective_max=?, ap_used_session=?,
+                host_regime=?, updated_at=?
             WHERE agent_id=?
             """,
-            (json.dumps(new_equipped), new_posture, post_mult, eff_max, ap_sum, now_iso, agent_id),
+            (
+                json.dumps(check["equipped_ap_nodes"]),
+                check["posture"],
+                check["lakshmi_multiplier"],
+                check["posture_modifier"],
+                check["effective_max"],
+                check["ap_required"],
+                check["host_regime"],
+                now_iso,
+                agent_id,
+            ),
         )
         con.commit()
-        return {"ok": True, "preflight": "PASS", "sheet": _row_to_agent_sheet(_ensure_agent_row(con, agent_id))}
+        return {
+            "ok": True,
+            "code": "PASS",
+            "preflight": "PASS",
+            "sheet": _row_to_agent_sheet(_ensure_agent_row(con, agent_id)),
+        }
     finally:
         con.close()
 
@@ -812,7 +974,347 @@ def read_novelty_queue(lakshmi_dir: Path | None = None, limit: int = 50) -> list
     return items[:limit]
 
 
-def get_snapshot(agent_id: str = "hydrogen-builder", lakshmi_dir: Path | None = None) -> dict[str, Any]:
+def group_novelty_queue(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate pending/recent observations by (agent_id, pattern_hash, triage_status)."""
+    grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str, str]] = []
+    for q in items:
+        key = (
+            str(q.get("agent_id") or ""),
+            str(q.get("pattern_hash") or ""),
+            str(q.get("triage_status") or "pending"),
+        )
+        if key not in grouped:
+            mutates = bool(q.get("mutates_disk"))
+            req_clean = 10 if mutates else 5
+            n_clean = int(q.get("n_clean") or 0)
+            d_sessions = int(q.get("d_sessions") or 0)
+            non_prom = bool(q.get("non_promotable"))
+            reasons: list[str] = []
+            if non_prom:
+                reasons.append("Dynamic sink (non-promotable)")
+            if n_clean == 0:
+                reasons.append("Unseen pattern")
+            elif n_clean < req_clean:
+                reasons.append(f"{n_clean}/{req_clean} clean runs")
+            if d_sessions < 2 and not non_prom:
+                reasons.append(f"{d_sessions}/2 sessions")
+            if bool(q.get("touches_network")):
+                reasons.append("Undernet / external")
+            if mutates:
+                reasons.append("Disk write")
+            entry = dict(q)
+            entry["count"] = 1
+            entry["req_clean"] = req_clean
+            entry["why_surfaced"] = " · ".join(reasons) if reasons else f"S={q.get('s_score', 0)}"
+            grouped[key] = entry
+            order.append(key)
+        else:
+            grouped[key]["count"] += 1
+            if not grouped[key].get("preview") and q.get("preview"):
+                grouped[key]["preview"] = q.get("preview")
+    return [grouped[k] for k in order]
+
+
+def _loom_age_hours(age_str: str) -> float:
+    m = re.match(r"^\s*([0-9.]+)\s*([hdm])\s*$", age_str)
+    if not m:
+        return 24.0
+    n, u = float(m.group(1)), m.group(2)
+    return n * {"h": 1.0, "d": 24.0, "m": 1.0 / 60.0}[u]
+
+
+def _loom_stamp_epistemic(has_primary_link: bool, age_h: float, ring: str) -> str:
+    if has_primary_link and age_h <= 168.0:
+        return "LOCKED"
+    if has_primary_link and age_h > 168.0:
+        return "RAZOR_EDGE"
+    if ring == "conclusions":
+        return "SENSITIVE"
+    return "SENSITIVE"
+
+
+def _loom_lens_tags(domain: str, ring: str) -> list[str]:
+    tags = ["all"]
+    d = domain.lower()
+    if any(k in d for k in ("scitt", "gen3", "mandala", "ml-", "x402")):
+        tags.append("engineering")
+    if any(k in d for k in ("strategy", "exocortex", "compass")):
+        tags.append("compass")
+    if any(k in d for k in ("lateral", "creative", "illium", "lore")):
+        tags.append("lateral")
+    if ring in ("diamonds", "lateral") or "artist" in d or "dream" in d:
+        tags.append("dreams")
+    return sorted(set(tags))
+
+
+def read_open_loops(open_loops_path: Path | None = None) -> dict[str, Any]:
+    """Parse OPEN_LOOPS.md into structured constellation/card payload with graceful fallback."""
+    path = open_loops_path or default_open_loops_path()
+    empty_counts = {
+        "stalled": 0,
+        "conclusions": 0,
+        "diamonds": 0,
+        "lateral": 0,
+        "total_active": 0,
+        "recently_closed": 0,
+    }
+    if not path.is_file():
+        return {
+            "schema": "wm-open-loops/1.0",
+            "available": False,
+            "source": str(path),
+            "updated_at": "",
+            "pulse_summary": "",
+            "dream_summary": "",
+            "items": [],
+            "recently_closed": [],
+            "ring_counts": empty_counts,
+        }
+
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {
+            "schema": "wm-open-loops/1.0",
+            "available": False,
+            "source": str(path),
+            "updated_at": "",
+            "pulse_summary": "",
+            "dream_summary": "",
+            "items": [],
+            "recently_closed": [],
+            "ring_counts": empty_counts,
+            "error": str(exc),
+        }
+
+    pulse_line = ""
+    dream_line = ""
+    updated_at = ""
+    section = ""
+    items: list[dict[str, Any]] = []
+    closed: list[dict[str, Any]] = []
+
+    sec_map = {
+        "## 1. Stalled": "stalled",
+        "## 2. Open Conclusions": "conclusions",
+        "## 3. Forgotten Diamonds": "diamonds",
+        "## 4. Lateral": "lateral",
+        "## 5. Recently Auto-Closed": "closed",
+    }
+
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("> **Pulse:**"):
+            pulse_line = re.sub(r"[>`*]", "", line).replace("Pulse:", "").strip()
+            m_u = re.search(r"Updated\s+([0-9TZ:\-]+)", pulse_line)
+            if m_u:
+                updated_at = m_u.group(1)
+            continue
+        if line.startswith("> **Dream:**"):
+            dream_line = re.sub(r"[>`*]", "", line).replace("Dream:", "").strip()
+            continue
+
+        matched_sec = None
+        for prefix, slug in sec_map.items():
+            if line.startswith(prefix):
+                matched_sec = slug
+                break
+        if matched_sec is not None:
+            section = matched_sec
+            continue
+        if not line.startswith("- "):
+            continue
+
+        if section == "closed":
+            mc = _LOOM_CLOSED_RE.match(line)
+            if mc:
+                closed.append({
+                    "id": mc.group("id"),
+                    "title": mc.group("title").strip(),
+                    "ref": mc.group("ref") or "",
+                })
+            continue
+
+        m = _LOOM_ITEM_RE.match(line)
+        if not m:
+            continue
+        rest = m.group("rest").strip()
+        link_m = _LOOM_LINK_RE.search(rest)
+        source_label = link_m.group("label") if link_m else ""
+        source_url = link_m.group("url") if link_m else ""
+        summary = _LOOM_LINK_RE.sub("", rest).strip(" —-*`")
+        age_h = _loom_age_hours(m.group("age"))
+        ring = section or "diamonds"
+        stamp = _loom_stamp_epistemic(bool(source_url), age_h, ring)
+
+        items.append({
+            "id": m.group("id"),
+            "score": float(m.group("score")),
+            "domain": m.group("domain"),
+            "age": m.group("age"),
+            "age_hours": round(age_h, 1),
+            "ring": ring,
+            "title": m.group("title").strip(),
+            "summary": summary[:220],
+            "source_label": source_label,
+            "source_url": source_url,
+            "stamp": stamp,
+            "lenses": _loom_lens_tags(m.group("domain"), ring),
+        })
+
+    ring_counts = {
+        "stalled": sum(1 for it in items if it["ring"] == "stalled"),
+        "conclusions": sum(1 for it in items if it["ring"] == "conclusions"),
+        "diamonds": sum(1 for it in items if it["ring"] == "diamonds"),
+        "lateral": sum(1 for it in items if it["ring"] == "lateral"),
+        "total_active": len(items),
+        "recently_closed": len(closed),
+    }
+
+    return {
+        "schema": "wm-open-loops/1.0",
+        "available": True,
+        "source": str(path),
+        "updated_at": updated_at,
+        "pulse_summary": pulse_line,
+        "dream_summary": dream_line,
+        "items": items,
+        "recently_closed": closed,
+        "ring_counts": ring_counts,
+    }
+
+
+def loom_action(
+    thread_id: str,
+    action: str,
+    *,
+    days: int | None = None,
+    ref: str | None = None,
+    dry_run: bool = False,
+    wm_loom_bin: Path | None = None,
+    open_loops_path: Path | None = None,
+    runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Execute a validated wm-loom one-click action (promote/snooze/resolve) with zero shell."""
+    act = str(action or "").strip().lower()
+    if act not in ALLOWED_LOOM_ACTIONS:
+        return {
+            "ok": False,
+            "code": "ERR_INVALID_LOOM_ACTION",
+            "error": f"ERR_INVALID_LOOM_ACTION: {action!r} not in {ALLOWED_LOOM_ACTIONS}",
+        }
+
+    tid = str(thread_id or "").strip()
+    if not LOOM_ID_RE.match(tid):
+        return {
+            "ok": False,
+            "code": "ERR_INVALID_LOOM_ID",
+            "error": f"ERR_INVALID_LOOM_ID: invalid thread_id {thread_id!r}",
+        }
+
+    sub_args: list[str] = [act, tid]
+    days_val: int | None = None
+    ref_val: str | None = None
+    if act == "snooze":
+        raw_days = 7 if days is None else days
+        if isinstance(raw_days, bool) or not isinstance(raw_days, int):
+            return {
+                "ok": False,
+                "code": "ERR_INVALID_LOOM_ARG",
+                "error": "ERR_INVALID_LOOM_ARG: snooze days must be an integer (1..365)",
+            }
+        if raw_days < 1 or raw_days > 365:
+            return {
+                "ok": False,
+                "code": "ERR_INVALID_LOOM_ARG",
+                "error": f"ERR_INVALID_LOOM_ARG: snooze days out of range (1..365): {raw_days}",
+            }
+        days_val = raw_days
+        sub_args.append(str(days_val))
+    elif act == "resolve":
+        raw_ref = "cockpit-ui" if ref is None or not str(ref).strip() else str(ref).strip()
+        if not LOOM_REF_RE.match(raw_ref):
+            return {
+                "ok": False,
+                "code": "ERR_INVALID_LOOM_ARG",
+                "error": f"ERR_INVALID_LOOM_ARG: invalid resolve ref {ref!r}",
+            }
+        ref_val = raw_ref
+        sub_args.append(ref_val)
+
+    loom_bin = wm_loom_bin or default_wm_loom_bin()
+    if os.access(loom_bin, os.X_OK):
+        cmd = [str(loom_bin), *sub_args]
+    else:
+        cmd = [sys.executable, str(loom_bin), *sub_args]
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "action": act,
+            "thread_id": tid,
+            "days": days_val,
+            "ref": ref_val,
+            "cmd": cmd,
+            "loom": read_open_loops(open_loops_path),
+        }
+
+    if runner is not None:
+        rc, stdout, stderr = runner(cmd)
+    else:
+        if not loom_bin.is_file():
+            return {
+                "ok": False,
+                "code": "ERR_WM_LOOM_NOT_FOUND",
+                "error": f"ERR_WM_LOOM_NOT_FOUND: {loom_bin}",
+            }
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {
+                "ok": False,
+                "code": "ERR_WM_LOOM_EXEC",
+                "error": f"ERR_WM_LOOM_EXEC: {exc}",
+            }
+
+    if rc != 0:
+        msg = (stderr or stdout or f"wm-loom exited with code {rc}").strip()
+        return {
+            "ok": False,
+            "code": "ERR_WM_LOOM_FAILED",
+            "error": msg,
+            "returncode": rc,
+            "action": act,
+            "thread_id": tid,
+        }
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "action": act,
+        "thread_id": tid,
+        "days": days_val,
+        "ref": ref_val,
+        "stdout": stdout.strip(),
+        "loom": read_open_loops(open_loops_path),
+    }
+
+
+def get_snapshot(
+    agent_id: str = "hydrogen-builder",
+    lakshmi_dir: Path | None = None,
+    open_loops_path: Path | None = None,
+) -> dict[str, Any]:
     base = ensure_lakshmi_dbs(lakshmi_dir)
     con = sqlite3.connect(base / "agent_sheets.db")
     con.row_factory = sqlite3.Row
@@ -834,12 +1336,24 @@ def get_snapshot(agent_id: str = "hydrogen-builder", lakshmi_dir: Path | None = 
         except Exception:
             latest_json = {}
 
+    live_host = _read_live_host_homeostat(base)
+    if live_host is not None:
+        for ag in agents:
+            ap = ag["ap"]
+            ap["host_regime"] = live_host["regime"]
+            ap["lakshmi_multiplier"] = live_host["ap_multiplier"]
+            ap["effective_max"] = int(math.floor(ap["base_max"] * live_host["ap_multiplier"] * ap["posture_modifier"]))
+
+    raw_queue = read_novelty_queue(base, limit=60)
+
     return {
         "schema": "wm-xp-cockpit-snapshot/1.0",
         "active_agent": active,
         "agents": agents,
         "sphere_grid": load_sphere_grid(base),
-        "novelty_queue": read_novelty_queue(base, limit=40),
+        "novelty_queue": raw_queue[:40],
+        "novelty_queue_grouped": group_novelty_queue(raw_queue),
         "key_spheres": key_spheres,
         "host_lakshmi": latest_json.get("snapshot", latest_json),
+        "loom": read_open_loops(open_loops_path),
     }

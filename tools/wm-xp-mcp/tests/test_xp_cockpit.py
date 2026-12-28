@@ -217,6 +217,33 @@ class XpCockpitEngineAndMcpTests(unittest.TestCase):
         self.assertFalse(over["ok"])
         self.assertEqual(over["error"], "ERR_AP_OVERFLOW")
 
+        # Dry-run preflight returns PASS without mutating DB
+        con = sqlite3.connect(self.lakshmi_dir / "agent_sheets.db")
+        con.execute("UPDATE agent_sheets SET ap_base_max=24, ap_effective_max=24 WHERE agent_id='hydrogen-builder'")
+        con.commit()
+        con.close()
+        dry = engine.update_loadout(
+            "hydrogen-builder",
+            equipped_ap_nodes=["draft.cow_write", "exec.landlock_test"],
+            posture="off_clock",
+            dry_run=True,
+            lakshmi_dir=self.lakshmi_dir,
+        )
+        self.assertTrue(dry["ok"])
+        self.assertEqual(dry["ap_required"], 3)
+        self.assertEqual(dry["effective_max"], 30)
+        snap_after_dry = engine.get_snapshot("hydrogen-builder", lakshmi_dir=self.lakshmi_dir)
+        self.assertEqual(snap_after_dry["active_agent"]["posture"], "on_clock")
+
+        # Grouping deduplicates identical pattern hashes
+        grouped = engine.group_novelty_queue([
+            {"agent_id": "hydrogen-builder", "pattern_hash": "abc", "triage_status": "pending", "mutates_disk": False, "n_clean": 0, "d_sessions": 0, "s_score": 0.8},
+            {"agent_id": "hydrogen-builder", "pattern_hash": "abc", "triage_status": "pending", "mutates_disk": False, "n_clean": 0, "d_sessions": 0, "s_score": 0.8},
+        ])
+        self.assertEqual(len(grouped), 1)
+        self.assertEqual(grouped[0]["count"], 2)
+        self.assertIn("Unseen pattern", grouped[0]["why_surfaced"])
+
     def test_stdio_mcp_server_sep1865_contracts(self) -> None:
         env = {**os.environ, "WM_LAKSHMI_DIR": str(self.lakshmi_dir)}
         requests = [
