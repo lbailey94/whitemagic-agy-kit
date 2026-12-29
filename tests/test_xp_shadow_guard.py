@@ -391,6 +391,117 @@ class XpShadowGuardTests(unittest.TestCase):
             rows = [json.loads(line) for line in sim_ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
             self.assertTrue(any(r.get("event") == "xp_ledger_error" for r in rows), rows)
 
+    def test_wal_mode_cache_invalidation_immediate_green_hit(self) -> None:
+        orig_sys_path = list(sys.path)
+        try:
+            ptg = _load_guard()
+            lp_spec = importlib.util.spec_from_file_location("_test_lp_wal", str(KIT / "plugin" / "hooks" / "lane_promoter.py"))
+            lp = importlib.util.module_from_spec(lp_spec)
+            assert lp_spec and lp_spec.loader
+            lp_spec.loader.exec_module(lp)
+
+            with tempfile.TemporaryDirectory(prefix="xp-wal-") as td:
+                tdir = Path(td)
+                lp._MEM_SNAPSHOT_CACHE.clear()
+                db_path = lp.ensure_ledger_schema(tdir)
+                cmd = "git status --short"
+                args = {"CommandLine": cmd, "cwd": str(KIT)}
+                payload = {"cwd": str(KIT), "conversationId": "wal-s1"}
+
+                # Warm cache with empty DB (creates pattern_priors_cache.json)
+                priors0 = ptg._load_xp_pattern_priors(str(tdir), str(db_path))
+                self.assertEqual(priors0, {})
+                ev0 = lp.evaluate_tool_call("run_command", args, payload, lakshmi_dir=tdir)
+                self.assertEqual(ev0["lane"], "amber")
+
+                # Insert directly into pattern_ledger.db in WAL mode WITHOUT deleting pattern_priors_cache.json
+                skel = lp.canonical_skeleton("run_command", args, payload, [cmd])
+                con = sqlite3.connect(db_path)
+                con.execute("PRAGMA journal_mode=WAL;")
+                con.execute(
+                    """
+                    INSERT INTO patterns (
+                        agent_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class,
+                        mutates_disk, touches_network, payload_bucket, alpha, beta, n_clean, d_sessions,
+                        non_promotable, last_session_id, last_lane, last_s_score, promoted_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        "hydrogen-builder", skel["pattern_hash"], "run_command", "git", "status --short",
+                        "repo_workspace", 0, 0, "small(<1KB)", 20.0, 1.0, 10, 3, 0,
+                        "wal-s1", "green", 0.1, "2026-12-29T00:00:00Z", "2026-12-29T00:00:00Z",
+                    ),
+                )
+                con.execute(
+                    """
+                    INSERT INTO pattern_provenance (
+                        agent_id, pattern_hash, on_clock_n_clean, on_clock_d_sessions, off_clock_n_clean,
+                        tainted, quarantined_epoch, recent_faults, last_catuskoti, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    ("hydrogen-builder", skel["pattern_hash"], 10, 3, 0, 0, 0, 0, "K1", "2026-12-29T00:00:00Z"),
+                )
+                con.commit()
+                con.close()
+
+                prev_dir = os.environ.get("WM_LAKSHMI_DIR")
+                prev_log = os.environ.get("WM_XP_SHADOW_LOG")
+                try:
+                    os.environ["WM_LAKSHMI_DIR"] = str(tdir)
+                    os.environ["WM_XP_SHADOW_LOG"] = str(tdir / "xp_shadow_observations.jsonl")
+                    rec = ptg._record_xp_shadow_observation("run_command", args, payload, [cmd])
+                    self.assertIsNotNone(rec)
+                    assert rec is not None
+                    self.assertEqual(rec["lane"], "green", rec)
+                    ev1 = lp.evaluate_tool_call("run_command", args, payload, lakshmi_dir=tdir)
+                    self.assertEqual(ev1["lane"], "green", ev1)
+                finally:
+                    if prev_dir is None:
+                        os.environ.pop("WM_LAKSHMI_DIR", None)
+                    else:
+                        os.environ["WM_LAKSHMI_DIR"] = prev_dir
+                    if prev_log is None:
+                        os.environ.pop("WM_XP_SHADOW_LOG", None)
+                    else:
+                        os.environ["WM_XP_SHADOW_LOG"] = prev_log
+        finally:
+            sys.path[:] = orig_sys_path
+
+    def test_reversible_draft_64kb_ceiling_and_post_tool_spill_suppression(self) -> None:
+        ptg = _load_guard()
+        post_hook = KIT / "plugin" / "hooks" / "post_tool_sim.py"
+        with tempfile.TemporaryDirectory(prefix="xp-draft64-") as td:
+            tdir = Path(td)
+            telem = tdir / "agy_telemetry.jsonl"
+            env = {
+                **os.environ,
+                "WM_LAKSHMI_DIR": str(tdir),
+                "WM_AGY_TELEMETRY": str(telem),
+                "WM_XP_SHADOW_OFF": "0",
+            }
+            content_40k = "x" * 40_000
+            for draft_path in (
+                "/home/lucas/SharedWorkspace/drafts/plan_40k.md",
+                "/home/lucas/.gemini/antigravity/scratch/report_40k.json",
+            ):
+                args = {"Path": draft_path, "Content": content_40k}
+                self.assertTrue(ptg._is_reversible_draft_path(draft_path), draft_path)
+                self.assertIsNone(ptg.check_large_write_guard("write_file", args), draft_path)
+                skel = ptg._xp_canonical_skeleton("write_file", args, {}, [])
+                self.assertEqual(skel["payload_bucket"], "medium(<64KB)", skel)
+
+                pl = {"conversationId": "draft-s1", "toolCall": {"name": "write_file", "args": args}}
+                p = subprocess.run(
+                    [sys.executable, str(post_hook)],
+                    input=json.dumps(pl),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(telem.exists(), "40KB reversible drafts must not trigger large_write_file spill")
+
 
 if __name__ == "__main__":
     unittest.main()

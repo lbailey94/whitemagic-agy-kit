@@ -36,11 +36,16 @@ pub(crate) fn kekkai_receipt_path_rs() -> PathBuf {
     PathBuf::from(home).join(".local/share/whitemagic/kekkai_trinity_receipts.jsonl")
 }
 
-fn is_kekkai_test_fixture_rs(payload_txt: &str, ioc_str: &str) -> bool {
-    if env::var("WM_TEST_MODE").ok().as_deref() == Some("1") {
+pub(crate) fn is_kekkai_test_fixture_rs(payload_txt: &str, ioc_str: &str) -> bool {
+    if env::var("WM_TEST_MODE").ok().as_deref() == Some("1")
+        || env::var("PYTEST_CURRENT_TEST").map(|v| !v.trim().is_empty()).unwrap_or(false)
+    {
         return true;
     }
-    payload_txt.contains("evil-c2.example.org") || ioc_str.contains("evil-c2.example.org")
+    payload_txt.contains("evil-c2.example.org")
+        || ioc_str.contains("evil-c2.example.org")
+        || payload_txt.contains("101.13.4.119")
+        || ioc_str.contains("101.13.4.119")
 }
 
 fn is_live_kekkai_receipt_path_rs(path: &Path) -> bool {
@@ -737,6 +742,9 @@ fn is_reversible_draft_path_rs(raw_path: &str) -> bool {
         return false;
     }
     if norm.contains("/sharedworkspace/drafts/") || norm.starts_with("sharedworkspace/drafts/") {
+        return true;
+    }
+    if norm.contains("/.gemini/antigravity/scratch/") || norm.starts_with(".gemini/antigravity/scratch/") {
         return true;
     }
     if let Some(pos) = norm.find("antigravity/brain/") {
@@ -1512,6 +1520,9 @@ pub(crate) fn build_rollover_nudge_rs(conv_id: &str, cur_ctx: u64, regime: &str,
 
 pub(crate) fn handle_call_mcp_tool_rs(
     args: &HashMap<String, String>,
+    all_arg_keys: &[String],
+    payload: &HashMap<String, String>,
+    cmds: &[String],
     payload_cwd: &str,
     fallback_py: Option<&str>,
     stdin_buf: &str,
@@ -1585,6 +1596,7 @@ pub(crate) fn handle_call_mcp_tool_rs(
         pretool_decision("force_ask", &format!("[Citadel IOC Guard] Matched synced IOC signature `{}` in MCP payload. Confirm explicitly before proceeding.", ioc_hit));
         return;
     }
+    record_xp_shadow_rs("call_mcp_tool", args, all_arg_keys, payload, cmds);
     let sim_w = build_sim_prewarn_rs("call_mcp_tool", args);
     if !sim_w.is_empty() {
         let prev = current_pretool_advisory();
@@ -1594,13 +1606,21 @@ pub(crate) fn handle_call_mcp_tool_rs(
     pretool_allow();
 }
 
-pub(crate) fn handle_webview_browser_rs(args: &HashMap<String, String>, cur_ctx: u64, regime: &str) {
+pub(crate) fn handle_webview_browser_rs(
+    args: &HashMap<String, String>,
+    all_arg_keys: &[String],
+    payload: &HashMap<String, String>,
+    cmds: &[String],
+    cur_ctx: u64,
+    regime: &str,
+) {
     let url = args.get("Url").or_else(|| args.get("url")).map(|s| s.as_str()).unwrap_or("");
     if let Some(ioc_hit) = check_citadel_ioc_rs(url) {
         append_kekkai_receipt_rs("webview_browser", "FORCE_ASK", true, &format!("citadel_ioc_match:{}", ioc_hit), url, Some(&ioc_hit), 0.1);
         pretool_decision("force_ask", &format!("[Citadel IOC Guard] Matched synced IOC signature `{}` in URL. Confirm explicitly before proceeding.", ioc_hit));
         return;
     }
+    record_xp_shadow_rs("webview_browser", args, all_arg_keys, payload, cmds);
     if env::var("WM_BROWSER_EFFICIENCY_OFF").ok().as_deref() != Some("1")
         && (cur_ctx >= 100_000 || matches!(regime, "stressed" | "critical"))
     {
@@ -1634,4 +1654,680 @@ pub(crate) fn handle_update_steps_rs(conv_id: &str) {
         write_bytes_atomic(&sf, b"{\"count\":1}");
     }
     pretool_allow();
+}
+
+// --- Zero-Spawn XP Shadow Observation Fast-Path (<0.5ms, zero SQLite) ---
+
+const XP_CONTROL_PLANE_TOOLS: &[&str] = &[
+    "swarm",
+    "invoke_subagent",
+    "send_message",
+    "schedule",
+    "manage_task",
+    "manage_subagents",
+    "update_focus",
+    "update_steps",
+    "ask_question",
+];
+
+const XP_MUTATING_TOOLS: &[&str] = &[
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "Write",
+    "Edit",
+    "StrReplace",
+    "mcp_whitemagic-agy-kit_fast_apply_edits",
+    "mcp_agy-fast_fast_apply_edits",
+];
+
+const XP_NETWORK_TOOLS: &[&str] = &[
+    "search_web",
+    "webview_browser",
+    "mcp_firecrawl_firecrawl_scrape",
+    "mcp_firecrawl_firecrawl_map",
+    "mcp_firecrawl_firecrawl_crawl",
+];
+
+const XP_FILE_EXT_TOOLS: &[&str] = &[
+    "edit_file",
+    "write_file",
+    "read_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "write_to_file",
+    "Read",
+    "Write",
+    "Edit",
+    "StrReplace",
+];
+
+#[derive(Debug, Clone)]
+pub(crate) struct XpSkeleton {
+    pub pattern_hash: String,
+    pub tool_name: String,
+    pub exec_basename: String,
+    pub flag_shape: String,
+    pub scope_root_class: String,
+    pub mutates_disk: bool,
+    pub touches_network: bool,
+    pub payload_bucket: String,
+    pub non_promotable: bool,
+    #[allow(dead_code)]
+    pub target_path: String,
+    pub preview: String,
+}
+
+fn py_basename(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s)
+}
+
+fn py_splitext_ext(p: &str) -> String {
+    let base = py_basename(p);
+    let trimmed = base.trim_start_matches('.');
+    if let Some((_, ext)) = trimmed.rsplit_once('.') {
+        ext.to_ascii_lowercase()
+    } else {
+        String::new()
+    }
+}
+
+fn json_escape_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c if c.is_ascii() => out.push(c),
+            c => {
+                let code = c as u32;
+                if code <= 0xFFFF {
+                    let _ = write!(out, "\\u{:04x}", code);
+                } else {
+                    let v = code - 0x10000;
+                    let hi = 0xD800 + (v >> 10);
+                    let lo = 0xDC00 + (v & 0x3FF);
+                    let _ = write!(out, "\\u{:04x}\\u{:04x}", hi, lo);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn shlex_split_safe_rs(cmd: &str) -> Vec<String> {
+    if let Some(toks) = posix_shlex_split(cmd) {
+        return toks;
+    }
+    cmd.split_whitespace().map(|s| s.to_string()).collect()
+}
+
+fn extract_leading_abs_path_from_cmd_rs(cmd0: &str) -> String {
+    let raw_toks = shlex_split_safe_rs(cmd0.trim());
+    let mut idx = 0usize;
+    while idx < raw_toks.len()
+        && ((raw_toks[idx].contains('=') && !raw_toks[idx].starts_with('-'))
+            || matches!(raw_toks[idx].as_str(), "env" | "command" | "nice"))
+    {
+        idx += 1;
+    }
+    if idx < raw_toks.len() {
+        for tok in &raw_toks[idx + 1..] {
+            let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'));
+            if cleaned.starts_with('/') && cleaned.len() > 2 {
+                return cleaned.to_string();
+            }
+        }
+        let head = raw_toks[idx].trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'));
+        if head.starts_with('/')
+            && head.len() > 2
+            && !["/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/"]
+                .iter()
+                .any(|pfx| head.starts_with(pfx))
+        {
+            return head.to_string();
+        }
+    }
+    String::new()
+}
+
+fn classify_scope_root_rs(target_path: &str, cwd: &str, tool_name: &str) -> &'static str {
+    let p = if !target_path.is_empty() { target_path } else { cwd };
+    if !p.is_empty() {
+        let low = p.to_ascii_lowercase();
+        if ["/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/"]
+            .iter()
+            .any(|seg| low.contains(seg))
+        {
+            return "system_or_external";
+        }
+        if p.contains(".local/share/lakshmi") {
+            return "lakshmi_state";
+        }
+        if p.contains("SharedWorkspace/drafts") {
+            return "shared_drafts";
+        }
+        if p.contains("SharedWorkspace/board") {
+            return "shared_board";
+        }
+        if p.contains("SharedWorkspace") {
+            return "shared_workspace";
+        }
+        if (p.contains("antigravity/brain/") && p.contains("/scratch"))
+            || p.contains(".gemini/antigravity/scratch")
+        {
+            return "agy_scratch";
+        }
+        if p.contains(".gemini/config") || p.contains(".gemini/antigravity") || p.contains("/.gemini/") {
+            return "gemini_config";
+        }
+        if p.contains("/repos/") || p.contains("Desktop/front burner/repos") {
+            return "repo_workspace";
+        }
+        if p.starts_with("/tmp") || p.starts_with("/var/tmp") {
+            return "tmp_scratch";
+        }
+        if !p.starts_with('/') && !cwd.is_empty() {
+            return classify_scope_root_rs(cwd, "", tool_name);
+        }
+    }
+    if XP_CONTROL_PLANE_TOOLS.contains(&tool_name) {
+        return "control_plane";
+    }
+    if tool_name == "call_mcp_tool" || tool_name.starts_with("mcp_") {
+        return "mcp_tool";
+    }
+    "workspace_or_other"
+}
+
+fn extract_target_path_rs(
+    args: &HashMap<String, String>,
+    payload: &HashMap<String, String>,
+    cmds: &[String],
+) -> String {
+    for k in ["Path", "path", "TargetFile", "file_path", "target_file", "DirectoryPath"] {
+        if let Some(v) = args.get(k) {
+            if !v.is_empty() {
+                return v.clone();
+            }
+        }
+    }
+    for lk in ["edits", "ReplacementChunks"] {
+        if let Some(raw) = args.get(lk) {
+            let t = raw.trim();
+            if t.starts_with('[') {
+                for el in extract_json_array_elements(t, 32) {
+                    if el.trim_start().starts_with('{') {
+                        let ef = extract_top_level_fields(&el, &["path", "Path", "file_path", "TargetFile", "target_file"]);
+                        for k in ["path", "Path", "file_path", "TargetFile", "target_file"] {
+                            if let Some(v) = ef.get(k) {
+                                if !v.is_empty() {
+                                    return v.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(cmd0) = cmds.first() {
+        let cp = extract_leading_abs_path_from_cmd_rs(cmd0);
+        if !cp.is_empty() {
+            return cp;
+        }
+    }
+    args.get("cwd")
+        .filter(|s| !s.is_empty())
+        .or_else(|| args.get("Cwd").filter(|s| !s.is_empty()))
+        .or_else(|| payload.get("cwd").filter(|s| !s.is_empty()))
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub(crate) fn canonical_skeleton_rs(
+    tool_name: &str,
+    args: &HashMap<String, String>,
+    all_arg_keys: &[String],
+    payload: &HashMap<String, String>,
+    cmds: &[String],
+) -> XpSkeleton {
+    let mut exec_basename = String::new();
+    let flag_shape: String;
+    let mut non_promotable = false;
+    let mut cmd_mutates = false;
+    let mut cmd_network = false;
+
+    if let Some(cmd0_raw) = cmds.first() {
+        let cmd0 = cmd0_raw.trim();
+        let lower0 = cmd0.to_ascii_lowercase();
+        if ["| sh", "| bash", "| zsh", "|sh", "|bash", "|zsh"]
+            .iter()
+            .any(|tok| lower0.contains(tok))
+        {
+            non_promotable = true;
+        }
+        let raw_toks = shlex_split_safe_rs(cmd0);
+        let mut idx = 0usize;
+        while idx < raw_toks.len()
+            && ((raw_toks[idx].contains('=') && !raw_toks[idx].starts_with('-'))
+                || matches!(raw_toks[idx].as_str(), "env" | "command" | "nice"))
+        {
+            idx += 1;
+        }
+        let rest: &[String] = if idx < raw_toks.len() {
+            exec_basename = py_basename(&raw_toks[idx]).to_string();
+            &raw_toks[idx + 1..]
+        } else {
+            &[]
+        };
+
+        let mut subcmd = String::new();
+        let mut flags: Vec<String> = Vec::new();
+        let subcmd_bins = [
+            "git", "cargo", "docker", "jj", "npm", "pip", "pip3", "pytest", "systemctl", "wm", "agy",
+        ];
+        for tok in rest {
+            if matches!(tok.as_str(), "&&" | "||" | ";" | "|") {
+                break;
+            }
+            if tok.starts_with('-') {
+                let flag = tok.split_once('=').map(|(f, _)| f).unwrap_or(tok.as_str());
+                flags.push(flag.to_string());
+            } else if subcmd.is_empty()
+                && subcmd_bins.contains(&exec_basename.as_str())
+                && !tok.is_empty()
+                && tok.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+                && tok.chars().any(|c| c.is_alphanumeric())
+            {
+                subcmd = tok.clone();
+            }
+        }
+
+        if matches!(exec_basename.as_str(), "bash" | "sh" | "zsh" | "dash" | "fish")
+            && flags.iter().any(|f| matches!(f.as_str(), "-c" | "-lc" | "-ic"))
+        {
+            non_promotable = true;
+        } else if matches!(exec_basename.as_str(), "python" | "python3" | "node" | "perl" | "ruby")
+            && flags.iter().any(|f| matches!(f.as_str(), "-c" | "-e"))
+        {
+            non_promotable = true;
+        } else if matches!(exec_basename.as_str(), "eval" | "sudo" | "su" | "doas") {
+            non_promotable = true;
+        }
+
+        flags.sort();
+        flags.dedup();
+        flags.truncate(12);
+        let mut shape_parts: Vec<String> = Vec::new();
+        if !subcmd.is_empty() {
+            shape_parts.push(subcmd.clone());
+        }
+        shape_parts.extend(flags);
+        flag_shape = shape_parts.join(" ");
+
+        if matches!(
+            exec_basename.as_str(),
+            "rm" | "mv" | "cp" | "mkdir" | "touch" | "tee" | "sed" | "chmod" | "chown"
+        ) || cmd0.contains('>')
+        {
+            cmd_mutates = true;
+        } else if exec_basename == "git"
+            && matches!(
+                subcmd.as_str(),
+                "commit" | "checkout" | "switch" | "merge" | "rebase" | "cherry-pick" | "worktree" | "reset" | "add"
+            )
+        {
+            cmd_mutates = true;
+        }
+
+        if matches!(
+            exec_basename.as_str(),
+            "curl" | "wget" | "ssh" | "scp" | "rsync" | "gh" | "nc" | "ncat" | "socat" | "telnet" | "ftp"
+        ) {
+            cmd_network = true;
+        } else if exec_basename == "git" && matches!(subcmd.as_str(), "push" | "pull" | "fetch" | "clone") {
+            cmd_network = true;
+        } else if matches!(exec_basename.as_str(), "npm" | "pip" | "pip3" | "cargo")
+            && matches!(subcmd.as_str(), "install" | "add" | "publish" | "update")
+        {
+            cmd_network = true;
+        }
+    } else {
+        if tool_name == "call_mcp_tool" {
+            let srv = args
+                .get("ServerName")
+                .or_else(|| args.get("serverName"))
+                .map(|s| s.trim())
+                .unwrap_or("");
+            let t_sub = args
+                .get("ToolName")
+                .or_else(|| args.get("toolName"))
+                .map(|s| s.trim())
+                .unwrap_or("");
+            exec_basename = if !srv.is_empty() || !t_sub.is_empty() {
+                format!("{}:{}", srv, t_sub)
+            } else {
+                tool_name.to_string()
+            };
+        } else if let Some(act) = args
+            .get("action")
+            .filter(|s| !s.is_empty())
+            .or_else(|| args.get("Action").filter(|s| !s.is_empty()))
+        {
+            exec_basename = act.trim().to_string();
+        } else if XP_FILE_EXT_TOOLS.contains(&tool_name) {
+            let p = args
+                .get("Path")
+                .filter(|s| !s.is_empty())
+                .or_else(|| args.get("TargetFile").filter(|s| !s.is_empty()))
+                .or_else(|| args.get("path").filter(|s| !s.is_empty()))
+                .or_else(|| args.get("file_path").filter(|s| !s.is_empty()))
+                .or_else(|| args.get("target_file").filter(|s| !s.is_empty()))
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let ext = if p.is_empty() { String::new() } else { py_splitext_ext(p) };
+            exec_basename = if !ext.is_empty() {
+                format!("{}:{}", tool_name, ext)
+            } else {
+                tool_name.to_string()
+            };
+        } else {
+            exec_basename = tool_name.to_string();
+        }
+
+        let mut keys: Vec<String> = if all_arg_keys.is_empty() {
+            args.keys().cloned().collect()
+        } else {
+            all_arg_keys.to_vec()
+        };
+        keys.retain(|k| !matches!(k.as_str(), "Content" | "content" | "Replacement" | "Target"));
+        keys.sort();
+        keys.dedup();
+        keys.truncate(10);
+        flag_shape = keys.join(",");
+    }
+
+    let cwd_str = args
+        .get("cwd")
+        .filter(|s| !s.is_empty())
+        .or_else(|| args.get("Cwd").filter(|s| !s.is_empty()))
+        .or_else(|| payload.get("cwd").filter(|s| !s.is_empty()))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let mut target_path = extract_target_path_rs(args, payload, cmds);
+    if !target_path.is_empty() && !cwd_str.is_empty() && !target_path.starts_with('/') {
+        target_path = posix_normpath(&format!("{}/{}", cwd_str.trim_end_matches('/'), target_path));
+    } else if target_path.is_empty() {
+        target_path = cwd_str.to_string();
+    }
+    let scope_root_class = classify_scope_root_rs(&target_path, cwd_str, tool_name).to_string();
+
+    let mutates_disk = cmd_mutates || XP_MUTATING_TOOLS.contains(&tool_name) || tool_name.ends_with("_apply_edits");
+    let touches_network = cmd_network || XP_NETWORK_TOOLS.contains(&tool_name);
+
+    let payload_text = args
+        .get("Content")
+        .filter(|s| !s.is_empty())
+        .or_else(|| args.get("content").filter(|s| !s.is_empty()))
+        .or_else(|| args.get("Replacement").filter(|s| !s.is_empty()))
+        .map(|s| s.as_str())
+        .or_else(|| cmds.first().map(|s| s.as_str()))
+        .unwrap_or("");
+    let plen = payload_text.len();
+    let low_tp = target_path.trim().to_ascii_lowercase();
+    let is_rev_draft = (scope_root_class == "shared_drafts" || scope_root_class == "agy_scratch")
+        && (low_tp.ends_with(".md") || low_tp.ends_with(".json"));
+    let payload_bucket = if plen == 0 {
+        "0"
+    } else if plen < 1024 {
+        "small(<1KB)"
+    } else if plen < 25_600 {
+        "medium(<25KB)"
+    } else if is_rev_draft {
+        if plen < 65_536 {
+            "medium(<64KB)"
+        } else {
+            "large(>=64KB)"
+        }
+    } else {
+        "large(>=25KB)"
+    }
+    .to_string();
+
+    let canonical_json = format!(
+        "[\"{}\",\"{}\",\"{}\",\"{}\",{},{},\"{}\"]",
+        json_escape_ascii(tool_name),
+        json_escape_ascii(&exec_basename),
+        json_escape_ascii(&flag_shape),
+        json_escape_ascii(&scope_root_class),
+        if mutates_disk { "true" } else { "false" },
+        if touches_network { "true" } else { "false" },
+        json_escape_ascii(&payload_bucket),
+    );
+    let pattern_hash = sha256_hex(canonical_json.as_bytes());
+    let preview: String = if let Some(cmd0) = cmds.first() {
+        cmd0.chars().take(160).collect()
+    } else {
+        target_path.chars().take(160).collect()
+    };
+
+    XpSkeleton {
+        pattern_hash,
+        tool_name: tool_name.to_string(),
+        exec_basename,
+        flag_shape,
+        scope_root_class,
+        mutates_disk,
+        touches_network,
+        payload_bucket,
+        non_promotable,
+        target_path,
+        preview,
+    }
+}
+
+fn lookup_xp_prior_rs(lakshmi_dir: &Path, pk: &str) -> (f64, f64, i64, i64, bool) {
+    let default_val = (1.0f64, 2.0f64, 0i64, 0i64, false);
+    let cache_path = lakshmi_dir.join("pattern_priors_cache.json");
+    let Ok(raw) = fs::read_to_string(&cache_path) else {
+        return default_val;
+    };
+    let bytes = raw.trim().as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return default_val;
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        i = skip_json_ws(bytes, i);
+        if i >= bytes.len() || bytes[i] == b'}' {
+            break;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'"' {
+            break;
+        }
+        let Some((key, after_key)) = parse_json_str_at(bytes, i) else {
+            break;
+        };
+        i = skip_json_ws(bytes, after_key);
+        if i >= bytes.len() || bytes[i] != b':' {
+            break;
+        }
+        i = skip_json_ws(bytes, i + 1);
+        let end = skip_json_value(bytes, i);
+        if key == pk && end > i {
+            if let Ok(val_str) = std::str::from_utf8(&bytes[i..end]) {
+                let inner = val_str.trim().trim_start_matches('[').trim_end_matches(']');
+                let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+                if parts.len() >= 5 {
+                    let alpha = parts[0].parse::<f64>().unwrap_or(1.0).max(0.01);
+                    let beta = parts[1].parse::<f64>().unwrap_or(2.0).max(0.01);
+                    let n_clean = parts[2].parse::<i64>().unwrap_or(0);
+                    let d_sessions = parts[3].parse::<i64>().unwrap_or(0);
+                    let non_prom = parts[4].eq_ignore_ascii_case("true") || parts[4] == "1";
+                    return (alpha, beta, n_clean, d_sessions, non_prom);
+                }
+            }
+            break;
+        }
+        i = end.max(i + 1);
+    }
+    default_val
+}
+
+pub(crate) fn compute_surprise_score_rs(
+    alpha: f64,
+    beta: f64,
+    n_clean: i64,
+    touches_network: bool,
+    payload_bucket: &str,
+) -> f64 {
+    let alpha_f = alpha.max(0.01);
+    let beta_f = beta.max(0.01);
+    let total_ab = alpha_f + beta_f;
+    let p_fault = beta_f / total_ab;
+    let std_beta = ((alpha_f * beta_f) / ((total_ab * total_ab) * (total_ab + 1.0))).sqrt();
+    let s_bayes = (p_fault + 0.5 * std_beta).min(1.0);
+    let s_freq: f64 = if n_clean >= 100 {
+        0.05
+    } else if n_clean >= 5 {
+        0.15
+    } else if n_clean >= 1 {
+        0.45
+    } else {
+        0.85
+    };
+    let s_boundary: f64 = if (touches_network && n_clean == 0)
+        || payload_bucket == "large(>=25KB)"
+        || payload_bucket == "large(>=64KB)"
+    {
+        0.75
+    } else {
+        0.0
+    };
+    let raw = s_boundary.max(0.45 * s_freq + 0.55 * s_bayes).min(1.0);
+    (raw * 10000.0).round() / 10000.0
+}
+
+pub(crate) fn record_xp_shadow_rs(
+    tool_name: &str,
+    args: &HashMap<String, String>,
+    all_arg_keys: &[String],
+    payload: &HashMap<String, String>,
+    cmds: &[String],
+) {
+    if env::var("WM_XP_SHADOW_OFF").ok().as_deref() == Some("1") {
+        return;
+    }
+    let env_ldir = env::var("WM_LAKSHMI_DIR").ok().filter(|s| !s.trim().is_empty());
+    let env_log = env::var("WM_XP_SHADOW_LOG").ok().filter(|s| !s.trim().is_empty());
+    let lakshmi_dir = if let Some(ref d) = env_ldir {
+        PathBuf::from(expand_tilde(d.trim()))
+    } else {
+        let home = env::var("HOME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/tmp".to_string());
+        PathBuf::from(home).join(".local/share/lakshmi")
+    };
+    if env_ldir.is_none() && env_log.is_none() && !lakshmi_dir.is_dir() {
+        return;
+    }
+    let shadow_log = if let Some(ref lp) = env_log {
+        PathBuf::from(expand_tilde(lp.trim()))
+    } else {
+        lakshmi_dir.join("xp_shadow_observations.jsonl")
+    };
+
+    let skel = canonical_skeleton_rs(tool_name, args, all_arg_keys, payload, cmds);
+    let agent_id = payload
+        .get("agentId")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| env::var("WM_AGENT_ID").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "hydrogen-builder".to_string());
+    let pk = format!("{}:{}", agent_id, skel.pattern_hash);
+    let (alpha, beta, n_clean, d_sessions, db_non_prom) = lookup_xp_prior_rs(&lakshmi_dir, &pk);
+
+    let non_promotable = skel.non_promotable || db_non_prom;
+    let s_score = compute_surprise_score_rs(
+        alpha,
+        beta,
+        n_clean,
+        skel.touches_network,
+        &skel.payload_bucket,
+    );
+    let req_clean = if skel.mutates_disk { 10 } else { 5 };
+    let shadow_lane = if non_promotable || s_score >= 0.30 || n_clean < req_clean || d_sessions < 2 {
+        "amber"
+    } else {
+        "green"
+    };
+    let triage_status = if shadow_lane == "green" { "auto_green" } else { "pending" };
+
+    let session_id: String = payload
+        .get("conversationId")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| payload.get("conversation_id").filter(|s| !s.trim().is_empty()))
+        .or_else(|| payload.get("session_id").filter(|s| !s.trim().is_empty()))
+        .map(|s| s.trim().to_string())
+        .or_else(|| env::var("ANTIGRAVITY_CONVERSATION_ID").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| env::var("WM_SESSION_ID").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(16)
+        .collect();
+
+    let ts_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let ts_rounded = (ts_secs * 1000.0).round() / 1000.0;
+
+    let line = format!(
+        "{{\"ts\":{:.3},\"agent_id\":\"{}\",\"session_id\":\"{}\",\"pattern_hash\":\"{}\",\"tool_name\":\"{}\",\"exec_basename\":\"{}\",\"flag_shape\":\"{}\",\"scope_root_class\":\"{}\",\"mutates_disk\":{},\"touches_network\":{},\"payload_bucket\":\"{}\",\"non_promotable\":{},\"alpha\":{:?},\"beta\":{:?},\"n_clean\":{},\"d_sessions\":{},\"s_score\":{:?},\"lane\":\"{}\",\"triage_status\":\"{}\",\"preview\":\"{}\"}}\n",
+        ts_rounded,
+        json_escape(&agent_id),
+        json_escape(&session_id),
+        json_escape(&skel.pattern_hash),
+        json_escape(&skel.tool_name),
+        json_escape(&skel.exec_basename),
+        json_escape(&skel.flag_shape),
+        json_escape(&skel.scope_root_class),
+        if skel.mutates_disk { "true" } else { "false" },
+        if skel.touches_network { "true" } else { "false" },
+        json_escape(&skel.payload_bucket),
+        if non_promotable { "true" } else { "false" },
+        alpha,
+        beta,
+        n_clean,
+        d_sessions,
+        s_score,
+        shadow_lane,
+        triage_status,
+        json_escape(&skel.preview),
+    );
+
+    if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&shadow_log) {
+        let _ = fh.write_all(line.as_bytes());
+    } else if let Some(par) = shadow_log.parent() {
+        if fs::create_dir_all(par).is_ok() {
+            if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&shadow_log) {
+                let _ = fh.write_all(line.as_bytes());
+            }
+        }
+    }
 }

@@ -270,6 +270,108 @@ class PretoolFastpathTests(unittest.TestCase):
             self.assertEqual(out_pt.get("decision"), "allow", out_pt)
             self.assertIn("self-rollover", out_pt.get("reason", ""))
 
+    def test_rust_py_xp_shadow_parity_and_kekkai_fixture_isolation(self) -> None:
+        import importlib.util
+        import sqlite3
+        import sys
+
+        orig_sys_path = list(sys.path)
+        try:
+            lp_spec = importlib.util.spec_from_file_location("_test_lp_parity", str(KIT / "plugin" / "hooks" / "lane_promoter.py"))
+            lp = importlib.util.module_from_spec(lp_spec)
+            assert lp_spec and lp_spec.loader
+            lp_spec.loader.exec_module(lp)
+
+            spec = importlib.util.spec_from_file_location("_test_ptg_parity", str(PY_PRE))
+            ptg = importlib.util.module_from_spec(spec)
+            assert spec and spec.loader
+            spec.loader.exec_module(ptg)
+
+            with tempfile.TemporaryDirectory(prefix="l1-xp-parity-") as tmp:
+                root = Path(tmp)
+                ldir = root / "lakshmi"
+                lp.ensure_ledger_schema(ldir)
+
+                cases = [
+                    ("run_command", {"CommandLine": "ls -la | head -n 20"}, str(KIT)),
+                    ("run_command", {"CommandLine": "pytest /tmp/sample_test.py -q"}, str(KIT)),
+                    ("run_command", {"CommandLine": f'git -C "{KIT}" status'}, "/tmp"),
+                    ("read_file", {"Path": str(KIT / "plugin" / "hooks" / "longevity_hud.py"), "StartLine": 1, "EndLine": 40}, str(KIT)),
+                    ("write_file", {"Path": "/home/lucas/SharedWorkspace/drafts/parity_40k.md", "Content": "m" * 40_000}, str(KIT)),
+                    ("write_file", {"Path": "/home/lucas/.gemini/antigravity/scratch/parity_40k.json", "Content": "j" * 40_000}, str(KIT)),
+                    ("edit_file", {"Path": str(KIT / "README.md"), "Replacement": "ok", "Target": "hi"}, str(KIT)),
+                    ("call_mcp_tool", {"ServerName": "whitemagic", "ToolName": "memory_recall", "Arguments": "{}"}, "/home/lucas"),
+                    ("mcp_whitemagic_memory_recall", {"query": "parity", "limit": 4}, "/home/lucas"),
+                    ("swarm", {"action": "status"}, "/home/lucas"),
+                ]
+
+                # Seed priors for every case as verified GREEN
+                con = sqlite3.connect(ldir / "pattern_ledger.db")
+                expected_hashes = []
+                for tool_name, t_args, cwd_s in cases:
+                    skel_lp = lp.canonical_skeleton(tool_name, t_args, {"cwd": cwd_s})
+                    skel_ptg = ptg._xp_canonical_skeleton(tool_name, t_args, {"cwd": cwd_s}, lp.extract_commands(t_args))
+                    self.assertEqual(skel_lp["pattern_hash"], skel_ptg["pattern_hash"], (tool_name, skel_lp, skel_ptg))
+                    expected_hashes.append((tool_name, skel_lp["pattern_hash"], skel_lp["scope_root_class"], skel_lp["payload_bucket"]))
+                    con.execute(
+                        """
+                        INSERT OR REPLACE INTO patterns (
+                            agent_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class,
+                            mutates_disk, touches_network, payload_bucket, alpha, beta, n_clean, d_sessions,
+                            non_promotable, last_session_id, last_lane, last_s_score, promoted_at, updated_at
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        """,
+                        (
+                            "hydrogen-builder", skel_lp["pattern_hash"], tool_name, skel_lp["exec_basename"],
+                            skel_lp["flag_shape"], skel_lp["scope_root_class"], int(skel_lp["mutates_disk"]),
+                            int(skel_lp["touches_network"]), skel_lp["payload_bucket"],
+                            20.0, 1.0, 12, 3, 0, "p-s1", "green", 0.1, "2026-12-29T00:00:00Z", "2026-12-29T00:00:00Z",
+                        ),
+                    )
+                con.commit()
+                con.close()
+                lp.refresh_pattern_priors_cache(ldir / "pattern_ledger.db")
+
+                shadow_log = ldir / "xp_shadow_observations.jsonl"
+                env = _base_env(
+                    root,
+                    {
+                        "WM_LAKSHMI_DIR": str(ldir),
+                        "WM_XP_SHADOW_LOG": str(shadow_log),
+                        "WM_XP_SHADOW_OFF": "0",
+                        "WM_AGENT_ID": "hydrogen-builder",
+                        "WM_READ_CLAMP_OFF": "1",
+                        "WM_READ_DEDUP_OFF": "1",
+                    },
+                )
+                for tool_name, t_args, cwd_s in cases:
+                    out, _ = _run_squeeze(
+                        {
+                            "conversationId": "parity-conv",
+                            "agentId": "hydrogen-builder",
+                            "cwd": cwd_s,
+                            "toolCall": {"name": tool_name, "args": t_args},
+                        },
+                        env,
+                    )
+                    self.assertEqual(out.get("decision"), "allow", (tool_name, out))
+
+                rows = [json.loads(ln) for ln in shadow_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(rows), len(cases), f"Expected 1 shadow entry per call (no double-logging): {len(rows)} != {len(cases)}")
+                for idx, (tool_name, exp_hash, exp_scope, exp_bucket) in enumerate(expected_hashes):
+                    r = rows[idx]
+                    self.assertEqual(r["pattern_hash"], exp_hash, (tool_name, r))
+                    self.assertEqual(r["scope_root_class"], exp_scope, (tool_name, r))
+                    self.assertEqual(r["payload_bucket"], exp_bucket, (tool_name, r))
+                    self.assertEqual(r["lane"], "green", (tool_name, r))
+                    self.assertEqual(r["triage_status"], "auto_green", (tool_name, r))
+
+                # Kekkai test fixture isolation check (101.13.4.119 and PYTEST_CURRENT_TEST)
+                self.assertTrue(ptg._is_kekkai_test_fixture("curl http://101.13.4.119/c2", ""))
+                self.assertTrue(ptg._is_kekkai_test_fixture("harmless", "101.13.4.119"))
+        finally:
+            sys.path[:] = orig_sys_path
+
 
 if __name__ == "__main__":
     unittest.main()

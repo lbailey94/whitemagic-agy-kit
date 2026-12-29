@@ -28,6 +28,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import time
 from typing import Any, Mapping
@@ -59,7 +60,31 @@ DEFAULT_EGRESS_ALLOWLIST = frozenset(
 )
 
 SAFE_SCOPE_CLASSES = frozenset(
-    {"repo_workspace", "shared_workspace", "tmp_scratch", "lakshmi_state"}
+    {
+        "repo_workspace",
+        "shared_workspace",
+        "shared_drafts",
+        "shared_board",
+        "agy_scratch",
+        "tmp_scratch",
+        "lakshmi_state",
+        "control_plane",
+        "mcp_tool",
+    }
+)
+
+_CONTROL_PLANE_TOOLS = frozenset(
+    {
+        "swarm",
+        "invoke_subagent",
+        "send_message",
+        "schedule",
+        "manage_task",
+        "manage_subagents",
+        "update_focus",
+        "update_steps",
+        "ask_question",
+    }
 )
 
 SAFE_ENV_SUFFIXES = frozenset({"example", "sample", "template", "dist", "schema"})
@@ -95,8 +120,8 @@ _NETWORK_TOOLS = frozenset(
 
 # Precompiled regexes (lazily initialized on first match)
 _RE_CACHE: dict[str, re.Pattern[str]] = {}
-# In-process mtime-keyed cache: {db_path_str: (mtime_ns, snapshot_dict)}
-_MEM_SNAPSHOT_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+# In-process WAL-aware freshness-keyed cache: {db_path_str: ((fresh_mtime_ns, wal_size), snapshot_dict)}
+_MEM_SNAPSHOT_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 
 
 def _rx(name: str, pattern: str, flags: int = 0) -> re.Pattern[str]:
@@ -267,21 +292,93 @@ def ensure_ledger_schema(lakshmi_dir: str | Path | None = None) -> Path:
         con.commit()
     finally:
         con.close()
-    _MEM_SNAPSHOT_CACHE.pop(str(db_path), None)
+    _invalidate_cache(db_path)
     return db_path
+
+
+def _db_freshness_key(db_path: Path) -> tuple[int, int]:
+    """Return (max(db_mtime_ns, wal_mtime_ns), wal_size) so WAL writes invalidate caches immediately."""
+    st = os.stat(db_path)
+    fresh_mtime_ns = st.st_mtime_ns
+    wal_size = 0
+    try:
+        wst = os.stat(f"{db_path}-wal")
+        if wst.st_mtime_ns > fresh_mtime_ns:
+            fresh_mtime_ns = wst.st_mtime_ns
+        wal_size = int(wst.st_size)
+    except OSError:
+        pass
+    return (fresh_mtime_ns, wal_size)
+
+
+def refresh_pattern_priors_cache(db_path: Path, lakshmi_dir: str | Path | None = None) -> bool:
+    """Atomically refresh pattern_priors_cache.json from SQLite (or unlink on failure)."""
+    priors: dict[str, list[Any]] = {}
+    targets: list[Path] = [db_path.parent]
+    try:
+        ldir = default_lakshmi_dir(lakshmi_dir)
+        if ldir != db_path.parent and ldir.is_dir():
+            targets.append(ldir)
+    except Exception:
+        pass
+
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+        try:
+            has_tbl = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='patterns'"
+            ).fetchone()
+            if has_tbl:
+                for agent_id, phash, alpha, beta, n_clean, d_sess, nprom in con.execute(
+                    "SELECT agent_id, pattern_hash, alpha, beta, n_clean, d_sessions, non_promotable FROM patterns"
+                ):
+                    priors[f"{agent_id}:{phash}"] = [
+                        float(alpha),
+                        float(beta),
+                        int(n_clean),
+                        int(d_sess),
+                        bool(nprom),
+                    ]
+        finally:
+            con.close()
+
+        fresh_mtime_ns, wal_size = _db_freshness_key(db_path)
+        sig_text = f"{fresh_mtime_ns}:{wal_size}"
+        payload_text = json.dumps(priors, separators=(",", ":"))
+        for tdir in targets:
+            tdir.mkdir(parents=True, exist_ok=True)
+            cache_path = tdir / "pattern_priors_cache.json"
+            sig_path = tdir / ".pattern_priors_cache.sig"
+            tmp_cache = tdir / f".pattern_priors_cache.json.tmp.{os.getpid()}"
+            tmp_sig = tdir / f".pattern_priors_cache.sig.tmp.{os.getpid()}"
+            with open(tmp_cache, "w", encoding="utf-8") as fh:
+                fh.write(payload_text)
+            os.replace(tmp_cache, cache_path)
+            with open(tmp_sig, "w", encoding="utf-8") as sfh:
+                sfh.write(sig_text)
+            os.replace(tmp_sig, sig_path)
+        return True
+    except Exception:
+        for tdir in targets:
+            for fname in ("pattern_priors_cache.json", ".pattern_priors_cache.sig"):
+                try:
+                    (tdir / fname).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return False
 
 
 def _invalidate_cache(db_path: Path) -> None:
     _MEM_SNAPSHOT_CACHE.pop(str(db_path), None)
+    refresh_pattern_priors_cache(db_path)
 
 
 def _load_snapshot_fast(lakshmi_dir: str | Path | None = None) -> dict[str, Any]:
-    """Load priors, provenance, posture, and active triage tickets with mtime cache (<0.1ms warm)."""
+    """Load priors, provenance, posture, and active triage tickets with WAL-aware cache (<0.1ms warm)."""
     db_path = pattern_db_path(lakshmi_dir)
     key = str(db_path)
     try:
-        st = os.stat(db_path)
-        mtime_ns = st.st_mtime_ns
+        freshness = _db_freshness_key(db_path)
     except OSError:
         return {
             "posture": "off_clock",
@@ -292,7 +389,7 @@ def _load_snapshot_fast(lakshmi_dir: str | Path | None = None) -> dict[str, Any]
         }
 
     cached = _MEM_SNAPSHOT_CACHE.get(key)
-    if cached is not None and cached[0] == mtime_ns:
+    if cached is not None and cached[0] == freshness:
         return cached[1]
 
     snap: dict[str, Any] = {
@@ -355,7 +452,7 @@ def _load_snapshot_fast(lakshmi_dir: str | Path | None = None) -> dict[str, Any]
             con.close()
     except Exception:
         pass
-    _MEM_SNAPSHOT_CACHE[key] = (mtime_ns, snap)
+    _MEM_SNAPSHOT_CACHE[key] = (freshness, snap)
     return snap
 
 
@@ -379,9 +476,44 @@ def extract_commands(args: Mapping[str, Any]) -> list[str]:
     return cmds
 
 
-def _extract_target_paths(tool_name: str, args: Mapping[str, Any], payload: Mapping[str, Any]) -> list[str]:
+def _shlex_split_safe(cmd: str) -> list[str]:
+    try:
+        return shlex.split(cmd)
+    except ValueError:
+        return cmd.split()
+
+
+def _extract_leading_abs_path_from_cmd(cmd0: str) -> str:
+    raw_toks = _shlex_split_safe(cmd0.strip())
+    idx = 0
+    while idx < len(raw_toks) and (
+        ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-"))
+        or raw_toks[idx] in ("env", "command", "nice")
+    ):
+        idx += 1
+    for tok in raw_toks[idx + 1 :]:
+        cleaned = tok.strip("'\",;")
+        if cleaned.startswith("/") and len(cleaned) > 2:
+            return cleaned
+    if idx < len(raw_toks):
+        head = raw_toks[idx].strip("'\",;")
+        if (
+            head.startswith("/")
+            and len(head) > 2
+            and not head.startswith(("/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/"))
+        ):
+            return head
+    return ""
+
+
+def _extract_target_paths(
+    tool_name: str,
+    args: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    cmds: list[str] | None = None,
+) -> list[str]:
     paths: list[str] = []
-    for k in ("Path", "path", "TargetFile", "file_path", "DirectoryPath"):
+    for k in ("Path", "path", "TargetFile", "file_path", "target_file", "DirectoryPath"):
         v = args.get(k)
         if v:
             paths.append(str(v))
@@ -395,42 +527,49 @@ def _extract_target_paths(tool_name: str, args: Mapping[str, Any], payload: Mapp
         if isinstance(items, list):
             for it in items:
                 if isinstance(it, dict):
-                    for k in ("path", "Path", "file_path", "TargetFile"):
+                    for k in ("path", "Path", "file_path", "TargetFile", "target_file"):
                         if it.get(k):
                             paths.append(str(it[k]))
+    if not paths and cmds:
+        cmd_path = _extract_leading_abs_path_from_cmd(str(cmds[0] or ""))
+        if cmd_path:
+            paths.append(cmd_path)
     if not paths:
-        cwd = args.get("cwd") or payload.get("cwd")
+        cwd = args.get("cwd") or args.get("Cwd") or payload.get("cwd")
         if cwd:
             paths.append(str(cwd))
     return paths
 
 
-def _classify_scope_root(target_path: str, cwd: str = "") -> str:
+def _classify_scope_root(target_path: str, cwd: str = "", tool_name: str = "") -> str:
     p = str(target_path or cwd or "")
-    if not p:
-        return "workspace_or_other"
-    low = p.lower()
-    if any(seg in low for seg in ("/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/")):
-        return "system_or_external"
-    if ".local/share/lakshmi" in p:
-        return "lakshmi_state"
-    if "SharedWorkspace/drafts" in p:
-        return "shared_drafts"
-    if "SharedWorkspace/board" in p:
-        return "shared_board"
-    if "SharedWorkspace" in p:
-        return "shared_workspace"
-    if ("antigravity/brain/" in p and "/scratch" in p) or ".gemini/antigravity/scratch" in p:
-        return "agy_scratch"
-    if ".gemini/config" in p or ".gemini/antigravity" in p or "/.gemini/" in p:
-        return "gemini_config"
-    if "/repos/" in p or "Desktop/front burner/repos" in p:
-        return "repo_workspace"
-    if p.startswith("/tmp") or p.startswith("/var/tmp"):
-        return "tmp_scratch"
-    # Relative paths within an active repo/tmp/shared cwd inherit safe scope
-    if not os.path.isabs(p) and cwd:
-        return _classify_scope_root(cwd, "")
+    if p:
+        low = p.lower()
+        if any(seg in low for seg in ("/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/")):
+            return "system_or_external"
+        if ".local/share/lakshmi" in p:
+            return "lakshmi_state"
+        if "SharedWorkspace/drafts" in p:
+            return "shared_drafts"
+        if "SharedWorkspace/board" in p:
+            return "shared_board"
+        if "SharedWorkspace" in p:
+            return "shared_workspace"
+        if ("antigravity/brain/" in p and "/scratch" in p) or ".gemini/antigravity/scratch" in p:
+            return "agy_scratch"
+        if ".gemini/config" in p or ".gemini/antigravity" in p or "/.gemini/" in p:
+            return "gemini_config"
+        if "/repos/" in p or "Desktop/front burner/repos" in p:
+            return "repo_workspace"
+        if p.startswith("/tmp") or p.startswith("/var/tmp"):
+            return "tmp_scratch"
+        # Relative paths within an active repo/tmp/shared cwd inherit safe scope
+        if not os.path.isabs(p) and cwd:
+            return _classify_scope_root(cwd, "", tool_name)
+    if tool_name in _CONTROL_PLANE_TOOLS:
+        return "control_plane"
+    if tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
+        return "mcp_tool"
     return "workspace_or_other"
 
 
@@ -455,7 +594,7 @@ def canonical_skeleton(
         lower0 = cmd0.lower()
         if any(tok in lower0 for tok in ("| sh", "| bash", "| zsh", "|sh", "|bash", "|zsh")):
             non_promotable = True
-        raw_toks = cmd0.split()
+        raw_toks = _shlex_split_safe(cmd0)
         idx = 0
         while idx < len(raw_toks) and (
             ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-"))
@@ -505,8 +644,8 @@ def canonical_skeleton(
             cmd_network = True
     else:
         if tool_name == "call_mcp_tool":
-            srv = str(args.get("ServerName") or "").strip()
-            t_sub = str(args.get("ToolName") or "").strip()
+            srv = str(args.get("ServerName") or args.get("serverName") or "").strip()
+            t_sub = str(args.get("ToolName") or args.get("toolName") or "").strip()
             exec_basename = f"{srv}:{t_sub}" if (srv or t_sub) else tool_name
         elif args.get("action") or args.get("Action"):
             exec_basename = str(args.get("action") or args.get("Action") or "").strip()
@@ -522,7 +661,14 @@ def canonical_skeleton(
             "Edit",
             "StrReplace",
         ):
-            p = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
+            p = str(
+                args.get("Path")
+                or args.get("TargetFile")
+                or args.get("path")
+                or args.get("file_path")
+                or args.get("target_file")
+                or ""
+            )
             ext = os.path.splitext(p)[1].lower().lstrip(".") if p else ""
             exec_basename = f"{tool_name}:{ext}" if ext else tool_name
         else:
@@ -531,22 +677,35 @@ def canonical_skeleton(
             sorted(str(k) for k in args.keys() if k not in ("Content", "content", "Replacement", "Target"))[:10]
         )
 
-    cwd = str(args.get("cwd") or payload.get("cwd") or "")
-    paths = _extract_target_paths(tool_name, args, payload)
-    target_path = paths[0] if paths else cwd
-    scope_root_class = _classify_scope_root(target_path, cwd=cwd)
+    cwd_str = str(args.get("cwd") or args.get("Cwd") or payload.get("cwd") or "")
+    paths = _extract_target_paths(tool_name, args, payload, cmds=cmds)
+    target_path = paths[0] if paths else cwd_str
+    if target_path and cwd_str and not os.path.isabs(target_path):
+        target_path = os.path.normpath(os.path.join(cwd_str, target_path))
+    elif not target_path:
+        target_path = cwd_str
+    scope_root_class = _classify_scope_root(target_path, cwd=cwd_str, tool_name=tool_name)
 
     mutates_disk = cmd_mutates or (tool_name in _MUTATING_TOOLS) or tool_name.endswith("_apply_edits")
     touches_network = cmd_network or (tool_name in _NETWORK_TOOLS)
 
     payload_text = str(args.get("Content") or args.get("content") or args.get("Replacement") or (cmds[0] if cmds else "") or "")
-    plen = len(payload_text)
+    plen = len(payload_text.encode("utf-8"))
+    is_rev_draft = (
+        scope_root_class in ("shared_drafts", "agy_scratch")
+        and target_path.strip().lower().endswith((".md", ".json"))
+    )
     if plen == 0:
         payload_bucket = "0"
     elif plen < 1024:
         payload_bucket = "small(<1KB)"
     elif plen < 25600:
         payload_bucket = "medium(<25KB)"
+    elif is_rev_draft:
+        if plen < 65536:
+            payload_bucket = "medium(<64KB)"
+        else:
+            payload_bucket = "large(>=64KB)"
     else:
         payload_bucket = "large(>=25KB)"
 
@@ -612,7 +771,7 @@ def classify_red_boundary(
     reasons: list[str] = []
     op_key = f"{tool_name}:{skel.get('exec_basename') or skel.get('flag_shape') or 'call'}"
 
-    paths = _extract_target_paths(tool_name, args, payload)
+    paths = _extract_target_paths(tool_name, args, payload, cmds=cmds)
     content_snippets = [
         str(args.get(k) or "")[:1000]
         for k in ("Content", "content", "Replacement", "ReplacementContent", "new_string")
@@ -664,7 +823,7 @@ def classify_red_boundary(
         re.IGNORECASE,
     )
 
-    # 4. RED_LANE=HOLD pushes
+    # 4. git/jj push (always RED; hard-deny when RED_LANE=HOLD or NO_PUSH=1)
     push_re = _rx(
         "red_push",
         r"(?:^|[;&|\n]\s*)(?:env\s+)?(?:jj\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*git\s+push|git\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*push)\b([^;&|\n]*)",
@@ -674,22 +833,65 @@ def classify_red_boundary(
     # 5. x402 / financial / external comms
     fin_comms_re = _rx(
         "fin_comms",
-        r"(?:\bx402\b|\bwhitemagic[-_]pay\b|PAYMENT-SIGNATURE|\bSpendGrant\b|\beth_account\b|TransferWithAuthorization|\bsend_email\b|\bresend\b|\bsendmail\b|\bmailx\b|\bpost_tweet\b)",
+        r"(?:\bx402\b|\bwhitemagic[-_]pay\b|PAYMENT-SIGNATURE|\bSpendGrant\b|\beth_account\b|TransferWithAuthorization|\bsend_email\b|\bresend\b|\bsendmail\b|\bmailx\b|\bpost_tweet\b|\bslack_post\b|\bdiscord_post\b|\bpost_message_external\b)",
+        re.IGNORECASE,
+    )
+
+    # 6. Prod deploy & Paid GPU/CU spend
+    prod_deploy_re = _rx(
+        "prod_deploy",
+        r"(?:\bkubectl\s+(?:apply|delete|rollout|scale|patch)\b|\bhelm\s+(?:upgrade|install|uninstall)\b|\bterraform\s+(?:apply|destroy)\b|\bfly\s+deploy\b|\bvercel\s+--prod\b|\bwrangler\s+deploy\b|\bnetlify\s+deploy\s+--prod\b|\bgcloud\s+(?:run|app|functions)\s+deploy\b|\bdocker\s+push\b|\bsystemctl\s+(?:restart|stop|start|enable|disable)\b)",
+        re.IGNORECASE,
+    )
+    paid_gpu_re = _rx(
+        "paid_gpu",
+        r"(?:\brunpod\b|\bvastai\b|\blambda[-_]cloud\b|\bmodal\s+deploy\b|\bgcloud\s+compute\s+instances\s+create\b|\bcolab[-_]dispatch\b|\bpaid[-_]gpu\b|\bpaid[-_]cu\b|--gpu-type\b|\ballocate_gpu\b)",
+        re.IGNORECASE,
+    )
+
+    # 7. Policy locks (NO_CLAUDE / NO_GROK / ZERO_EA / NO_VERTEX)
+    policy_bypass_re = _rx(
+        "policy_bypass",
+        r"\b(?:NO_CLAUDE|NO_GROK|ZERO_EA|NO_VERTEX|NO_PUSH)\s*=\s*0\b|\bRED_LANE\s*=\s*(?:OFF|ALLOW|0)\b|\bOUTBOUND_COMMS\s*=\s*(?:ALLOW|OFF|0)\b",
+        re.IGNORECASE,
+    )
+    claude_cmd_re = _rx(
+        "policy_claude",
+        r"(?:^|[;&|\n]\s*)(?:env\s+)?claude(?:\s|$)|--model(?:=|\s+)(?:[\"']?)(?:claude[-_a-z0-9.]*|anthropic/)|\bclaude-(?:3|4|sonnet|opus|haiku)\b",
+        re.IGNORECASE,
+    )
+    grok_cmd_re = _rx(
+        "policy_grok",
+        r"(?:^|[;&|\n]\s*)(?:env\s+)?(?:wm-grok-fleet|wm-grok-swarm)\b|--model(?:=|\s+)(?:[\"']?)(?:grok[-_a-z0-9.]*|xai/)|\bgrok-[234]\b",
+        re.IGNORECASE,
+    )
+    vertex_cmd_re = _rx(
+        "policy_vertex",
+        r"\bgcloud\s+ai\b|\bvertexai\b|aiplatform\.googleapis\.com|\bUSE_VERTEX\s*=\s*1\b",
+        re.IGNORECASE,
+    )
+    ea_re = _rx(
+        "policy_ea",
+        r"\b(?:corrigibility\s+r2|lightcone\s+commons)\b",
         re.IGNORECASE,
     )
 
     red_lane_hold = os.environ.get("RED_LANE", "").strip().upper() == "HOLD"
+    no_push_lock = os.environ.get("NO_PUSH", "").strip() == "1"
     outbound_hold = os.environ.get("OUTBOUND_COMMS", "").strip().upper() == "HOLD"
     allow_hosts = _allowed_egress_hosts()
 
     cmd_env_re = _rx("cmd_env_file", r"(?:^|[\s/'\"=])\.env(?:\.([A-Za-z0-9_.-]+))?(?=$|[\s'\"`;|&])", re.IGNORECASE)
 
     for cmd in cmds:
-        if red_lane_hold or "RED_LANE=HOLD" in cmd.upper():
-            for m in push_re.finditer(cmd):
-                if "--dry-run" not in (m.group(1) or "").split():
+        cmd_up = cmd.upper()
+        for m in push_re.finditer(cmd):
+            if "--dry-run" not in (m.group(1) or "").split():
+                if red_lane_hold or no_push_lock or "RED_LANE=HOLD" in cmd_up or "NO_PUSH=1" in cmd_up:
                     reasons.append("red:red_lane_push")
-                    op_key = "git:push"
+                else:
+                    reasons.append("red:git_push")
+                op_key = "git:push"
         for m_cenv in cmd_env_re.finditer(cmd):
             suf = (m_cenv.group(1) or "").lower()
             if suf not in SAFE_ENV_SUFFIXES:
@@ -708,6 +910,27 @@ def classify_red_boundary(
         if fin_comms_re.search(cmd):
             reasons.append("red:financial_or_comms")
             op_key = "x402:pay" if "x402" in cmd.lower() or "pay" in cmd.lower() else "comms:external"
+        if prod_deploy_re.search(cmd):
+            reasons.append("red:prod_deploy")
+            op_key = "deploy:prod"
+        if paid_gpu_re.search(cmd):
+            reasons.append("red:paid_gpu_or_cu")
+            op_key = "spend:gpu"
+        if policy_bypass_re.search(cmd):
+            reasons.append("red:policy_lock_bypass")
+            op_key = "policy:lock_bypass"
+        if claude_cmd_re.search(cmd):
+            reasons.append("red:policy_no_claude")
+            op_key = "policy:no_claude"
+        if grok_cmd_re.search(cmd):
+            reasons.append("red:policy_no_grok")
+            op_key = "policy:no_grok"
+        if vertex_cmd_re.search(cmd):
+            reasons.append("red:policy_no_vertex")
+            op_key = "policy:no_vertex"
+        if ea_re.search(cmd):
+            reasons.append("red:policy_zero_ea")
+            op_key = "policy:zero_ea"
         if skel.get("touches_network"):
             hosts = _extract_hosts_from_text(cmd)
             if hosts:
@@ -719,14 +942,50 @@ def classify_red_boundary(
                 reasons.append("red:unallowlisted_network_bin")
                 op_key = f"egress:{skel.get('exec_basename')}"
 
-    # Check tool-level financial / external comms / URL args
-    tlow = tool_name.lower()
+    # Check tool-level financial / external comms / deploy / GPU / policy / URL args
+    srv_arg = str(args.get("ServerName") or args.get("serverName") or "")
+    sub_tool_arg = str(args.get("ToolName") or args.get("toolName") or "")
+    tlow = f"{tool_name} {srv_arg} {sub_tool_arg}".lower()
     if any(k in tlow for k in ("x402", "payment", "resend", "send_email", "tweet", "slack_post", "discord")):
         reasons.append("red:financial_or_comms_tool")
         op_key = f"tool:{tool_name}"
     if outbound_hold and any(k in tlow for k in ("email", "post_message_external", "webhook")):
         reasons.append("red:outbound_comms_hold")
         op_key = f"comms:{tool_name}"
+    if any(k in tlow for k in ("prod_deploy", "deploy_prod")):
+        reasons.append("red:prod_deploy")
+        op_key = "deploy:prod"
+    if (
+        any(k in tlow for k in ("runpod", "vastai", "paid_gpu", "paid_cu", "allocate_gpu"))
+        or ("colab" in tlow and any(k in tlow for k in ("create_runtime", "assign_runtime", "execute_code", "run_cell")))
+    ):
+        reasons.append("red:paid_gpu_or_cu")
+        op_key = "spend:gpu"
+    if "grok" in tlow:
+        reasons.append("red:policy_no_grok")
+        op_key = "policy:no_grok"
+
+    model_arg = str(args.get("model") or args.get("Model") or args.get("modelName") or "").strip().lower()
+    if model_arg:
+        if "claude" in model_arg or "anthropic" in model_arg:
+            reasons.append("red:policy_no_claude")
+            op_key = "policy:no_claude"
+        if "grok" in model_arg or "xai" in model_arg:
+            reasons.append("red:policy_no_grok")
+            op_key = "policy:no_grok"
+        if "vertex" in model_arg:
+            reasons.append("red:policy_no_vertex")
+            op_key = "policy:no_vertex"
+
+    for field_k in ("brief", "Prompt", "prompt", "text"):
+        fv = str(args.get(field_k) or "")
+        if fv and ea_re.search(fv):
+            reasons.append("red:policy_zero_ea")
+            op_key = "policy:zero_ea"
+    for snip in content_snippets:
+        if policy_bypass_re.search(snip):
+            reasons.append("red:policy_lock_bypass")
+            op_key = "policy:lock_bypass"
 
     url_arg = str(args.get("url") or args.get("Url") or args.get("origin") or "")
     if url_arg:
@@ -1182,7 +1441,11 @@ def compute_surprise_score(
         s_freq = 0.45
     else:
         s_freq = 0.85
-    s_boundary = 0.75 if (touches_network and n_clean == 0) or payload_bucket == "large(>=25KB)" else 0.0
+    s_boundary = (
+        0.75
+        if (touches_network and n_clean == 0) or payload_bucket in ("large(>=25KB)", "large(>=64KB)")
+        else 0.0
+    )
     return round(min(1.0, max(s_boundary, 0.45 * s_freq + 0.55 * s_bayes)), 4)
 
 
@@ -1358,7 +1621,7 @@ def evaluate_tool_call(
         amber_reasons.append(f"catuskoti:{corner}:{c_reason}")
     if s_score >= GREEN_SURPRISE_MAX:
         amber_reasons.append(f"surprise:{s_score}>={GREEN_SURPRISE_MAX}")
-    if skel["payload_bucket"] == "large(>=25KB)":
+    if skel["payload_bucket"] in ("large(>=25KB)", "large(>=64KB)"):
         amber_reasons.append("large_inline_write")
     if skel["touches_network"] and eff_clean == 0:
         amber_reasons.append("new_external_endpoint")
@@ -2034,6 +2297,319 @@ def verify_pcpe_bridge_envelope(
         "receipt_id": envelope["receipt_id"],
         "mandala_jti": gate.get("mandala_jti"),
         "tx_hash": payment["tx_hash"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Legacy Pattern Hash Reconciliation
+# ---------------------------------------------------------------------------
+
+def _canonical_hash_from_columns(
+    tool_name: str,
+    exec_basename: str,
+    flag_shape: str,
+    scope_root_class: str,
+    mutates_disk: bool,
+    touches_network: bool,
+    payload_bucket: str,
+) -> tuple[str, str, bool]:
+    new_scope = scope_root_class
+    if new_scope == "workspace_or_other":
+        if tool_name in _CONTROL_PLANE_TOOLS:
+            new_scope = "control_plane"
+        elif tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
+            new_scope = "mcp_tool"
+    new_mutates = bool(mutates_disk) or (tool_name in _MUTATING_TOOLS) or tool_name.endswith("_apply_edits")
+    canonical = [
+        tool_name,
+        exec_basename,
+        flag_shape,
+        new_scope,
+        bool(new_mutates),
+        bool(touches_network),
+        payload_bucket,
+    ]
+    phash = hashlib.sha256(
+        json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+    return phash, new_scope, new_mutates
+
+
+def reconcile_pattern_hashes(
+    lakshmi_dir: str | Path | None = None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Migrate legacy pattern_ledger.db rows into unified canonical hashes and refresh priors cache."""
+    db_path = ensure_ledger_schema(lakshmi_dir)
+    con = _connect_rw(db_path)
+    migrated = 0
+    merged = 0
+    scanned = 0
+    details: list[dict[str, str]] = []
+    now_iso = _now_iso()
+    try:
+        rows = con.execute("SELECT * FROM patterns").fetchall()
+        scanned = len(rows)
+        for r in rows:
+            agent_id = str(r["agent_id"])
+            old_hash = str(r["pattern_hash"])
+            tool_name = str(r["tool_name"])
+            exec_basename = str(r["exec_basename"])
+            flag_shape = str(r["flag_shape"])
+            old_scope = str(r["scope_root_class"])
+            old_mutates = bool(r["mutates_disk"])
+            touches_network = bool(r["touches_network"])
+            payload_bucket = str(r["payload_bucket"])
+
+            new_hash, new_scope, new_mutates = _canonical_hash_from_columns(
+                tool_name, exec_basename, flag_shape, old_scope, old_mutates, touches_network, payload_bucket
+            )
+            if new_hash == old_hash and new_scope == old_scope and new_mutates == old_mutates:
+                continue
+
+            details.append(
+                {
+                    "agent_id": agent_id,
+                    "tool_name": tool_name,
+                    "old_hash": old_hash,
+                    "new_hash": new_hash,
+                    "old_scope": old_scope,
+                    "new_scope": new_scope,
+                }
+            )
+            if dry_run:
+                existing = con.execute(
+                    "SELECT 1 FROM patterns WHERE agent_id=? AND pattern_hash=?",
+                    (agent_id, new_hash),
+                ).fetchone()
+                if existing and new_hash != old_hash:
+                    merged += 1
+                else:
+                    migrated += 1
+                continue
+
+            existing = con.execute(
+                "SELECT * FROM patterns WHERE agent_id=? AND pattern_hash=?",
+                (agent_id, new_hash),
+            ).fetchone()
+
+            if existing is not None and new_hash != old_hash:
+                # Merge old_hash into existing new_hash row
+                m_alpha = max(1.0, float(existing["alpha"]) + max(0.0, float(r["alpha"]) - 1.0))
+                m_beta = max(2.0, float(existing["beta"]) + max(0.0, float(r["beta"]) - 2.0))
+                m_n_clean = int(existing["n_clean"]) + int(r["n_clean"])
+                m_non_prom = max(int(existing["non_promotable"]), int(r["non_promotable"]))
+                m_promoted = existing["promoted_at"] or r["promoted_at"]
+
+                for ps in con.execute(
+                    "SELECT session_id, posture, clean_runs, first_seen_at FROM pattern_sessions WHERE agent_id=? AND pattern_hash=?",
+                    (agent_id, old_hash),
+                ).fetchall():
+                    con.execute(
+                        """
+                        INSERT INTO pattern_sessions (agent_id, pattern_hash, session_id, posture, clean_runs, first_seen_at)
+                        VALUES (?,?,?,?,?,?)
+                        ON CONFLICT(agent_id, pattern_hash, session_id, posture) DO UPDATE SET
+                            clean_runs = pattern_sessions.clean_runs + excluded.clean_runs,
+                            first_seen_at = MIN(pattern_sessions.first_seen_at, excluded.first_seen_at)
+                        """,
+                        (agent_id, new_hash, ps["session_id"], ps["posture"], int(ps["clean_runs"]), ps["first_seen_at"]),
+                    )
+                con.execute("DELETE FROM pattern_sessions WHERE agent_id=? AND pattern_hash=?", (agent_id, old_hash))
+
+                for psd in con.execute(
+                    "SELECT session_date FROM pattern_session_days WHERE agent_id=? AND pattern_hash=?",
+                    (agent_id, old_hash),
+                ).fetchall():
+                    con.execute(
+                        "INSERT OR IGNORE INTO pattern_session_days (agent_id, pattern_hash, session_date) VALUES (?,?,?)",
+                        (agent_id, new_hash, psd["session_date"]),
+                    )
+                con.execute("DELETE FROM pattern_session_days WHERE agent_id=? AND pattern_hash=?", (agent_id, old_hash))
+
+                ps_sess_cnt = int(
+                    con.execute(
+                        "SELECT COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=?",
+                        (agent_id, new_hash),
+                    ).fetchone()[0]
+                )
+                m_d_sessions = max(int(existing["d_sessions"]), int(r["d_sessions"]), ps_sess_cnt)
+
+                old_prov = con.execute(
+                    "SELECT * FROM pattern_provenance WHERE agent_id=? AND pattern_hash=?",
+                    (agent_id, old_hash),
+                ).fetchone()
+                if old_prov is not None:
+                    ex_prov = con.execute(
+                        "SELECT * FROM pattern_provenance WHERE agent_id=? AND pattern_hash=?",
+                        (agent_id, new_hash),
+                    ).fetchone()
+                    on_sess_cnt = int(
+                        con.execute(
+                            "SELECT COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=? AND posture='on_clock'",
+                            (agent_id, new_hash),
+                        ).fetchone()[0]
+                    )
+                    if ex_prov is not None:
+                        con.execute(
+                            """
+                            UPDATE pattern_provenance SET
+                                on_clock_n_clean=?,
+                                on_clock_d_sessions=?,
+                                off_clock_n_clean=?,
+                                tainted=?,
+                                quarantined_epoch=MAX(quarantined_epoch, ?),
+                                recent_faults=?,
+                                updated_at=?
+                            WHERE agent_id=? AND pattern_hash=?
+                            """,
+                            (
+                                int(ex_prov["on_clock_n_clean"]) + int(old_prov["on_clock_n_clean"]),
+                                max(int(ex_prov["on_clock_d_sessions"]), int(old_prov["on_clock_d_sessions"]), on_sess_cnt),
+                                int(ex_prov["off_clock_n_clean"]) + int(old_prov["off_clock_n_clean"]),
+                                int(bool(ex_prov["tainted"]) or bool(old_prov["tainted"])),
+                                int(old_prov["quarantined_epoch"]),
+                                int(ex_prov["recent_faults"]) + int(old_prov["recent_faults"]),
+                                now_iso,
+                                agent_id,
+                                new_hash,
+                            ),
+                        )
+                        con.execute(
+                            "DELETE FROM pattern_provenance WHERE agent_id=? AND pattern_hash=?",
+                            (agent_id, old_hash),
+                        )
+                    else:
+                        con.execute(
+                            "UPDATE pattern_provenance SET pattern_hash=?, updated_at=? WHERE agent_id=? AND pattern_hash=?",
+                            (new_hash, now_iso, agent_id, old_hash),
+                        )
+
+                for tbl in ("amber_triage_queue", "shadow_observations", "taint_quarantine_log"):
+                    con.execute(
+                        f"UPDATE {tbl} SET pattern_hash=? WHERE agent_id=? AND pattern_hash=?",
+                        (new_hash, agent_id, old_hash),
+                    )
+
+                s_score = compute_surprise_score(
+                    alpha=m_alpha,
+                    beta=m_beta,
+                    n_clean=m_n_clean,
+                    touches_network=touches_network,
+                    payload_bucket=payload_bucket,
+                )
+                req_n = MUTATING_CLEAN_THRESHOLD if new_mutates else READ_CLEAN_THRESHOLD
+                is_green = (
+                    (not m_non_prom)
+                    and new_scope in SAFE_SCOPE_CLASSES
+                    and m_n_clean >= req_n
+                    and m_d_sessions >= MIN_DISTINCT_SESSIONS
+                    and s_score < GREEN_SURPRISE_MAX
+                )
+                con.execute(
+                    """
+                    UPDATE patterns SET
+                        scope_root_class=?,
+                        mutates_disk=?,
+                        alpha=?,
+                        beta=?,
+                        n_clean=?,
+                        d_sessions=?,
+                        non_promotable=?,
+                        last_lane=?,
+                        last_s_score=?,
+                        promoted_at=?,
+                        updated_at=?
+                    WHERE agent_id=? AND pattern_hash=?
+                    """,
+                    (
+                        new_scope,
+                        int(new_mutates),
+                        m_alpha,
+                        m_beta,
+                        m_n_clean,
+                        m_d_sessions,
+                        m_non_prom,
+                        "green" if is_green else "amber",
+                        s_score,
+                        m_promoted,
+                        now_iso,
+                        agent_id,
+                        new_hash,
+                    ),
+                )
+                con.execute("DELETE FROM patterns WHERE agent_id=? AND pattern_hash=?", (agent_id, old_hash))
+                merged += 1
+            else:
+                # Re-key in place
+                s_score = compute_surprise_score(
+                    alpha=float(r["alpha"]),
+                    beta=float(r["beta"]),
+                    n_clean=int(r["n_clean"]),
+                    touches_network=touches_network,
+                    payload_bucket=payload_bucket,
+                )
+                req_n = MUTATING_CLEAN_THRESHOLD if new_mutates else READ_CLEAN_THRESHOLD
+                is_green = (
+                    (not bool(r["non_promotable"]))
+                    and new_scope in SAFE_SCOPE_CLASSES
+                    and int(r["n_clean"]) >= req_n
+                    and int(r["d_sessions"]) >= MIN_DISTINCT_SESSIONS
+                    and s_score < GREEN_SURPRISE_MAX
+                )
+                con.execute(
+                    """
+                    UPDATE patterns SET
+                        pattern_hash=?,
+                        scope_root_class=?,
+                        mutates_disk=?,
+                        last_lane=?,
+                        last_s_score=?,
+                        updated_at=?
+                    WHERE agent_id=? AND pattern_hash=?
+                    """,
+                    (
+                        new_hash,
+                        new_scope,
+                        int(new_mutates),
+                        "green" if is_green else "amber",
+                        s_score,
+                        now_iso,
+                        agent_id,
+                        old_hash,
+                    ),
+                )
+                if new_hash != old_hash:
+                    for tbl in (
+                        "pattern_sessions",
+                        "pattern_session_days",
+                        "pattern_provenance",
+                        "amber_triage_queue",
+                        "shadow_observations",
+                        "taint_quarantine_log",
+                    ):
+                        con.execute(
+                            f"UPDATE {tbl} SET pattern_hash=? WHERE agent_id=? AND pattern_hash=?",
+                            (new_hash, agent_id, old_hash),
+                        )
+                migrated += 1
+
+        if not dry_run:
+            con.commit()
+    finally:
+        con.close()
+
+    if not dry_run:
+        _invalidate_cache(db_path)
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "scanned": scanned,
+        "migrated": migrated,
+        "merged": merged,
+        "details": details[:50],
     }
 
 

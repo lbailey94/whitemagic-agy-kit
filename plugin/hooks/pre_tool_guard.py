@@ -236,10 +236,10 @@ def _kekkai_receipt_path() -> str:
 
 
 def _is_kekkai_test_fixture(payload_txt: str, ioc: str) -> bool:
-    if os.environ.get("WM_TEST_MODE") == "1":
+    if os.environ.get("WM_TEST_MODE") == "1" or bool(os.environ.get("PYTEST_CURRENT_TEST", "").strip()):
         return True
     combined = f"{payload_txt or ''}\n{ioc or ''}"
-    return "evil-c2.example.org" in combined
+    return "evil-c2.example.org" in combined or "101.13.4.119" in combined
 
 
 def _is_live_kekkai_receipt_path(rp: str) -> bool:
@@ -2758,6 +2758,9 @@ def handle_schedule(args, payload):
     # Legitimate standing user automations (IsDaemon=true cron jobs) are never polling loops.
     if is_daemon and cron_expr:
         return {"decision": "allow"}
+    timer_cond = str(args.get("TimerCondition") or "").strip()
+    if timer_cond and timer_cond.lower() != "never" and not cron_expr and 0 < dur_secs < 120:
+        return {"decision": "allow"}
 
     conv_id = str(payload.get("conversationId") or payload.get("session_id") or "")
     step_idx = int(payload.get("stepIdx") or 0)
@@ -2999,7 +3002,7 @@ def _collect_mutation_paths(tool_name, args):
 
 
 def _is_reversible_draft_path(raw_path: str) -> bool:
-    """Return True for .md/.json drafts under SharedWorkspace/drafts/ or antigravity/brain/*/scratch/."""
+    """Return True for .md/.json drafts under SharedWorkspace/drafts/, antigravity/brain/*/scratch/, or .gemini/antigravity/scratch/."""
     import re
 
     norm = str(raw_path or "").replace("\\", "/").strip()
@@ -3009,6 +3012,8 @@ def _is_reversible_draft_path(raw_path: str) -> bool:
     if not (low.endswith(".md") or low.endswith(".json")):
         return False
     if "/sharedworkspace/drafts/" in low or low.startswith("sharedworkspace/drafts/"):
+        return True
+    if "/.gemini/antigravity/scratch/" in low or low.startswith(".gemini/antigravity/scratch/"):
         return True
     return bool(re.search(r"(?:^|/)antigravity/brain/[^/]+/scratch/", low))
 
@@ -4833,18 +4838,34 @@ def _xp_lakshmi_dir() -> str:
 
 def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list[str]) -> dict:
     """Build deterministic canonical skeleton + anti-rubber-stamp tag (<0.2ms, zero I/O)."""
+    try:
+        hooks_dir = os.path.dirname(os.path.abspath(__file__))
+        if hooks_dir not in sys.path:
+            sys.path.insert(0, hooks_dir)
+        import lane_promoter
+        return lane_promoter.canonical_skeleton(tool_name, args, payload, cmds)
+    except Exception:
+        pass
+
+    import shlex
     exec_basename = ""
     flag_shape = ""
     non_promotable = False
     cmd_mutates = False
     cmd_network = False
 
+    def _split_cmd(c: str) -> list[str]:
+        try:
+            return shlex.split(c)
+        except ValueError:
+            return c.split()
+
     if cmds:
         cmd0 = str(cmds[0] or "").strip()
         lower0 = cmd0.lower()
-        if "| sh" in lower0 or "| bash" in lower0 or "| zsh" in lower0 or "|sh" in lower0 or "|bash" in lower0:
+        if any(tok in lower0 for tok in ("| sh", "| bash", "| zsh", "|sh", "|bash", "|zsh")):
             non_promotable = True
-        raw_toks = cmd0.split()
+        raw_toks = _split_cmd(cmd0)
         idx = 0
         while idx < len(raw_toks) and ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-") or raw_toks[idx] in ("env", "command", "nice")):
             idx += 1
@@ -4881,7 +4902,7 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
         elif exec_basename == "git" and subcmd in ("commit", "checkout", "switch", "merge", "rebase", "cherry-pick", "worktree", "reset", "add"):
             cmd_mutates = True
 
-        if exec_basename in ("curl", "wget", "ssh", "scp", "rsync", "gh", "nc", "ncat"):
+        if exec_basename in ("curl", "wget", "ssh", "scp", "rsync", "gh", "nc", "ncat", "socat", "telnet", "ftp"):
             cmd_network = True
         elif exec_basename == "git" and subcmd in ("push", "pull", "fetch", "clone"):
             cmd_network = True
@@ -4889,8 +4910,8 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
             cmd_network = True
     else:
         if tool_name == "call_mcp_tool":
-            srv = str(args.get("ServerName") or "").strip()
-            t_sub = str(args.get("ToolName") or "").strip()
+            srv = str(args.get("ServerName") or args.get("serverName") or "").strip()
+            t_sub = str(args.get("ToolName") or args.get("toolName") or "").strip()
             exec_basename = f"{srv}:{t_sub}" if (srv or t_sub) else tool_name
         elif args.get("action") or args.get("Action"):
             exec_basename = str(args.get("action") or args.get("Action") or "").strip()
@@ -4906,7 +4927,14 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
             "Edit",
             "StrReplace",
         ):
-            p = str(args.get("Path") or args.get("TargetFile") or args.get("path") or args.get("file_path") or "")
+            p = str(
+                args.get("Path")
+                or args.get("TargetFile")
+                or args.get("path")
+                or args.get("file_path")
+                or args.get("target_file")
+                or ""
+            )
             ext = os.path.splitext(p)[1].lower().lstrip(".") if p else ""
             exec_basename = f"{tool_name}:{ext}" if ext else tool_name
         else:
@@ -4916,75 +4944,111 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
     cwd_str = str(args.get("cwd") or args.get("Cwd") or payload.get("cwd") or "")
     target_path = str(
         args.get("Path")
-        or args.get("TargetFile")
-        or args.get("DirectoryPath")
         or args.get("path")
+        or args.get("TargetFile")
         or args.get("file_path")
+        or args.get("target_file")
+        or args.get("DirectoryPath")
         or ""
     )
     if not target_path:
-        raw_edits = args.get("edits")
-        if isinstance(raw_edits, str) and raw_edits.strip().startswith("["):
-            try:
-                raw_edits = json.loads(raw_edits)
-            except Exception:
-                raw_edits = []
-        if isinstance(raw_edits, list) and raw_edits:
-            first_ed = raw_edits[0]
-            if isinstance(first_ed, dict):
-                target_path = str(first_ed.get("path") or first_ed.get("Path") or "")
-    if not target_path and cmds:
-        for tok in cmds[0].split():
-            if tok.startswith("/") and len(tok) > 2:
-                target_path = tok.strip("'\",;")
+        for list_key in ("edits", "ReplacementChunks"):
+            raw_edits = args.get(list_key)
+            if isinstance(raw_edits, str) and raw_edits.strip().startswith("["):
+                try:
+                    raw_edits = json.loads(raw_edits)
+                except Exception:
+                    raw_edits = []
+            if isinstance(raw_edits, list) and raw_edits:
+                for first_ed in raw_edits:
+                    if isinstance(first_ed, dict):
+                        target_path = str(
+                            first_ed.get("path")
+                            or first_ed.get("Path")
+                            or first_ed.get("file_path")
+                            or first_ed.get("TargetFile")
+                            or first_ed.get("target_file")
+                            or ""
+                        )
+                        if target_path:
+                            break
+            if target_path:
                 break
+    if not target_path and cmds:
+        c_toks = _split_cmd(str(cmds[0] or "").strip())
+        c_idx = 0
+        while c_idx < len(c_toks) and ("=" in c_toks[c_idx] and not c_toks[c_idx].startswith("-") or c_toks[c_idx] in ("env", "command", "nice")):
+            c_idx += 1
+        for tok in c_toks[c_idx + 1 :]:
+            cleaned = tok.strip("'\",;")
+            if cleaned.startswith("/") and len(cleaned) > 2:
+                target_path = cleaned
+                break
+        if not target_path and c_idx < len(c_toks):
+            head = c_toks[c_idx].strip("'\",;")
+            if head.startswith("/") and len(head) > 2 and not head.startswith(("/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/")):
+                target_path = head
     if target_path and cwd_str and not os.path.isabs(target_path):
         target_path = os.path.normpath(os.path.join(cwd_str, target_path))
     elif not target_path:
         target_path = cwd_str
 
-    low_tp = target_path.lower()
-    if any(seg in low_tp for seg in ("/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/")):
-        scope_root_class = "system_or_external"
-    elif ".local/share/lakshmi" in target_path:
-        scope_root_class = "lakshmi_state"
-    elif "SharedWorkspace/drafts" in target_path:
-        scope_root_class = "shared_drafts"
-    elif "SharedWorkspace/board" in target_path:
-        scope_root_class = "shared_board"
-    elif "SharedWorkspace" in target_path:
-        scope_root_class = "shared_workspace"
-    elif ("antigravity/brain/" in target_path and "/scratch" in target_path) or ".gemini/antigravity/scratch" in target_path:
-        scope_root_class = "agy_scratch"
-    elif ".gemini/config" in target_path or ".gemini/antigravity" in target_path or "/.gemini/" in target_path:
-        scope_root_class = "gemini_config"
-    elif "/repos/" in target_path or "Desktop/front burner/repos" in target_path:
-        scope_root_class = "repo_workspace"
-    elif target_path.startswith("/tmp") or target_path.startswith("/var/tmp"):
-        scope_root_class = "tmp_scratch"
-    elif tool_name in (
-        "swarm",
-        "invoke_subagent",
-        "send_message",
-        "schedule",
-        "manage_task",
-        "manage_subagents",
-        "update_focus",
-        "update_steps",
-        "ask_question",
-    ):
-        scope_root_class = "control_plane"
-    elif tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
-        scope_root_class = "mcp_tool"
-    else:
-        scope_root_class = "workspace_or_other"
+    def _classify_fb(p: str, c: str) -> str:
+        if p:
+            low_tp = p.lower()
+            if any(seg in low_tp for seg in ("/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/")):
+                return "system_or_external"
+            if ".local/share/lakshmi" in p:
+                return "lakshmi_state"
+            if "SharedWorkspace/drafts" in p:
+                return "shared_drafts"
+            if "SharedWorkspace/board" in p:
+                return "shared_board"
+            if "SharedWorkspace" in p:
+                return "shared_workspace"
+            if ("antigravity/brain/" in p and "/scratch" in p) or ".gemini/antigravity/scratch" in p:
+                return "agy_scratch"
+            if ".gemini/config" in p or ".gemini/antigravity" in p or "/.gemini/" in p:
+                return "gemini_config"
+            if "/repos/" in p or "Desktop/front burner/repos" in p:
+                return "repo_workspace"
+            if p.startswith("/tmp") or p.startswith("/var/tmp"):
+                return "tmp_scratch"
+            if not os.path.isabs(p) and c:
+                return _classify_fb(c, "")
+        if tool_name in (
+            "swarm",
+            "invoke_subagent",
+            "send_message",
+            "schedule",
+            "manage_task",
+            "manage_subagents",
+            "update_focus",
+            "update_steps",
+            "ask_question",
+        ):
+            return "control_plane"
+        if tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
+            return "mcp_tool"
+        return "workspace_or_other"
 
-    mutates_disk = cmd_mutates or tool_name in (
-        "write_file",
-        "edit_file",
-        "multi_replace_file_content",
-        "replace_file_content",
-        "mcp_whitemagic-agy-kit_fast_apply_edits",
+    scope_root_class = _classify_fb(target_path, cwd_str)
+
+    mutates_disk = (
+        cmd_mutates
+        or tool_name in (
+            "write_file",
+            "edit_file",
+            "write_to_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "Write",
+            "Edit",
+            "StrReplace",
+            "mcp_whitemagic-agy-kit_fast_apply_edits",
+            "mcp_agy-fast_fast_apply_edits",
+        )
+        or tool_name.endswith("_apply_edits")
     )
     touches_network = cmd_network or tool_name in (
         "search_web",
@@ -4994,14 +5058,23 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
         "mcp_firecrawl_firecrawl_crawl",
     )
 
-    payload_text = str(args.get("Content") or args.get("Replacement") or (cmds[0] if cmds else "") or "")
-    plen = len(payload_text)
+    payload_text = str(args.get("Content") or args.get("content") or args.get("Replacement") or (cmds[0] if cmds else "") or "")
+    plen = len(payload_text.encode("utf-8"))
+    is_rev_draft = (
+        scope_root_class in ("shared_drafts", "agy_scratch")
+        and target_path.strip().lower().endswith((".md", ".json"))
+    )
     if plen == 0:
         payload_bucket = "0"
     elif plen < 1024:
         payload_bucket = "small(<1KB)"
     elif plen < 25600:
         payload_bucket = "medium(<25KB)"
+    elif is_rev_draft:
+        if plen < 65536:
+            payload_bucket = "medium(<64KB)"
+        else:
+            payload_bucket = "large(>=64KB)"
     else:
         payload_bucket = "large(>=25KB)"
 
@@ -5028,31 +5101,50 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
         "touches_network": bool(touches_network),
         "payload_bucket": payload_bucket,
         "non_promotable": bool(non_promotable),
+        "target_path": target_path,
         "preview": (cmds[0] if cmds else target_path)[:160],
     }
 
 
 def _load_xp_pattern_priors(lakshmi_dir: str, pat_db: str) -> dict:
-    """Load Beta-Binomial priors with an mtime-validated JSON cache (<0.2ms steady-state)."""
+    """Load Beta-Binomial priors with a WAL-aware freshness-validated JSON cache (<0.2ms steady-state)."""
     cache_path = os.path.join(lakshmi_dir, "pattern_priors_cache.json")
+    sig_path = os.path.join(lakshmi_dir, ".pattern_priors_cache.sig")
     try:
         db_st = os.stat(pat_db)
+        fresh_mtime_ns = db_st.st_mtime_ns
+        wal_size = 0
+        try:
+            w_st = os.stat(f"{pat_db}-wal")
+            if w_st.st_mtime_ns > fresh_mtime_ns:
+                fresh_mtime_ns = w_st.st_mtime_ns
+            wal_size = int(w_st.st_size)
+        except OSError:
+            pass
     except OSError:
         return {}
+    expected_sig = f"{fresh_mtime_ns}:{wal_size}"
     try:
         c_st = os.stat(cache_path)
-        if c_st.st_mtime_ns >= db_st.st_mtime_ns:
-            with open(cache_path, "r", encoding="utf-8") as cf:
-                data = json.load(cf)
-            if isinstance(data, dict):
-                return data
+        if c_st.st_mtime_ns >= fresh_mtime_ns:
+            sig_ok = True
+            if os.path.isfile(sig_path):
+                with open(sig_path, "r", encoding="utf-8") as sfh:
+                    sig_ok = sfh.read().strip() == expected_sig
+            elif wal_size > 0:
+                sig_ok = False
+            if sig_ok:
+                with open(cache_path, "r", encoding="utf-8") as cf:
+                    data = json.load(cf)
+                if isinstance(data, dict):
+                    return data
     except Exception:
         pass
 
     import sqlite3
     priors: dict = {}
     try:
-        con = sqlite3.connect(f"file:{pat_db}?mode=ro", uri=True, timeout=0.02)
+        con = sqlite3.connect(f"file:{pat_db}?mode=ro", uri=True, timeout=0.05)
         try:
             for agent_id, phash, alpha, beta, n_clean, d_sess, nprom in con.execute(
                 "SELECT agent_id, pattern_hash, alpha, beta, n_clean, d_sessions, non_promotable FROM patterns"
@@ -5066,10 +5158,29 @@ def _load_xp_pattern_priors(lakshmi_dir: str, pat_db: str) -> dict:
                 ]
         finally:
             con.close()
+        try:
+            db_st2 = os.stat(pat_db)
+            fm2 = db_st2.st_mtime_ns
+            ws2 = 0
+            try:
+                w2 = os.stat(f"{pat_db}-wal")
+                if w2.st_mtime_ns > fm2:
+                    fm2 = w2.st_mtime_ns
+                ws2 = int(w2.st_size)
+            except OSError:
+                pass
+            expected_sig = f"{fm2}:{ws2}"
+        except OSError:
+            pass
+        os.makedirs(lakshmi_dir, exist_ok=True)
         tmp_path = f"{cache_path}.tmp.{os.getpid()}"
         with open(tmp_path, "w", encoding="utf-8") as tf:
             json.dump(priors, tf, separators=(",", ":"))
         os.replace(tmp_path, cache_path)
+        tmp_sig = f"{sig_path}.tmp.{os.getpid()}"
+        with open(tmp_sig, "w", encoding="utf-8") as sf:
+            sf.write(expected_sig)
+        os.replace(tmp_sig, sig_path)
     except Exception:
         pass
     return priors
@@ -5104,13 +5215,31 @@ def _record_xp_shadow_observation(tool_name: str, args: dict, payload: dict, cmd
             db_non_promotable = bool(row[4])
 
         non_promotable = skel["non_promotable"] or db_non_promotable
-        total_ab = alpha + beta
-        p_fault = beta / total_ab
-        std_beta = math.sqrt((alpha * beta) / ((total_ab * total_ab) * (total_ab + 1.0)))
-        s_bayes = min(1.0, p_fault + 0.5 * std_beta)
-        s_freq = 0.05 if n_clean >= 100 else (0.15 if n_clean >= 10 else (0.45 if n_clean >= 1 else 0.85))
-        s_boundary = 0.75 if (skel["touches_network"] and n_clean == 0) or skel["payload_bucket"] == "large(>=25KB)" else 0.0
-        s_score = round(min(1.0, max(s_boundary, 0.45 * s_freq + 0.55 * s_bayes)), 4)
+        try:
+            hooks_dir = os.path.dirname(os.path.abspath(__file__))
+            if hooks_dir not in sys.path:
+                sys.path.insert(0, hooks_dir)
+            import lane_promoter
+            s_score = lane_promoter.compute_surprise_score(
+                alpha=alpha,
+                beta=beta,
+                n_clean=n_clean,
+                touches_network=bool(skel["touches_network"]),
+                payload_bucket=str(skel["payload_bucket"]),
+            )
+        except Exception:
+            total_ab = alpha + beta
+            p_fault = beta / total_ab
+            std_beta = math.sqrt((alpha * beta) / ((total_ab * total_ab) * (total_ab + 1.0)))
+            s_bayes = min(1.0, p_fault + 0.5 * std_beta)
+            s_freq = 0.05 if n_clean >= 100 else (0.15 if n_clean >= 5 else (0.45 if n_clean >= 1 else 0.85))
+            s_boundary = (
+                0.75
+                if (skel["touches_network"] and n_clean == 0)
+                or skel["payload_bucket"] in ("large(>=25KB)", "large(>=64KB)")
+                else 0.0
+            )
+            s_score = round(min(1.0, max(s_boundary, 0.45 * s_freq + 0.55 * s_bayes)), 4)
 
         req_clean = 5 if not skel["mutates_disk"] else 10
         if non_promotable or s_score >= 0.30 or n_clean < req_clean or d_sessions < 2:
