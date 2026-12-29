@@ -731,12 +731,13 @@ def _arm_cliff_shield(payload) -> None:
         elif _is_neon_model(cur_model) and cur_ctx >= NEON_WARN_TOK:
             tier = "neon_115k"
             msg = _neon_burst_message(cur_ctx, escalated=False)
-        elif regime in ("stressed", "critical"):
-            tier = f"rollover_{regime}"
+        elif cur_ctx >= 115_000 or regime in ("stressed", "critical"):
+            eff_regime = regime if regime in ("conserving", "stressed", "critical") else "conserving"
+            tier = f"rollover_{eff_regime}"
             san = _san_conv_id(conv_id)[:8] or "session"
             cwd = str(payload.get("cwd") or "")
             msg = (
-                f"[Lakshmi Rollover Nudge | {regime} {cur_ctx // 1000}k] "
+                f"[Lakshmi Rollover Nudge | {eff_regime} {cur_ctx // 1000}k] "
                 f"Run `wm-waterfall pour` + `wm-sangha-dispatch self-rollover --source {san} --workspace \"{cwd}\"` at next clean boundary."
             )
         if tier and msg and _cliff_shield_should_emit(conv_id, cur_ctx, "tool", tier=tier):
@@ -4939,7 +4940,27 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
             exec_basename = f"{tool_name}:{ext}" if ext else tool_name
         else:
             exec_basename = tool_name
-        flag_shape = ",".join(sorted(str(k) for k in args.keys() if k not in ("Content", "content", "Replacement", "Target"))[:10])
+        flag_shape = ",".join(
+            sorted(
+                str(k)
+                for k in args.keys()
+                if k
+                not in (
+                    "Content",
+                    "content",
+                    "Replacement",
+                    "Target",
+                    "toolSummary",
+                    "token_budget",
+                    "StartLine",
+                    "EndLine",
+                    "ByteOffset",
+                    "WaitMsBeforeAsync",
+                    "max_content_bytes",
+                    "limit",
+                )
+            )[:10]
+        )
 
     cwd_str = str(args.get("cwd") or args.get("Cwd") or payload.get("cwd") or "")
     target_path = str(
@@ -5190,6 +5211,13 @@ def _record_xp_shadow_observation(tool_name: str, args: dict, payload: dict, cmd
     """<3ms shadow-mode canonical skeleton + Beta-Binomial logger (never alters hard guards)."""
     if os.environ.get("WM_XP_SHADOW_OFF") == "1":
         return None
+    is_test_run = os.environ.get("WM_TEST_MODE") == "1" or bool(os.environ.get("PYTEST_CURRENT_TEST", "").strip())
+    if is_test_run and not (
+        os.environ.get("WM_XP_SHADOW_LOG", "").strip()
+        or os.environ.get("WM_LAKSHMI_DIR", "").strip()
+        or os.environ.get("WM_XP_PATTERN_DB", "").strip()
+    ):
+        return None
     try:
         import math
         import time
@@ -5242,7 +5270,23 @@ def _record_xp_shadow_observation(tool_name: str, args: dict, payload: dict, cmd
             s_score = round(min(1.0, max(s_boundary, 0.45 * s_freq + 0.55 * s_bayes)), 4)
 
         req_clean = 5 if not skel["mutates_disk"] else 10
-        if non_promotable or s_score >= 0.30 or n_clean < req_clean or d_sessions < 2:
+        scope_cls = str(skel.get("scope_root_class") or "")
+        mutates_unsafe_scope = bool(skel["mutates_disk"]) and scope_cls not in (
+            "repo_workspace",
+            "shared_workspace",
+            "shared_drafts",
+            "shared_board",
+            "agy_scratch",
+            "tmp_scratch",
+        )
+        if (
+            non_promotable
+            or s_score >= 0.30
+            or n_clean < req_clean
+            or d_sessions < 2
+            or scope_cls in ("system_or_external", "gemini_config")
+            or mutates_unsafe_scope
+        ):
             shadow_lane = "amber"
         else:
             shadow_lane = "green"

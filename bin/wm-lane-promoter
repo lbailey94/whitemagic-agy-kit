@@ -112,6 +112,11 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--dry-run", action="store_true")
     p_rec.add_argument("--json", action="store_true")
 
+    p_prune = sub.add_parser("prune-test-noise", help="Prune synthetic test rows from xp_shadow_observations.jsonl")
+    p_prune.add_argument("--dry-run", action="store_true")
+    p_prune.add_argument("--lakshmi-dir", dest="prune_lakshmi_dir", default=None)
+    p_prune.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     ldir = args.lakshmi_dir
     subcmd = args.subcmd
@@ -225,6 +230,14 @@ def main(argv: list[str] | None = None) -> int:
     if subcmd == "reconcile-hashes":
         res = lp.reconcile_pattern_hashes(lakshmi_dir=ldir, dry_run=args.dry_run)
         _emit(res, args.json)
+        return 0
+
+    if subcmd == "prune-test-noise":
+        res = lp.prune_test_noise(
+            lakshmi_dir=args.prune_lakshmi_dir or ldir,
+            dry_run=args.dry_run,
+        )
+        _emit(res, True)
         return 0
 
     return 2

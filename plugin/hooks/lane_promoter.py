@@ -91,6 +91,22 @@ SAFE_ENV_SUFFIXES = frozenset({"example", "sample", "template", "dist", "schema"
 
 _SHELL_RUNNERS = frozenset({"bash", "sh", "zsh", "dash", "fish"})
 _INLINE_EVAL_RUNNERS = frozenset({"python", "python3", "node", "perl", "ruby"})
+_EXCLUDED_FLAG_SHAPE_KEYS = frozenset(
+    {
+        "Content",
+        "content",
+        "Replacement",
+        "Target",
+        "toolSummary",
+        "token_budget",
+        "StartLine",
+        "EndLine",
+        "ByteOffset",
+        "WaitMsBeforeAsync",
+        "max_content_bytes",
+        "limit",
+    }
+)
 _PRIV_ESCALATION_BINS = frozenset({"eval", "sudo", "su", "doas"})
 _NETWORK_BINS = frozenset({"curl", "wget", "ssh", "scp", "rsync", "gh", "nc", "ncat", "socat", "telnet", "ftp"})
 _MUTATING_BINS = frozenset({"rm", "mv", "cp", "mkdir", "touch", "tee", "sed", "chmod", "chown"})
@@ -591,10 +607,31 @@ def canonical_skeleton(
 
     if cmds:
         cmd0 = str(cmds[0] or "").strip()
+        first_line = cmd0.split("\n", 1)[0]
         lower0 = cmd0.lower()
-        if any(tok in lower0 for tok in ("| sh", "| bash", "| zsh", "|sh", "|bash", "|zsh")):
+        if any(
+            tok in lower0
+            for tok in (
+                "| sh",
+                "| bash",
+                "| zsh",
+                "| python",
+                "| python3",
+                "| node",
+                "| perl",
+                "| ruby",
+                "|sh",
+                "|bash",
+                "|zsh",
+                "|python",
+                "|python3",
+                "|node",
+                "|perl",
+                "|ruby",
+            )
+        ):
             non_promotable = True
-        raw_toks = _shlex_split_safe(cmd0)
+        raw_toks = _shlex_split_safe(first_line)
         idx = 0
         while idx < len(raw_toks) and (
             ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-"))
@@ -608,22 +645,43 @@ def canonical_skeleton(
             rest = []
 
         subcmd = ""
+        py_module = ""
+        prev_was_m = False
         flags: list[str] = []
         subcmd_bins = ("git", "cargo", "docker", "jj", "npm", "pip", "pip3", "pytest", "systemctl", "wm", "agy")
         for tok in rest:
-            if tok in ("&&", "||", ";", "|"):
+            if tok in ("&&", "||", ";", "|", "<<", "<<<") or tok.startswith("<<"):
                 break
             if tok.startswith("-"):
-                flags.append(tok.split("=", 1)[0])
-            elif not subcmd and exec_basename in subcmd_bins and tok.replace("-", "").replace("_", "").isalnum():
-                subcmd = tok
+                flag = tok.split("=", 1)[0]
+                flags.append(flag)
+                prev_was_m = flag == "-m"
+            else:
+                if (
+                    prev_was_m
+                    and not py_module
+                    and exec_basename in ("python", "python3")
+                    and tok
+                    and tok.replace("-", "").replace("_", "").replace(".", "").isalnum()
+                ):
+                    py_module = tok
+                elif not subcmd and exec_basename in subcmd_bins and tok.replace("-", "").replace("_", "").isalnum():
+                    subcmd = tok
+                prev_was_m = False
 
         if exec_basename in _SHELL_RUNNERS and any(f in ("-c", "-lc", "-ic") for f in flags):
             non_promotable = True
         elif exec_basename in _INLINE_EVAL_RUNNERS and any(f in ("-c", "-e") for f in flags):
             non_promotable = True
+        elif (exec_basename in _SHELL_RUNNERS or exec_basename in _INLINE_EVAL_RUNNERS) and (
+            "-" in flags or "<<" in first_line or "<<<" in first_line
+        ):
+            non_promotable = True
         elif exec_basename in _PRIV_ESCALATION_BINS:
             non_promotable = True
+
+        if not non_promotable and py_module and not subcmd:
+            subcmd = f"m:{py_module}"
 
         uniq_flags = sorted(set(flags))[:12]
         shape_parts = ([subcmd] if subcmd else []) + uniq_flags
@@ -674,7 +732,7 @@ def canonical_skeleton(
         else:
             exec_basename = tool_name
         flag_shape = ",".join(
-            sorted(str(k) for k in args.keys() if k not in ("Content", "content", "Replacement", "Target"))[:10]
+            sorted(str(k) for k in args.keys() if k not in _EXCLUDED_FLAG_SHAPE_KEYS)[:10]
         )
 
     cwd_str = str(args.get("cwd") or args.get("Cwd") or payload.get("cwd") or "")
@@ -2312,7 +2370,7 @@ def _canonical_hash_from_columns(
     mutates_disk: bool,
     touches_network: bool,
     payload_bucket: str,
-) -> tuple[str, str, bool]:
+) -> tuple[str, str, bool, str]:
     new_scope = scope_root_class
     if new_scope == "workspace_or_other":
         if tool_name in _CONTROL_PLANE_TOOLS:
@@ -2320,10 +2378,16 @@ def _canonical_hash_from_columns(
         elif tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
             new_scope = "mcp_tool"
     new_mutates = bool(mutates_disk) or (tool_name in _MUTATING_TOOLS) or tool_name.endswith("_apply_edits")
+    new_flag_shape = flag_shape
+    if tool_name not in ("run_command", "Bash", "execute_command", "bash", "sh") and (
+        "," in flag_shape or flag_shape in _EXCLUDED_FLAG_SHAPE_KEYS
+    ):
+        kept = sorted({k for k in flag_shape.split(",") if k and k not in _EXCLUDED_FLAG_SHAPE_KEYS})[:10]
+        new_flag_shape = ",".join(kept)
     canonical = [
         tool_name,
         exec_basename,
-        flag_shape,
+        new_flag_shape,
         new_scope,
         bool(new_mutates),
         bool(touches_network),
@@ -2332,7 +2396,7 @@ def _canonical_hash_from_columns(
     phash = hashlib.sha256(
         json.dumps(canonical, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     ).hexdigest()
-    return phash, new_scope, new_mutates
+    return phash, new_scope, new_mutates, new_flag_shape
 
 
 def reconcile_pattern_hashes(
@@ -2362,10 +2426,15 @@ def reconcile_pattern_hashes(
             touches_network = bool(r["touches_network"])
             payload_bucket = str(r["payload_bucket"])
 
-            new_hash, new_scope, new_mutates = _canonical_hash_from_columns(
+            new_hash, new_scope, new_mutates, new_flag_shape = _canonical_hash_from_columns(
                 tool_name, exec_basename, flag_shape, old_scope, old_mutates, touches_network, payload_bucket
             )
-            if new_hash == old_hash and new_scope == old_scope and new_mutates == old_mutates:
+            if (
+                new_hash == old_hash
+                and new_scope == old_scope
+                and new_mutates == old_mutates
+                and new_flag_shape == flag_shape
+            ):
                 continue
 
             details.append(
@@ -2376,6 +2445,8 @@ def reconcile_pattern_hashes(
                     "new_hash": new_hash,
                     "old_scope": old_scope,
                     "new_scope": new_scope,
+                    "old_flag_shape": flag_shape,
+                    "new_flag_shape": new_flag_shape,
                 }
             )
             if dry_run:
@@ -2562,6 +2633,7 @@ def reconcile_pattern_hashes(
                     """
                     UPDATE patterns SET
                         pattern_hash=?,
+                        flag_shape=?,
                         scope_root_class=?,
                         mutates_disk=?,
                         last_lane=?,
@@ -2571,6 +2643,7 @@ def reconcile_pattern_hashes(
                     """,
                     (
                         new_hash,
+                        new_flag_shape,
                         new_scope,
                         int(new_mutates),
                         "green" if is_green else "amber",
@@ -2610,6 +2683,104 @@ def reconcile_pattern_hashes(
         "migrated": migrated,
         "merged": merged,
         "details": details[:50],
+    }
+
+
+_NOISE_SESSION_PREFIXES = ("lat-", "py-conv", "rust-conv", "gas-", "v3c-", "conv-115k", "wal-")
+
+
+def _is_synthetic_shadow_row(rec: Mapping[str, Any]) -> bool:
+    sid = str(rec.get("session_id") or "")
+    tname = str(rec.get("tool_name") or "")
+    preview = str(rec.get("preview") or "")
+    return (
+        sid.startswith(_NOISE_SESSION_PREFIXES)
+        or tname == "some_tool"
+        or ("evil-c2.example.org" in preview)
+    )
+
+
+def prune_test_noise(
+    lakshmi_dir: str | Path | None = None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently prune unambiguously synthetic test rows from xp_shadow_observations.jsonl."""
+    import shutil
+    import tempfile
+
+    ldir = default_lakshmi_dir(lakshmi_dir)
+    log_path = ldir / "xp_shadow_observations.jsonl"
+    if not log_path.exists():
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "path": str(log_path),
+            "backup_path": None,
+            "before": 0,
+            "removed": 0,
+            "after": 0,
+            "green_after": 0,
+            "amber_after": 0,
+        }
+
+    before = 0
+    removed = 0
+    green_after = 0
+    amber_after = 0
+    kept_lines: list[str] = []
+
+    with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            before += 1
+            try:
+                rec = json.loads(stripped)
+            except Exception:
+                rec = None
+            if isinstance(rec, dict) and _is_synthetic_shadow_row(rec):
+                removed += 1
+                continue
+            kept_lines.append(stripped + "\n")
+            if isinstance(rec, dict):
+                lane = str(rec.get("lane") or "").lower()
+                if lane == "green":
+                    green_after += 1
+                elif lane == "amber":
+                    amber_after += 1
+
+    backup_path: str | None = None
+    if not dry_run and removed > 0:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        bak = ldir / f"xp_shadow_observations.jsonl.bak.{ts}"
+        if bak.exists():
+            bak = ldir / f"xp_shadow_observations.jsonl.bak.{ts}.{os.getpid()}"
+        shutil.copy2(log_path, bak)
+        backup_path = str(bak)
+        fd, tmp_name = tempfile.mkstemp(prefix=".xp_shadow_prune_", dir=str(ldir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out_fh:
+                out_fh.writelines(kept_lines)
+            os.replace(tmp_name, log_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "path": str(log_path),
+        "backup_path": backup_path,
+        "before": before,
+        "removed": removed,
+        "after": len(kept_lines),
+        "green_after": green_after,
+        "amber_after": amber_after,
     }
 
 

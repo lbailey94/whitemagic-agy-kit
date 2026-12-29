@@ -353,6 +353,13 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
     """Close PostToolUse feedback loop into pattern_ledger.db (alpha/n_clean/d_sessions on exit-0, beta+=5 on failure)."""
     if os.environ.get("WM_XP_SHADOW_OFF") == "1":
         return
+    is_test_run = os.environ.get("WM_TEST_MODE") == "1" or bool(os.environ.get("PYTEST_CURRENT_TEST", "").strip())
+    if is_test_run and not (
+        os.environ.get("WM_XP_SHADOW_LOG", "").strip()
+        or os.environ.get("WM_LAKSHMI_DIR", "").strip()
+        or os.environ.get("WM_XP_PATTERN_DB", "").strip()
+    ):
+        return
     try:
         from datetime import datetime, timezone
         hook_dir = os.path.dirname(os.path.abspath(__file__))

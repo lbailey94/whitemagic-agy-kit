@@ -1503,7 +1503,7 @@ fn maybe_wrap_safe_readonly_for_loop_rs(s: &str, sq: &str) -> Option<String> {
 // --- Native Fast Handlers for call_mcp_tool, fast_run_checks, fast_apply_edits, webview_browser, update_steps ---
 
 pub(crate) fn build_rollover_nudge_rs(conv_id: &str, cur_ctx: u64, regime: &str, cwd: &str) -> String {
-    if !matches!(regime, "stressed" | "critical") {
+    if !matches!(regime, "conserving" | "stressed" | "critical") {
         return String::new();
     }
     let san = if conv_id.is_empty() { "session".to_string() } else { pretool_san_id(conv_id) };
@@ -1910,14 +1910,18 @@ pub(crate) fn canonical_skeleton_rs(
 
     if let Some(cmd0_raw) = cmds.first() {
         let cmd0 = cmd0_raw.trim();
+        let first_line = cmd0.split('\n').next().unwrap_or("");
         let lower0 = cmd0.to_ascii_lowercase();
-        if ["| sh", "| bash", "| zsh", "|sh", "|bash", "|zsh"]
-            .iter()
-            .any(|tok| lower0.contains(tok))
+        if [
+            "| sh", "| bash", "| zsh", "| python", "| python3", "| node", "| perl", "| ruby",
+            "|sh", "|bash", "|zsh", "|python", "|python3", "|node", "|perl", "|ruby",
+        ]
+        .iter()
+        .any(|tok| lower0.contains(tok))
         {
             non_promotable = true;
         }
-        let raw_toks = shlex_split_safe_rs(cmd0);
+        let raw_toks = shlex_split_safe_rs(first_line);
         let mut idx = 0usize;
         while idx < raw_toks.len()
             && ((raw_toks[idx].contains('=') && !raw_toks[idx].starts_with('-'))
@@ -1933,24 +1937,38 @@ pub(crate) fn canonical_skeleton_rs(
         };
 
         let mut subcmd = String::new();
+        let mut py_module = String::new();
+        let mut prev_was_m = false;
         let mut flags: Vec<String> = Vec::new();
         let subcmd_bins = [
             "git", "cargo", "docker", "jj", "npm", "pip", "pip3", "pytest", "systemctl", "wm", "agy",
         ];
         for tok in rest {
-            if matches!(tok.as_str(), "&&" | "||" | ";" | "|") {
+            if matches!(tok.as_str(), "&&" | "||" | ";" | "|" | "<<" | "<<<") || tok.starts_with("<<") {
                 break;
             }
             if tok.starts_with('-') {
                 let flag = tok.split_once('=').map(|(f, _)| f).unwrap_or(tok.as_str());
                 flags.push(flag.to_string());
-            } else if subcmd.is_empty()
-                && subcmd_bins.contains(&exec_basename.as_str())
-                && !tok.is_empty()
-                && tok.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-                && tok.chars().any(|c| c.is_alphanumeric())
-            {
-                subcmd = tok.clone();
+                prev_was_m = flag == "-m";
+            } else {
+                if prev_was_m
+                    && py_module.is_empty()
+                    && matches!(exec_basename.as_str(), "python" | "python3")
+                    && !tok.is_empty()
+                    && tok.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')
+                    && tok.chars().any(|c| c.is_alphanumeric())
+                {
+                    py_module = tok.clone();
+                } else if subcmd.is_empty()
+                    && subcmd_bins.contains(&exec_basename.as_str())
+                    && !tok.is_empty()
+                    && tok.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+                    && tok.chars().any(|c| c.is_alphanumeric())
+                {
+                    subcmd = tok.clone();
+                }
+                prev_was_m = false;
             }
         }
 
@@ -1962,8 +1980,18 @@ pub(crate) fn canonical_skeleton_rs(
             && flags.iter().any(|f| matches!(f.as_str(), "-c" | "-e"))
         {
             non_promotable = true;
+        } else if matches!(
+            exec_basename.as_str(),
+            "bash" | "sh" | "zsh" | "dash" | "fish" | "python" | "python3" | "node" | "perl" | "ruby"
+        ) && (flags.iter().any(|f| f == "-") || first_line.contains("<<") || first_line.contains("<<<"))
+        {
+            non_promotable = true;
         } else if matches!(exec_basename.as_str(), "eval" | "sudo" | "su" | "doas") {
             non_promotable = true;
+        }
+
+        if !non_promotable && !py_module.is_empty() && subcmd.is_empty() {
+            subcmd = format!("m:{}", py_module);
         }
 
         flags.sort();
@@ -2051,7 +2079,23 @@ pub(crate) fn canonical_skeleton_rs(
         } else {
             all_arg_keys.to_vec()
         };
-        keys.retain(|k| !matches!(k.as_str(), "Content" | "content" | "Replacement" | "Target"));
+        keys.retain(|k| {
+            !matches!(
+                k.as_str(),
+                "Content"
+                    | "content"
+                    | "Replacement"
+                    | "Target"
+                    | "toolSummary"
+                    | "token_budget"
+                    | "StartLine"
+                    | "EndLine"
+                    | "ByteOffset"
+                    | "WaitMsBeforeAsync"
+                    | "max_content_bytes"
+                    | "limit"
+            )
+        });
         keys.sort();
         keys.dedup();
         keys.truncate(10);
@@ -2235,6 +2279,12 @@ pub(crate) fn record_xp_shadow_rs(
     }
     let env_ldir = env::var("WM_LAKSHMI_DIR").ok().filter(|s| !s.trim().is_empty());
     let env_log = env::var("WM_XP_SHADOW_LOG").ok().filter(|s| !s.trim().is_empty());
+    let env_pat_db = env::var("WM_XP_PATTERN_DB").ok().filter(|s| !s.trim().is_empty());
+    let is_test_run = env::var("WM_TEST_MODE").ok().as_deref() == Some("1")
+        || env::var("PYTEST_CURRENT_TEST").ok().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    if is_test_run && env_ldir.is_none() && env_log.is_none() && env_pat_db.is_none() {
+        return;
+    }
     let lakshmi_dir = if let Some(ref d) = env_ldir {
         PathBuf::from(expand_tilde(d.trim()))
     } else {
@@ -2270,7 +2320,23 @@ pub(crate) fn record_xp_shadow_rs(
         &skel.payload_bucket,
     );
     let req_clean = if skel.mutates_disk { 10 } else { 5 };
-    let shadow_lane = if non_promotable || s_score >= 0.30 || n_clean < req_clean || d_sessions < 2 {
+    let mutates_unsafe_scope = skel.mutates_disk
+        && !matches!(
+            skel.scope_root_class.as_str(),
+            "repo_workspace"
+                | "shared_workspace"
+                | "shared_drafts"
+                | "shared_board"
+                | "agy_scratch"
+                | "tmp_scratch"
+        );
+    let shadow_lane = if non_promotable
+        || s_score >= 0.30
+        || n_clean < req_clean
+        || d_sessions < 2
+        || matches!(skel.scope_root_class.as_str(), "system_or_external" | "gemini_config")
+        || mutates_unsafe_scope
+    {
         "amber"
     } else {
         "green"
