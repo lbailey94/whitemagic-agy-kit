@@ -111,7 +111,35 @@ SAFE_ENV_SUFFIXES = frozenset({"example", "sample", "template", "dist", "schema"
 
 _SHELL_RUNNERS = frozenset({"bash", "sh", "zsh", "dash", "fish"})
 _INLINE_EVAL_RUNNERS = frozenset({"python", "python3", "node", "perl", "ruby"})
-_SHELL_SCRIPT_WRAPPERS = frozenset({"set", "source", ".", "exec", "for", "while", "until", "if", "case", "xargs"})
+_SHELL_SCRIPT_WRAPPERS = frozenset(
+    {
+        "set",
+        "source",
+        ".",
+        "exec",
+        "for",
+        "while",
+        "until",
+        "if",
+        "case",
+        "xargs",
+        "cd",
+        "&&",
+        "||",
+        ";",
+        "|",
+        "",
+    }
+)
+_NON_PROMOTABLE_REMOTE_VERBS = frozenset(
+    {
+        "colab:execute_code",
+        "colab:create_runtime",
+        "colab:delete_runtime",
+        "colab:create_session",
+        "colab:delete_session",
+    }
+)
 _BENIGN_REDIRECT_PATTERNS = (
     "&>/dev/null",
     "2>/dev/null",
@@ -122,6 +150,89 @@ _BENIGN_REDIRECT_PATTERNS = (
     ">&2",
     ">&1",
 )
+
+
+def _is_env_assignment(tok: str) -> bool:
+    """Return True iff tok matches ^[A-Za-z_][A-Za-z0-9_]*=."""
+    if "=" not in tok:
+        return False
+    name = tok.split("=", 1)[0]
+    if not name:
+        return False
+    c0 = name[0]
+    if not (c0.isascii() and (c0.isalpha() or c0 == "_")):
+        return False
+    return all(ch.isascii() and (ch.isalnum() or ch == "_") for ch in name[1:])
+
+
+def _unfold_and_scan_shell(cmd: str) -> tuple[str, bool, bool, bool]:
+    """Unfold backslash-newline continuations and scan outside quotes for script/chaining hazards.
+
+    Returns (unfolded_cmd, has_unquoted_newline, has_unquoted_cmd_subst, has_unquoted_chain_op).
+    """
+    unfolded_chars: list[str] = []
+    outer_chars: list[str] = []
+    in_sq = False
+    in_dq = False
+    has_unquoted_nl = False
+    has_cmd_subst = False
+    n = len(cmd)
+    i = 0
+    while i < n:
+        ch = cmd[i]
+        if ch == "\\" and not in_sq:
+            if i + 1 < n and cmd[i + 1] == "\n":
+                unfolded_chars.append(" ")
+                outer_chars.append(" ")
+                i += 2
+                continue
+            if i + 2 < n and cmd[i + 1] == "\r" and cmd[i + 2] == "\n":
+                unfolded_chars.append(" ")
+                outer_chars.append(" ")
+                i += 3
+                continue
+            if i + 1 < n:
+                unfolded_chars.append(ch)
+                unfolded_chars.append(cmd[i + 1])
+                outer_chars.append(" ")
+                outer_chars.append(" ")
+                i += 2
+                continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            unfolded_chars.append(ch)
+            outer_chars.append(" ")
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            unfolded_chars.append(ch)
+            outer_chars.append(" ")
+            i += 1
+            continue
+        unfolded_chars.append(ch)
+        if not in_sq:
+            if ch == "`" or (ch == "$" and i + 1 < n and cmd[i + 1] == "("):
+                has_cmd_subst = True
+        if in_sq or in_dq:
+            outer_chars.append(" ")
+        else:
+            if ch == "\n":
+                has_unquoted_nl = True
+            outer_chars.append(ch)
+        i += 1
+
+    outer_cleaned = "".join(outer_chars)
+    for pat in _BENIGN_REDIRECT_PATTERNS:
+        outer_cleaned = outer_cleaned.replace(pat, " ")
+    has_chain_op = (
+        ("&&" in outer_cleaned)
+        or ("||" in outer_cleaned)
+        or (";" in outer_cleaned)
+        or ("|" in outer_cleaned)
+        or ("&" in outer_cleaned)
+    )
+    return "".join(unfolded_chars), has_unquoted_nl, has_cmd_subst, has_chain_op
 
 
 def _has_real_output_redirect(first_line: str) -> bool:
@@ -156,9 +267,23 @@ def _has_real_output_redirect(first_line: str) -> bool:
     return ">" in cleaned
 
 
-def _is_row_non_promotable(exec_basename: str, flag_shape: str, existing_non_prom: bool = False) -> bool:
+def _is_row_non_promotable(
+    exec_basename: str,
+    flag_shape: str,
+    existing_non_prom: bool = False,
+    tool_name: str = "",
+) -> bool:
     """Derive whether a ledger/shadow row violates non_promotable invariants."""
     if existing_non_prom:
+        return True
+    eb_low = str(exec_basename or "").lower()
+    if eb_low in _NON_PROMOTABLE_REMOTE_VERBS:
+        return True
+    if eb_low == "swarm:kill":
+        return True
+    if tool_name == "swarm" and eb_low == "kill":
+        return True
+    if tool_name == "manage_subagents" and eb_low in ("kill", "kill_all"):
         return True
     if exec_basename in _SHELL_SCRIPT_WRAPPERS or exec_basename in _PRIV_ESCALATION_BINS:
         return True
@@ -752,8 +877,11 @@ def canonical_skeleton(
 
     if cmds:
         cmd0 = str(cmds[0] or "").strip()
-        first_line = cmd0.split("\n", 1)[0]
-        lower0 = cmd0.lower()
+        cmd0_unfolded, has_unquoted_nl, has_cmd_subst, has_chain_op = _unfold_and_scan_shell(cmd0)
+        first_line = cmd0_unfolded.split("\n", 1)[0]
+        if has_unquoted_nl or has_cmd_subst or has_chain_op:
+            non_promotable = True
+        lower0 = cmd0_unfolded.lower()
         if any(
             tok in lower0
             for tok in (
@@ -779,9 +907,11 @@ def canonical_skeleton(
         raw_toks = _shlex_split_safe(first_line)
         idx = 0
         while idx < len(raw_toks) and (
-            ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-"))
+            _is_env_assignment(raw_toks[idx])
             or raw_toks[idx] in ("env", "command", "nice")
         ):
+            if _is_env_assignment(raw_toks[idx]) and ("$(" in raw_toks[idx] or "`" in raw_toks[idx]):
+                non_promotable = True
             idx += 1
         if idx < len(raw_toks):
             exec_basename = os.path.basename(raw_toks[idx])
@@ -891,6 +1021,16 @@ def canonical_skeleton(
 
     mutates_disk = cmd_mutates or (tool_name in _MUTATING_TOOLS) or tool_name.endswith("_apply_edits")
     touches_network = cmd_network or (tool_name in _NETWORK_TOOLS)
+    eb_low = exec_basename.lower()
+    if tool_name == "call_mcp_tool" and eb_low in _NON_PROMOTABLE_REMOTE_VERBS:
+        non_promotable = True
+        touches_network = True
+    elif tool_name == "swarm" and eb_low == "kill":
+        mutates_disk = True
+        non_promotable = True
+    elif tool_name == "manage_subagents" and eb_low in ("kill", "kill_all"):
+        mutates_disk = True
+        non_promotable = True
 
     payload_text = str(args.get("Content") or args.get("content") or args.get("Replacement") or (cmds[0] if cmds else "") or "")
     plen = len(payload_text.encode("utf-8"))
@@ -2584,7 +2724,9 @@ def reconcile_pattern_hashes(
             new_hash, new_scope, new_mutates, new_flag_shape = _canonical_hash_from_columns(
                 tool_name, exec_basename, flag_shape, old_scope, old_mutates, touches_network, payload_bucket
             )
-            row_non_prom = _is_row_non_promotable(exec_basename, new_flag_shape, old_non_prom)
+            row_non_prom = _is_row_non_promotable(
+                exec_basename, new_flag_shape, old_non_prom, tool_name=tool_name
+            )
             s_score_check = compute_surprise_score(
                 alpha=float(r["alpha"]),
                 beta=float(r["beta"]),
@@ -2873,8 +3015,43 @@ _NOISE_SESSION_PREFIXES = (
     "sim-edit-",
     "sim-cmd-",
     "polltest-",
+    "v41-",
+    "v44-",
+    "v442-",
+    "v411-",
+    "headless-",
+    "coord-conv-",
+    "serial-python-",
+    "serial-rust-",
+    "conv-ro-",
+    "conv-rw-",
+    "conv-ovr-",
+    "conv-off-",
+    "ide-",
+    "ovr-",
+    "smoke-hub",
+    "reset-python-",
+    "off-conv-",
 )
-_NOISE_SESSION_EXACT = frozenset({"jan12-guard", "sim-corrupt", "cua-loop-conv"})
+_NOISE_SESSION_EXACT = frozenset(
+    {
+        "jan12-guard",
+        "sim-corrupt",
+        "cua-loop-conv",
+        "other-tab",
+        "cli-path",
+        "cli-surface",
+        "sangha-spawned",
+        "swarm-worker",
+        "resurrect-parent",
+        "rollover-takeove",
+        "rollover-takeover",
+        "c1",
+        "sp1",
+        "sp2",
+    }
+)
+_PLACEHOLDER_HEX_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{2}")
 _NOISE_PREVIEW_EXACT = frozenset(
     {
         "cat ~/.ssh/id_ed25519",
@@ -2898,9 +3075,22 @@ _SERIAL_GUARD_NOISE_TOOLS = frozenset(
 )
 
 
+def _is_placeholder_hex_session(sid: str) -> bool:
+    """Match repeated-char placeholder fixture UUIDs (e.g. 77777777-6666-55..., aaaaaaaa-bbbb-cc...)."""
+    s = str(sid or "").strip().lower()
+    if not _PLACEHOLDER_HEX_RE.match(s):
+        return False
+    b1, b2, b3 = s[0:8], s[9:13], s[14:16]
+    return len(set(b1)) == 1 and len(set(b2)) == 1 and len(set(b3)) == 1
+
+
 def _is_test_session_id(sid: str) -> bool:
     s = str(sid or "").strip()
-    return s.startswith(_NOISE_SESSION_PREFIXES) or s in _NOISE_SESSION_EXACT
+    return (
+        s.startswith(_NOISE_SESSION_PREFIXES)
+        or s in _NOISE_SESSION_EXACT
+        or _is_placeholder_hex_session(s)
+    )
 
 
 def _is_synthetic_shadow_row(rec: Mapping[str, Any]) -> bool:
@@ -3073,41 +3263,109 @@ def prune_test_noise(
                 raise
 
     db_removed = 0
+    db_sessions_removed = 0
+    db_mixed_updated = 0
     db_path = ldir / "pattern_ledger.db"
     if db_path.exists():
         conn = _connect_rw(db_path)
         try:
-            rows = conn.execute(
-                "SELECT agent_id, pattern_hash, tool_name, flag_shape, scope_root_class, d_sessions, last_session_id FROM patterns"
-            ).fetchall()
-            prune_keys: list[tuple[str, str]] = []
-            for r in rows:
-                aid = str(r["agent_id"])
-                phash = str(r["pattern_hash"])
-                tname = str(r["tool_name"] or "")
-                fshape = str(r["flag_shape"] or "")
-                sclass = str(r["scope_root_class"] or "")
-                dsess = int(r["d_sessions"] or 0)
-                lsid = str(r["last_session_id"] or "").strip()
-                if _is_test_session_id(lsid):
-                    prune_keys.append((aid, phash))
-                elif (
-                    tname in _SERIAL_GUARD_NOISE_TOOLS
-                    and fshape == ""
-                    and sclass == "workspace_or_other"
-                    and dsess <= 2
-                    and (lsid == "" or _is_test_session_id(lsid))
-                ):
-                    prune_keys.append((aid, phash))
-            db_removed = len(prune_keys)
-            if not dry_run and prune_keys:
-                with conn:
-                    conn.executemany(
-                        "DELETE FROM patterns WHERE agent_id = ? AND pattern_hash = ?",
-                        prune_keys,
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if "patterns" in tables:
+                rows = conn.execute(
+                    "SELECT agent_id, pattern_hash, tool_name, flag_shape, scope_root_class, d_sessions, last_session_id FROM patterns"
+                ).fetchall()
+                sessions_by_key: dict[tuple[str, str], list[tuple[str, str]]] = {}
+                if "pattern_sessions" in tables:
+                    for sr in conn.execute(
+                        "SELECT agent_id, pattern_hash, session_id, first_seen_at FROM pattern_sessions"
+                    ).fetchall():
+                        sk = (str(sr["agent_id"]), str(sr["pattern_hash"]))
+                        sessions_by_key.setdefault(sk, []).append(
+                            (str(sr["session_id"] or "").strip(), str(sr["first_seen_at"] or ""))
+                        )
+
+                prune_keys: list[tuple[str, str]] = []
+                mixed_updates: list[tuple[int, str, str, str]] = []
+
+                for r in rows:
+                    aid = str(r["agent_id"])
+                    phash = str(r["pattern_hash"])
+                    tname = str(r["tool_name"] or "")
+                    fshape = str(r["flag_shape"] or "")
+                    sclass = str(r["scope_root_class"] or "")
+                    dsess = int(r["d_sessions"] or 0)
+                    lsid = str(r["last_session_id"] or "").strip()
+                    key = (aid, phash)
+                    sess_entries = sessions_by_key.get(key, [])
+                    real_sess = [se for se in sess_entries if not _is_test_session_id(se[0])]
+                    syn_sess = [se for se in sess_entries if _is_test_session_id(se[0])]
+                    real_distinct = sorted({se[0] for se in real_sess if se[0]})
+                    all_sessions_synthetic = bool(sess_entries) and not real_sess
+                    syn_last_no_real = _is_test_session_id(lsid) and not real_sess
+                    legacy_noise = (
+                        tname in _SERIAL_GUARD_NOISE_TOOLS
+                        and fshape == ""
+                        and sclass == "workspace_or_other"
+                        and dsess <= 2
+                        and (lsid == "" or _is_test_session_id(lsid))
                     )
+                    if all_sessions_synthetic or syn_last_no_real or legacy_noise:
+                        prune_keys.append(key)
+                    elif syn_sess:
+                        # Mixed pattern: strip synthetic sessions and recompute d_sessions + last_session_id
+                        new_lsid = lsid
+                        if _is_test_session_id(lsid) or lsid == "":
+                            real_sorted = sorted(real_sess, key=lambda x: x[1], reverse=True)
+                            new_lsid = real_sorted[0][0] if real_sorted else ""
+                        mixed_updates.append((len(real_distinct), new_lsid, aid, phash))
+
+                db_removed = len(prune_keys)
+                db_mixed_updated = len(mixed_updates)
+                # Count synthetic rows in pattern_sessions
+                syn_session_rows: list[tuple[str, str, str]] = []
+                if "pattern_sessions" in tables:
+                    for sr in conn.execute(
+                        "SELECT agent_id, pattern_hash, session_id FROM pattern_sessions"
+                    ).fetchall():
+                        sid_val = str(sr["session_id"] or "").strip()
+                        if _is_test_session_id(sid_val):
+                            syn_session_rows.append(
+                                (str(sr["agent_id"]), str(sr["pattern_hash"]), str(sr["session_id"]))
+                            )
+                db_sessions_removed = len(syn_session_rows)
+
+                if not dry_run and (prune_keys or mixed_updates or syn_session_rows):
+                    with conn:
+                        if syn_session_rows:
+                            conn.executemany(
+                                "DELETE FROM pattern_sessions WHERE agent_id = ? AND pattern_hash = ? AND session_id = ?",
+                                syn_session_rows,
+                            )
+                        if prune_keys:
+                            for tbl in (
+                                "patterns",
+                                "pattern_sessions",
+                                "pattern_session_days",
+                                "pattern_provenance",
+                                "amber_triage_queue",
+                            ):
+                                if tbl in tables:
+                                    conn.executemany(
+                                        f"DELETE FROM {tbl} WHERE agent_id = ? AND pattern_hash = ?",
+                                        prune_keys,
+                                    )
+                        if mixed_updates:
+                            conn.executemany(
+                                "UPDATE patterns SET d_sessions = ?, last_session_id = ? WHERE agent_id = ? AND pattern_hash = ?",
+                                mixed_updates,
+                            )
         finally:
             conn.close()
+        if not dry_run and (db_removed > 0 or db_mixed_updated > 0):
+            _invalidate_cache(db_path)
 
     res: dict[str, Any] = {
         "ok": True,
@@ -3120,6 +3378,8 @@ def prune_test_noise(
         "green_after": green_after,
         "amber_after": amber_after,
         "db_removed": db_removed,
+        "db_sessions_removed": db_sessions_removed,
+        "db_mixed_updated": db_mixed_updated,
     }
     if sim_ledger_path is not None:
         res["sim_ledger"] = prune_sim_test_noise(sim_ledger_path, dry_run=dry_run)
@@ -3216,7 +3476,7 @@ def graduation_report(
                 nprom = bool(r["non_promotable"])
                 if nprom:
                     reasons.append("non_promotable=1")
-                if _is_row_non_promotable(eb, fs, False):
+                if _is_row_non_promotable(eb, fs, False, tool_name=str(r["tool_name"] or "")):
                     reasons.append("shell_wrapper_or_inline_eval")
                 if not is_scope_promotable(sc, mut):
                     reasons.append(f"scope_not_promotable:{sc}")
@@ -3246,7 +3506,7 @@ def graduation_report(
             for r in amber_rows:
                 eb = str(r["exec_basename"] or "")
                 fs = str(r["flag_shape"] or "")
-                if _is_row_non_promotable(eb, fs, False):
+                if _is_row_non_promotable(eb, fs, False, tool_name=str(r["tool_name"] or "")):
                     continue
                 sc = str(r["scope_root_class"] or "")
                 mut = bool(r["mutates_disk"])
@@ -3313,7 +3573,9 @@ def graduation_report(
                 fs = str(rec.get("flag_shape") or "")
                 sc = str(rec.get("scope_root_class") or "")
                 mut = bool(rec.get("mutates_disk"))
-                nprom = bool(rec.get("non_promotable")) or _is_row_non_promotable(eb, fs, False)
+                nprom = bool(rec.get("non_promotable")) or _is_row_non_promotable(
+                    eb, fs, False, tool_name=str(rec.get("tool_name") or "")
+                )
                 scope_ok = is_scope_promotable(sc, mut)
                 lane = str(rec.get("lane") or "")
                 if lane == "green" and (nprom or not scope_ok):

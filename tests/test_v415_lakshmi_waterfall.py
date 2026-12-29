@@ -51,6 +51,23 @@ def _write_transcript(path: Path, ctx_tok: int, goal: str = "Verify waterfall v2
 
 
 class V415LakshmiWaterfallTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._iso_tmp = tempfile.TemporaryDirectory(prefix="v415-iso-")
+        self._orig_env = {
+            k: os.environ.get(k) for k in ("WM_LAKSHMI_DIR", "WM_SIM_LEDGER", "WM_TEST_MODE")
+        }
+        os.environ.setdefault("WM_LAKSHMI_DIR", str(Path(self._iso_tmp.name) / "lakshmi"))
+        os.environ.setdefault("WM_SIM_LEDGER", str(Path(self._iso_tmp.name) / "sim_ledger.jsonl"))
+        os.environ["WM_TEST_MODE"] = "1"
+
+    def tearDown(self) -> None:
+        for k, v in self._orig_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self._iso_tmp.cleanup()
+
     def test_01_statusline_cross_tab_vitals_rejection(self) -> None:
         sl = _load_module("wm_statusline_v415_test", STATUSLINE_BIN)
         with tempfile.TemporaryDirectory(prefix="v415-sl-") as tmp:

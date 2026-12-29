@@ -38,9 +38,11 @@ def _isolated_env(root: Path) -> tuple[dict[str, str], Path, Path]:
     env["HOME"] = str(home)
     env["WM_HANDOFF_CACHE_DIR"] = str(cache_dir)
     env["WM_FLEET_BEACONS"] = str(beacons_path)
+    env["WM_LAKSHMI_DIR"] = str(home / ".local" / "share" / "lakshmi")
     env["WM_FLEET_LEDGER"] = str(home / ".local" / "share" / "whitemagic" / "fleet_ledger.jsonl")
     env["WM_SIM_LEDGER"] = str(home / ".local" / "share" / "whitemagic" / "sim_ledger.jsonl")
     env["WM_AGY_TELEMETRY"] = str(home / ".local" / "share" / "whitemagic" / "agy_telemetry.jsonl")
+    env["WM_TEST_MODE"] = "1"
     return env, cache_dir, beacons_path
 
 

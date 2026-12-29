@@ -44,6 +44,9 @@ def _base_env(root: Path, sock_dir: Path, extra: dict[str, str] | None = None) -
         env.pop(k, None)
     env["WM_HOOK_STATE_DIR"] = str(root / "hookstate")
     env["WM_HANDOFF_CACHE_DIR"] = str(root / "hcache")
+    env["WM_LAKSHMI_DIR"] = str(root / "lakshmi")
+    env["WM_SIM_LEDGER"] = str(root / "sim_ledger.jsonl")
+    env["WM_TEST_MODE"] = "1"
     env["WM_TRICAMERAL_SOCK_DIR"] = str(sock_dir)
     env["WM_SQUEEZE_NO_STATS"] = "1"
     if extra:

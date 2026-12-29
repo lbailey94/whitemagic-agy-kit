@@ -280,6 +280,9 @@ class PreToolGuardV411Tests(unittest.TestCase):
         env["WM_SQUEEZE_NO_STATS"] = "1"
         env["WM_HOOK_STATE_DIR"] = str(directory / "state")
         env["WM_HANDOFF_CACHE_DIR"] = str(directory / "hcache")
+        env["WM_LAKSHMI_DIR"] = str(directory / "lakshmi")
+        env["WM_SIM_LEDGER"] = str(directory / "sim_ledger.jsonl")
+        env["WM_TEST_MODE"] = "1"
         if extra:
             env.update(extra)
         return env

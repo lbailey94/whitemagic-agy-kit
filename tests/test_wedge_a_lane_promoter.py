@@ -36,6 +36,8 @@ class WedgeALanePromoterTests(unittest.TestCase):
             k: os.environ.get(k)
             for k in (
                 "WM_LAKSHMI_DIR",
+                "WM_SIM_LEDGER",
+                "WM_TEST_MODE",
                 "WM_XP_PATTERN_DB",
                 "WM_LAKSHMI_POSTURE",
                 "WM_LAKSHMI_REGIME",
@@ -48,6 +50,8 @@ class WedgeALanePromoterTests(unittest.TestCase):
             )
         }
         os.environ["WM_LAKSHMI_DIR"] = str(self.ldir)
+        os.environ["WM_SIM_LEDGER"] = str(self.ldir / "sim_ledger.jsonl")
+        os.environ["WM_TEST_MODE"] = "1"
         os.environ.pop("WM_XP_PATTERN_DB", None)
         os.environ.pop("WM_LAKSHMI_POSTURE", None)
         os.environ.pop("WM_LAKSHMI_REGIME", None)
@@ -1114,6 +1118,211 @@ class WedgeALanePromoterTests(unittest.TestCase):
         rem_keys = [r[0] for r in conn.execute("SELECT pattern_hash FROM patterns").fetchall()]
         conn.close()
         self.assertEqual(rem_keys, ["h2"])
+
+    def test_v24_shell_chaining_substitution_and_continuation_hardening(self) -> None:
+        # 1. Backslash-newline continuation unfolds to real flags and stays promotable
+        sk_cont = lp.canonical_skeleton(
+            "run_command",
+            {"CommandLine": "wm-sim log \\\n --domain harness"},
+            {"cwd": "/tmp"},
+            ["wm-sim log \\\n --domain harness"],
+        )
+        self.assertEqual(sk_cont["exec_basename"], "wm-sim")
+        self.assertIn("--domain", sk_cont["flag_shape"])
+        self.assertFalse(sk_cont["non_promotable"])
+
+        # 2. Unquoted newlines, chaining, pipes, background, command substitution -> non_promotable
+        for bad_cmd in (
+            "echo a\necho b",
+            "git status && echo ok",
+            "git status || true",
+            "git status; id",
+            "git status | cat",
+            "sleep 1 &",
+            "echo $(id)",
+            "echo `id`",
+            'echo "$(id)"',
+            "FOO=$(id) echo hi",
+            "FOO=`id` echo hi",
+            "cd /tmp",
+            "echo ok 2>&1 | head",
+        ):
+            sk = lp.canonical_skeleton(
+                "run_command",
+                {"CommandLine": bad_cmd},
+                {"cwd": "/tmp"},
+                [bad_cmd],
+            )
+            self.assertTrue(sk["non_promotable"], f"expected non_promotable for {bad_cmd!r}, got {sk}")
+
+        # 3. Quoted operators & benign redirects stay promotable
+        for ok_cmd in (
+            'grep "a|b" /tmp/f.txt',
+            'echo "a && b; c"',
+            "git status 2>&1",
+            "git status &>/dev/null",
+            "pytest -q >/dev/null 2>&1",
+            "WM_FOO=bar pytest -q",
+        ):
+            sk = lp.canonical_skeleton(
+                "run_command",
+                {"CommandLine": ok_cmd},
+                {"cwd": "/tmp"},
+                [ok_cmd],
+            )
+            self.assertFalse(sk["non_promotable"], f"expected promotable for {ok_cmd!r}, got {sk}")
+
+        # 4. Env-var prefix loop must NOT skip non-env tokens containing '='
+        sk_eq = lp.canonical_skeleton(
+            "run_command",
+            {"CommandLine": "1bad=x pytest -q"},
+            {"cwd": "/tmp"},
+            ["1bad=x pytest -q"],
+        )
+        self.assertEqual(sk_eq["exec_basename"], "1bad=x")
+
+    def test_v24_remote_compute_and_destructive_control_plane(self) -> None:
+        for verb in (
+            "execute_code",
+            "create_runtime",
+            "delete_runtime",
+            "create_session",
+            "delete_session",
+        ):
+            sk = lp.canonical_skeleton(
+                "call_mcp_tool",
+                {"ServerName": "colab", "ToolName": verb, "Arguments": {}},
+                {},
+                [],
+            )
+            self.assertEqual(sk["exec_basename"], f"colab:{verb}")
+            self.assertTrue(sk["non_promotable"], verb)
+            self.assertTrue(sk["touches_network"], verb)
+
+        sk_swarm_kill = lp.canonical_skeleton("swarm", {"action": "kill", "name": "w1"}, {}, [])
+        self.assertTrue(sk_swarm_kill["mutates_disk"])
+        self.assertTrue(sk_swarm_kill["non_promotable"])
+
+        sk_swarm_status = lp.canonical_skeleton("swarm", {"action": "status"}, {}, [])
+        self.assertFalse(sk_swarm_status["mutates_disk"])
+        self.assertFalse(sk_swarm_status["non_promotable"])
+
+        for act in ("kill", "kill_all"):
+            sk_ms = lp.canonical_skeleton("manage_subagents", {"Action": act}, {}, [])
+            self.assertTrue(sk_ms["mutates_disk"], act)
+            self.assertTrue(sk_ms["non_promotable"], act)
+
+    def test_v24_prune_test_noise_mixed_and_placeholder_uuids(self) -> None:
+        self.assertTrue(lp._is_placeholder_hex_session("77777777-6666-55"))
+        self.assertTrue(lp._is_placeholder_hex_session("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"))
+        self.assertTrue(lp._is_placeholder_hex_session("dddddddd-cccc-bbbb-aaaa-999999999999"))
+        self.assertTrue(lp._is_placeholder_hex_session("ffffffff-eeee-dddd-cccc-bbbbbbbbbbbb"))
+        self.assertFalse(lp._is_placeholder_hex_session("2cdb3fe2-67e3-4acc-a82d-dd3c4e5c9b82"))
+        self.assertFalse(lp._is_placeholder_hex_session("daf9f2c5-f533-4d7f-b413-d16ebbc514b0"))
+        for sid in (
+            "v41-abc", "v44-abc", "v442-abc", "v411-abc", "headless-1",
+            "coord-conv-1", "serial-python-1", "serial-rust-1", "conv-ro-1",
+            "conv-rw-1", "conv-ovr-1", "conv-off-1", "ide-1", "ovr-1",
+            "smoke-hub-1", "reset-python-1", "off-conv-1", "other-tab",
+            "cli-path", "cli-surface", "sangha-spawned", "swarm-worker",
+            "resurrect-parent", "rollover-takeove", "rollover-takeover",
+            "c1", "sp1", "sp2",
+        ):
+            self.assertTrue(lp._is_test_session_id(sid), sid)
+
+        db_path = self.ldir / "pattern_ledger.db"
+        conn = lp._connect_rw(db_path)
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO patterns (
+                    agent_id, pattern_hash, tool_name, exec_basename,
+                    flag_shape, scope_root_class, mutates_disk, touches_network,
+                    payload_bucket, non_promotable, alpha, beta, n_clean, d_sessions,
+                    last_session_id, last_lane, updated_at
+                ) VALUES
+                    ('a', 'all_syn', 'read_file', 'read_file:py', 'Path', 'repo_workspace', 0, 0, '0', 0, 5, 1, 4, 2, 'real-looking-last', 'amber', '2026-01-01'),
+                    ('a', 'mixed', 'read_file', 'read_file:md', 'Path', 'repo_workspace', 0, 0, '0', 0, 8, 1, 7, 3, 'v411-syn', 'amber', '2026-01-01')
+                """
+            )
+            conn.executemany(
+                "INSERT INTO pattern_sessions (agent_id, pattern_hash, session_id, posture, clean_runs, first_seen_at) VALUES (?,?,?,?,?,?)",
+                [
+                    ("a", "all_syn", "77777777-6666-5555-4444-333333333333", "on_clock", 2, "2026-01-01"),
+                    ("a", "all_syn", "serial-rust-9", "on_clock", 2, "2026-01-02"),
+                    ("a", "mixed", "v411-syn", "on_clock", 2, "2026-01-03"),
+                    ("a", "mixed", "2cdb3fe2-67e3-4acc-a82d-dd3c4e5c9b82", "on_clock", 3, "2026-01-02"),
+                    ("a", "mixed", "daf9f2c5-f533-4d7f-b413-d16ebbc514b0", "on_clock", 2, "2026-01-01"),
+                ],
+            )
+            conn.execute(
+                "INSERT INTO pattern_session_days (agent_id, pattern_hash, session_date) VALUES ('a', 'all_syn', '2026-01-01')"
+            )
+            conn.execute(
+                "INSERT INTO pattern_provenance (agent_id, pattern_hash, updated_at) VALUES ('a', 'all_syn', '2026-01-01')"
+            )
+            conn.execute(
+                "INSERT INTO amber_triage_queue (triage_id, agent_id, session_id, pattern_hash, posture, catuskoti, s_score, reasons_json, preview, created_at) "
+                "VALUES ('t1', 'a', 'serial-rust-9', 'all_syn', 'on_clock', 'K4', 0.5, '[]', 'p', '2026-01-01')"
+            )
+        conn.close()
+
+        res = lp.prune_test_noise(self.ldir, dry_run=False)
+        self.assertEqual(res["db_removed"], 1, res)
+        self.assertEqual(res["db_mixed_updated"], 1, res)
+        self.assertEqual(res["db_sessions_removed"], 3, res)
+
+        cache_path = self.ldir / "pattern_priors_cache.json"
+        self.assertTrue(cache_path.is_file())
+        cache_data = json.loads(cache_path.read_text(encoding="utf-8"))
+        self.assertNotIn("a:all_syn", cache_data)
+        self.assertIn("a:mixed", cache_data)
+        self.assertEqual(cache_data["a:mixed"][3], 2)  # recomputed d_sessions
+
+        conn = lp._connect_rw(db_path)
+        mixed_row = conn.execute("SELECT d_sessions, last_session_id FROM patterns WHERE pattern_hash='mixed'").fetchone()
+        self.assertEqual(int(mixed_row["d_sessions"]), 2)
+        self.assertEqual(str(mixed_row["last_session_id"]), "2cdb3fe2-67e3-4acc-a82d-dd3c4e5c9b82")
+        for tbl in ("patterns", "pattern_sessions", "pattern_session_days", "pattern_provenance", "amber_triage_queue"):
+            cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE pattern_hash='all_syn'").fetchone()[0]
+            self.assertEqual(cnt, 0, tbl)
+        conn.close()
+
+    def test_v24_reconcile_demotes_cd_ops_colab_and_swarm_kill(self) -> None:
+        db_path = self.ldir / "pattern_ledger.db"
+        conn = lp._connect_rw(db_path)
+        with conn:
+            conn.executemany(
+                """
+                INSERT INTO patterns (
+                    agent_id, pattern_hash, tool_name, exec_basename,
+                    flag_shape, scope_root_class, mutates_disk, touches_network,
+                    payload_bucket, non_promotable, alpha, beta, n_clean, d_sessions,
+                    last_session_id, last_lane, last_s_score, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                [
+                    ("a", "h_cd", "run_command", "cd", "", "repo_workspace", 0, 0, "small(<1KB)", 0, 12, 2, 10, 3, "real-1", "green", 0.1, "2026-01-01"),
+                    ("a", "h_and", "run_command", "&&", "", "repo_workspace", 0, 0, "small(<1KB)", 0, 12, 2, 10, 3, "real-1", "green", 0.1, "2026-01-01"),
+                    ("a", "h_or", "run_command", "||", "", "repo_workspace", 0, 0, "small(<1KB)", 0, 12, 2, 10, 3, "real-1", "green", 0.1, "2026-01-01"),
+                    ("a", "h_semi", "run_command", ";", "", "repo_workspace", 0, 0, "small(<1KB)", 0, 12, 2, 10, 3, "real-1", "green", 0.1, "2026-01-01"),
+                    ("a", "h_pipe", "run_command", "|", "", "repo_workspace", 0, 0, "small(<1KB)", 0, 12, 2, 10, 3, "real-1", "green", 0.1, "2026-01-01"),
+                    ("a", "h_empty", "run_command", "", "", "repo_workspace", 0, 0, "small(<1KB)", 0, 12, 2, 10, 3, "real-1", "green", 0.1, "2026-01-01"),
+                    ("a", "h_colab", "call_mcp_tool", "colab:execute_code", "Arguments,ServerName,ToolName", "mcp_tool", 0, 1, "0", 0, 12, 2, 10, 3, "real-1", "green", 0.1, "2026-01-01"),
+                    ("a", "h_swarm", "swarm", "kill", "action,name", "control_plane", 0, 0, "0", 0, 12, 2, 10, 3, "real-1", "green", 0.1, "2026-01-01"),
+                    ("a", "h_swarm2", "swarm", "swarm:kill", "action,name", "control_plane", 0, 0, "0", 0, 12, 2, 10, 3, "real-1", "green", 0.1, "2026-01-01"),
+                ],
+            )
+        conn.close()
+
+        rep = lp.reconcile_pattern_hashes(self.ldir, dry_run=False)
+        self.assertEqual(rep["demoted_violations"], 9, rep)
+        conn = lp._connect_rw(db_path)
+        for eb, lane, nprom in conn.execute("SELECT exec_basename, last_lane, non_promotable FROM patterns").fetchall():
+            self.assertEqual(lane, "amber", eb)
+            self.assertEqual(int(nprom), 1, eb)
+        conn.close()
+        self.assertTrue((self.ldir / "pattern_priors_cache.json").is_file())
 
 
 if __name__ == "__main__":

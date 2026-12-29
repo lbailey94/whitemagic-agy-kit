@@ -38,6 +38,9 @@ class PreToolGuardBeaconTests(unittest.TestCase):
         env["WM_SQUEEZE_NO_STATS"] = "1"
         env["WM_HOOK_STATE_DIR"] = str(root / "state")
         env["WM_HANDOFF_CACHE_DIR"] = str(root / "hcache")
+        env["WM_LAKSHMI_DIR"] = str(root / "lakshmi")
+        env["WM_SIM_LEDGER"] = str(root / "sim_ledger.jsonl")
+        env["WM_TEST_MODE"] = "1"
         env["WM_FLEET_BEACONS_PATH"] = str(beacon_path)
         return env
 
