@@ -1462,6 +1462,54 @@ fn extract_top_level_fields(line: &str, wanted: &[&str]) -> HashMap<String, Stri
     out
 }
 
+/// Extract all top-level JSON fields (skipping null values in map) plus ordered/all key list.
+fn extract_all_top_level_fields(line: &str) -> (HashMap<String, String>, Vec<String>) {
+    let mut out = HashMap::new();
+    let mut keys = Vec::new();
+    let bytes = line.trim().as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return (out, keys);
+    }
+    let mut i = 1usize;
+    while i < bytes.len() {
+        i = skip_json_ws(bytes, i);
+        if i >= bytes.len() || bytes[i] == b'}' {
+            break;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'"' {
+            break;
+        }
+        let Some((key, after_key)) = parse_json_str_at(bytes, i) else { break };
+        i = skip_json_ws(bytes, after_key);
+        if i >= bytes.len() || bytes[i] != b':' {
+            break;
+        }
+        i = skip_json_ws(bytes, i + 1);
+        keys.push(key.clone());
+        if i < bytes.len() && bytes[i] == b'"' {
+            let Some((val, end)) = parse_json_str_at(bytes, i) else { break };
+            out.insert(key, val);
+            i = end;
+        } else {
+            let end = skip_json_value(bytes, i);
+            if end > i {
+                if let Ok(tok) = std::str::from_utf8(&bytes[i..end]) {
+                    let t = tok.trim();
+                    if t != "null" {
+                        out.insert(key, t.to_string());
+                    }
+                }
+            }
+            i = end.max(i + 1);
+        }
+    }
+    (out, keys)
+}
+
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = y - if m <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -4789,6 +4837,18 @@ fn evaluate_schedule_guard_in(
     if is_daemon && !cron_expr.is_empty() {
         return None;
     }
+    let timer_cond = args
+        .get("TimerCondition")
+        .map(|s| s.trim().trim_matches('"'))
+        .unwrap_or("");
+    if !timer_cond.is_empty()
+        && !timer_cond.eq_ignore_ascii_case("never")
+        && cron_expr.is_empty()
+        && dur_secs > 0
+        && dur_secs < 120
+    {
+        return None;
+    }
 
     let mut cnt = 1i64;
     if !conv_id.is_empty() {
@@ -6174,31 +6234,33 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
         return;
     }
 
-    let payload = extract_top_level_fields(&stdin_buf, &["toolCall", "conversationId", "stepIdx", "transcriptPath", "cwd", "modelName", "model"]);
+    let payload = extract_top_level_fields(
+        &stdin_buf,
+        &[
+            "toolCall",
+            "conversationId",
+            "conversation_id",
+            "session_id",
+            "agentId",
+            "stepIdx",
+            "transcriptPath",
+            "cwd",
+            "modelName",
+            "model",
+        ],
+    );
     let tc_raw = payload.get("toolCall").map(|s| s.as_str()).unwrap_or("");
     let tc_fields = extract_top_level_fields(tc_raw, &["name", "args", "arguments"]);
     let tool_name = tc_fields.get("name").map(|s| s.as_str()).unwrap_or("");
     let args_raw = tc_fields.get("args").or_else(|| tc_fields.get("arguments")).map(|s| s.as_str()).unwrap_or("");
-    let args = if args_raw.trim_start().starts_with('{') {
-        extract_top_level_fields(
-            args_raw,
-            &[
-                "CommandLine", "command", "verify", "commands", "WaitMsBeforeAsync",
-                "Path", "path", "TargetFile", "file_path", "target_file", "StartLine", "EndLine", "ByteOffset",
-                "edits", "ReplacementChunks", "Action", "TaskId", "token_budget", "limit",
-                "max_content_bytes", "markdown_only", "format", "domain", "cwd",
-                "ServerName", "serverName", "ToolName", "toolName", "tool_name", "Arguments", "arguments",
-                "Url", "url",
-                "action", "fork", "model", "brief", "message", "Content", "content", "body", "TypeName", "Model",
-                "DurationSeconds", "CronExpression", "IsDaemon",
-            ],
-        )
+    let (args, all_arg_keys) = if args_raw.trim_start().starts_with('{') {
+        extract_all_top_level_fields(args_raw)
     } else if !args_raw.is_empty() {
         let mut m = HashMap::new();
         m.insert("command".to_string(), args_raw.to_string());
-        m
+        (m, vec!["command".to_string()])
     } else {
-        HashMap::new()
+        (HashMap::new(), Vec::new())
     };
 
     let cwd = payload.get("cwd").map(|s| s.as_str()).unwrap_or("");
@@ -6380,12 +6442,14 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
                     || low_cmd.contains("tail -f")
                     || low_cmd.contains("colab");
                 if is_long_wait && cur_ctx >= 120_000 {
+                    pretool_fast::record_xp_shadow_rs(tool_name, &args, &all_arg_keys, &payload, &cmds);
                     emit_pretool_allow_overwrite_raw("{\"WaitMsBeforeAsync\":2000}");
                     return;
                 }
             }
             match classify_run_command_rs(cmd_line) {
                 SimpleCmdOutcome::Rewrite(rewritten) => {
+                    pretool_fast::record_xp_shadow_rs(tool_name, &args, &all_arg_keys, &payload, &cmds);
                     emit_pretool_allow_overwrite_raw(&format!("{{\"CommandLine\":\"{}\"}}", json_escape(&rewritten)));
                     return;
                 }
@@ -6394,6 +6458,7 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
                     return;
                 }
                 SimpleCmdOutcome::AllowAsIs => {
+                    pretool_fast::record_xp_shadow_rs(tool_name, &args, &all_arg_keys, &payload, &cmds);
                     let guard = resolve_mandala_guard_mode(guard_override);
                     if should_mandala_wrap_cmd(&guard, cmd_line) {
                         let wrapped = build_mandala_wrapper_cmd(cmd_line, cwd);
@@ -6405,32 +6470,37 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
                 }
             }
         }
+        pretool_fast::record_xp_shadow_rs(tool_name, &args, &all_arg_keys, &payload, &cmds);
         pretool_allow();
         return;
     }
 
     // 3. Native fast-paths
     if tool_name == "read_file" {
+        pretool_fast::record_xp_shadow_rs(tool_name, &args, &all_arg_keys, &payload, &cmds);
         handle_read_file_rs(&args, transcript, conv_id, step_idx, cwd);
         return;
     }
     if tool_name == "manage_task" {
+        pretool_fast::record_xp_shadow_rs(tool_name, &args, &all_arg_keys, &payload, &cmds);
         handle_manage_task_rs(&args, conv_id, step_idx);
         return;
     }
     if tool_name == "schedule" {
+        pretool_fast::record_xp_shadow_rs(tool_name, &args, &all_arg_keys, &payload, &cmds);
         handle_schedule_rs(&args, conv_id, step_idx, cur_ctx);
         return;
     }
     if tool_name == "call_mcp_tool" {
-        pretool_fast::handle_call_mcp_tool_rs(&args, cwd, fallback_py, &stdin_buf);
+        pretool_fast::handle_call_mcp_tool_rs(&args, &all_arg_keys, &payload, &cmds, cwd, fallback_py, &stdin_buf);
         return;
     }
     if tool_name == "webview_browser" {
-        pretool_fast::handle_webview_browser_rs(&args, cur_ctx, v_regime);
+        pretool_fast::handle_webview_browser_rs(&args, &all_arg_keys, &payload, &cmds, cur_ctx, v_regime);
         return;
     }
     if tool_name == "update_steps" {
+        pretool_fast::record_xp_shadow_rs(tool_name, &args, &all_arg_keys, &payload, &cmds);
         pretool_fast::handle_update_steps_rs(conv_id);
         return;
     }
@@ -6458,10 +6528,12 @@ fn run_pre_tool(fallback_py: Option<&str>, host: HostKind, event: Option<&str>, 
                 return;
             }
         }
+        pretool_fast::record_xp_shadow_rs(tool_name, &args, &all_arg_keys, &payload, &cmds);
         handle_whitemagic_mcp_rs(tool_name, &args);
         return;
     }
 
+    pretool_fast::record_xp_shadow_rs(tool_name, &args, &all_arg_keys, &payload, &cmds);
     pretool_allow();
 }
 
@@ -7071,6 +7143,23 @@ mod tests {
         let r3 = evaluate_schedule_guard_in(&dir, &a_cron, "sched-conv-4", 20, 55_000, 1000);
         assert!(r3.as_deref().unwrap_or("").contains("[Schedule Anti-Poll Guard]"));
 
+        // Event-driven short timer (TimerCondition != "never" and DurationSeconds < 120) allowed repeatedly without polluting poll counter
+        let mut a_ev = HashMap::new();
+        a_ev.insert("DurationSeconds".to_string(), "60".to_string());
+        a_ev.insert("TimerCondition".to_string(), "any".to_string());
+        for step in [10, 12, 14] {
+            assert!(evaluate_schedule_guard_in(&dir, &a_ev, "sched-conv-ev", step, 90_000, 1000 + step).is_none());
+        }
+        // TimerCondition == "never" is still treated as blind poll
+        let mut a_never = HashMap::new();
+        a_never.insert("DurationSeconds".to_string(), "60".to_string());
+        a_never.insert("TimerCondition".to_string(), "never".to_string());
+        assert!(evaluate_schedule_guard_in(&dir, &a_never, "sched-conv-never", 10, 90_000, 1000).is_none());
+        assert!(evaluate_schedule_guard_in(&dir, &a_never, "sched-conv-never", 12, 90_000, 1020)
+            .as_deref()
+            .unwrap_or("")
+            .contains("repeated schedule() poll #2"));
+
         // Tracked session detection via active_binding.json
         let wf = dir.join("wf");
         fs::create_dir_all(wf.join("my_track")).unwrap();
@@ -7114,5 +7203,85 @@ mod tests {
             8000,
         );
         assert_eq!(k_dash_c, k_dash_c_2);
+    }
+
+    #[test]
+    fn test_xp_shadow_canonical_skeleton_and_draft_parity_rs() {
+        let dir = env::temp_dir().join(format!("wm_squeeze_xp_rs_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Control-plane & MCP scope classification
+        let mut a_swarm = HashMap::new();
+        a_swarm.insert("action".to_string(), "status".to_string());
+        let k_swarm = vec!["action".to_string()];
+        let s_swarm = pretool_fast::canonical_skeleton_rs("swarm", &a_swarm, &k_swarm, &HashMap::new(), &[]);
+        assert_eq!(s_swarm.exec_basename, "status");
+        assert_eq!(s_swarm.scope_root_class, "control_plane");
+
+        let mut a_mcp = HashMap::new();
+        a_mcp.insert("ServerName".to_string(), "whitemagic".to_string());
+        a_mcp.insert("ToolName".to_string(), "memory_recall".to_string());
+        a_mcp.insert("Arguments".to_string(), "{}".to_string());
+        let k_mcp = vec!["ServerName".to_string(), "ToolName".to_string(), "Arguments".to_string()];
+        let s_mcp = pretool_fast::canonical_skeleton_rs("call_mcp_tool", &a_mcp, &k_mcp, &HashMap::new(), &[]);
+        assert_eq!(s_mcp.exec_basename, "whitemagic:memory_recall");
+        assert_eq!(s_mcp.scope_root_class, "mcp_tool");
+
+        // 2. Reversible draft 64KB ceiling in shared_drafts and .gemini/antigravity/scratch/
+        let draft_content = "x".repeat(40_000);
+        let mut a_draft = HashMap::new();
+        a_draft.insert("Path".to_string(), "/home/lucas/.gemini/antigravity/scratch/report.md".to_string());
+        a_draft.insert("Content".to_string(), draft_content.clone());
+        let k_draft = vec!["Path".to_string(), "Content".to_string()];
+        let s_draft = pretool_fast::canonical_skeleton_rs("write_file", &a_draft, &k_draft, &HashMap::new(), &[]);
+        assert_eq!(s_draft.scope_root_class, "agy_scratch");
+        assert_eq!(s_draft.payload_bucket, "medium(<64KB)");
+        assert!(pretool_fast::check_large_write_guard_rs("write_file", &a_draft).is_none());
+
+        // 3. Kekkai fixture isolation (101.13.4.119 and evil-c2.example.org)
+        assert!(pretool_fast::is_kekkai_test_fixture_rs("curl http://101.13.4.119/x", ""));
+        assert!(pretool_fast::is_kekkai_test_fixture_rs("", "evil-c2.example.org"));
+
+        // 4. Write pattern_priors_cache.json and verify record_xp_shadow_rs writes green lane
+        let cache_json = format!(
+            "{{\"hydrogen-builder:{}\":[20.0,1.0,12,3,false]}}",
+            s_swarm.pattern_hash
+        );
+        fs::write(dir.join("pattern_priors_cache.json"), cache_json).unwrap();
+        let shadow_log = dir.join("xp_shadow_observations.jsonl");
+        let prev_ldir = env::var("WM_LAKSHMI_DIR").ok();
+        let prev_slog = env::var("WM_XP_SHADOW_LOG").ok();
+        let prev_off = env::var("WM_XP_SHADOW_OFF").ok();
+        env::set_var("WM_LAKSHMI_DIR", &dir);
+        env::set_var("WM_XP_SHADOW_LOG", &shadow_log);
+        env::remove_var("WM_XP_SHADOW_OFF");
+        pretool_fast::record_xp_shadow_rs("swarm", &a_swarm, &k_swarm, &HashMap::new(), &[]);
+        if let Some(ref v) = prev_ldir { env::set_var("WM_LAKSHMI_DIR", v); } else { env::remove_var("WM_LAKSHMI_DIR"); }
+        if let Some(ref v) = prev_slog { env::set_var("WM_XP_SHADOW_LOG", v); } else { env::remove_var("WM_XP_SHADOW_LOG"); }
+        if let Some(ref v) = prev_off { env::set_var("WM_XP_SHADOW_OFF", v); } else { env::remove_var("WM_XP_SHADOW_OFF"); }
+
+        let logged = fs::read_to_string(&shadow_log).unwrap();
+        assert!(logged.contains(&s_swarm.pattern_hash));
+        assert!(logged.contains("\"lane\":\"green\""));
+        assert!(logged.contains("\"triage_status\":\"auto_green\""));
+
+        // 5. Latency check: 100 calls p95 < 1.0ms
+        env::set_var("WM_LAKSHMI_DIR", &dir);
+        env::set_var("WM_XP_SHADOW_LOG", &shadow_log);
+        let mut times_ms = Vec::with_capacity(100);
+        for _ in 0..100 {
+            let t0 = Instant::now();
+            pretool_fast::record_xp_shadow_rs("swarm", &a_swarm, &k_swarm, &HashMap::new(), &[]);
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        if let Some(ref v) = prev_ldir { env::set_var("WM_LAKSHMI_DIR", v); } else { env::remove_var("WM_LAKSHMI_DIR"); }
+        if let Some(ref v) = prev_slog { env::set_var("WM_XP_SHADOW_LOG", v); } else { env::remove_var("WM_XP_SHADOW_LOG"); }
+        if let Some(ref v) = prev_off { env::set_var("WM_XP_SHADOW_OFF", v); } else { env::remove_var("WM_XP_SHADOW_OFF"); }
+        times_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p95 = times_ms[94];
+        assert!(p95 < 1.0, "record_xp_shadow_rs p95={:.3}ms >= 1.0ms", p95);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -148,6 +148,23 @@ def test_schedule_anti_poll_guard_py_and_rust_parity(tmp_path: Path) -> None:
         )
         assert out_opt.get("decision") == "allow", f"{label}: {out_opt}"
 
+        # 6. Event-driven short timer (TimerCondition != "never" and DurationSeconds < 120) allowed repeatedly
+        for idx in range(3):
+            out_ev = _run_hook(
+                cmd,
+                {
+                    "conversationId": f"{label}-conv-ev",
+                    "stepIdx": 10 + idx * 2,
+                    "transcriptPath": str(tp_hi),
+                    "toolCall": {
+                        "name": "schedule",
+                        "args": {"DurationSeconds": 60, "TimerCondition": "any", "Prompt": "wake on msg"},
+                    },
+                },
+                env,
+            )
+            assert out_ev.get("decision") == "allow", f"{label} ev#{idx}: {out_ev}"
+
 
 def test_untracked_pre200k_cliff_alert_hud_py_and_rust(tmp_path: Path) -> None:
     wf = tmp_path / "waterfall"

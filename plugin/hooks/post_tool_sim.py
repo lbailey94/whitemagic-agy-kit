@@ -144,6 +144,23 @@ def _update_serial_streak(conv_id: str, tool_name: str, mcp_tool_name: str) -> N
         pass
 
 
+def _is_reversible_draft_path(raw_path: str) -> bool:
+    """Return True for .md/.json drafts under SharedWorkspace/drafts/, antigravity/brain/*/scratch/, or .gemini/antigravity/scratch/."""
+    import re
+
+    norm = str(raw_path or "").replace("\\", "/").strip()
+    if not norm:
+        return False
+    low = norm.lower()
+    if not (low.endswith(".md") or low.endswith(".json")):
+        return False
+    if "/sharedworkspace/drafts/" in low or low.startswith("sharedworkspace/drafts/"):
+        return True
+    if "/.gemini/antigravity/scratch/" in low or low.startswith(".gemini/antigravity/scratch/"):
+        return True
+    return bool(re.search(r"(?:^|/)antigravity/brain/[^/]+/scratch/", low))
+
+
 def main():
     try:
         payload = json.loads(sys.stdin.read() or "{}")
@@ -197,17 +214,29 @@ def main():
         else ""
     )
 
+    target_path = str(
+        args.get("Path")
+        or args.get("path")
+        or args.get("TargetFile")
+        or args.get("file_path")
+        or args.get("target_file")
+        or ""
+    )
+    write_cap = 65536 if _is_reversible_draft_path(target_path) else 25000
+    write_bytes = len(write_content.encode("utf-8")) if write_content else 0
+    edit_bytes = len(edit_content.encode("utf-8")) if edit_content else 0
+
     spill_bytes = 0
     spill_kind = ""
     if not err:
         if len(out_str) > 16000:
             spill_bytes = len(out_str)
             spill_kind = "output_spill"
-        elif len(write_content) > 25000:
-            spill_bytes = len(write_content)
+        elif write_bytes > write_cap:
+            spill_bytes = write_bytes
             spill_kind = "large_write_file"
-        elif len(edit_content) > 25000:
-            spill_bytes = len(edit_content)
+        elif edit_bytes > write_cap:
+            spill_bytes = edit_bytes
             spill_kind = "large_edit_file"
 
     if err or spill_bytes > 0:

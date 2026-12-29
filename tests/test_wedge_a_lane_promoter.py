@@ -613,6 +613,147 @@ class WedgeALanePromoterTests(unittest.TestCase):
         p95 = times_ms[int(0.95 * (len(times_ms) - 1))]
         self.assertLess(p95, 3.0, f"evaluate_tool_call p95={p95:.3f}ms >= 3.0ms")
 
+    def test_green_lane_expansion_reversible_drafts_and_red_invariants(self) -> None:
+        lp.clock_in(self.ldir)
+        draft_40k = "d" * 40_000
+        cases = [
+            ("write_file", {"Path": "/home/lucas/SharedWorkspace/drafts/spec.md", "Content": draft_40k}, {}, 10, "shared_drafts"),
+            ("write_file", {"Path": "/home/lucas/.gemini/antigravity/scratch/notes.json", "Content": draft_40k}, {}, 10, "agy_scratch"),
+            ("write_file", {"Path": "/home/lucas/SharedWorkspace/board/msg.md", "Content": "hi"}, {}, 10, "shared_board"),
+            ("swarm", {"action": "status"}, {"cwd": "/home/lucas"}, 5, "control_plane"),
+            ("call_mcp_tool", {"ServerName": "whitemagic", "ToolName": "memory_recall", "Arguments": "{}"}, {"cwd": "/home/lucas"}, 5, "mcp_tool"),
+            ("mcp_whitemagic_memory_recall", {"query": "wedge", "limit": 3}, {"cwd": "/home/lucas"}, 5, "mcp_tool"),
+        ]
+        for tool_name, t_args, extra_pl, n_runs, exp_scope in cases:
+            skel = lp.canonical_skeleton(tool_name, t_args, extra_pl)
+            self.assertEqual(skel["scope_root_class"], exp_scope, (tool_name, skel))
+            for idx in range(n_runs):
+                pl = dict(extra_pl, conversationId=f"exp-s{idx % 2}", agentId="hydrogen-builder")
+                res = lp.record_verified_outcome(
+                    tool_name=tool_name,
+                    args=t_args,
+                    payload=pl,
+                    exit_code=0,
+                    maker_id="hydrogen-builder",
+                    checker_id="fresh-verifier",
+                    posture="on_clock",
+                    lakshmi_dir=self.ldir,
+                )
+                self.assertTrue(res["accepted"], res)
+            ev = lp.evaluate_tool_call(tool_name, t_args, dict(extra_pl, conversationId="exp-s1"), lakshmi_dir=self.ldir)
+            self.assertEqual(ev["lane"], "green", (tool_name, ev))
+
+        # system_or_external & gemini_config stay OUT of SAFE_SCOPE_CLASSES
+        for unsafe_path, exp_unsafe_scope in (
+            ("/etc/hosts", "system_or_external"),
+            ("/home/lucas/.gemini/config/settings.json", "gemini_config"),
+        ):
+            skel_u = lp.canonical_skeleton("read_file", {"Path": unsafe_path}, {})
+            self.assertEqual(skel_u["scope_root_class"], exp_unsafe_scope)
+            for idx in range(5):
+                lp.record_verified_outcome(
+                    tool_name="read_file",
+                    args={"Path": unsafe_path},
+                    payload={"conversationId": f"unsafe-s{idx % 2}"},
+                    exit_code=0,
+                    maker_id="hydrogen-builder",
+                    checker_id="fresh-verifier",
+                    posture="on_clock",
+                    lakshmi_dir=self.ldir,
+                )
+            ev_u = lp.evaluate_tool_call("read_file", {"Path": unsafe_path}, {"conversationId": "unsafe-s1"}, lakshmi_dir=self.ldir)
+            self.assertEqual(ev_u["lane"], "amber", ev_u)
+
+        # RED invariants stay 100% locked
+        red_invariants = [
+            ("run_command", {"CommandLine": "git push origin feat/test"}),
+            ("run_command", {"CommandLine": "jj git push"}),
+            ("run_command", {"CommandLine": "kubectl apply -f prod.yaml"}),
+            ("run_command", {"CommandLine": "runpod create pod --gpu-type A100"}),
+            ("call_mcp_tool", {"ServerName": "colab", "ToolName": "create_runtime", "Arguments": "{}"}),
+            ("swarm", {"action": "add", "model": "claude-sonnet-4", "brief": "work"}),
+            ("mcp_grok_grok_dispatch", {"tasks": []}),
+            ("run_command", {"CommandLine": "gcloud ai models list"}),
+            ("swarm", {"action": "add", "brief": "apply for Corrigibility R2 grant"}),
+            ("run_command", {"CommandLine": "NO_CLAUDE=0 python3 run.py"}),
+        ]
+        for t_name, t_args in red_invariants:
+            ev_r = lp.evaluate_tool_call(t_name, t_args, lakshmi_dir=self.ldir)
+            self.assertEqual(ev_r["lane"], "red", (t_name, t_args, ev_r))
+
+    def test_reconcile_pattern_hashes_migration(self) -> None:
+        import hashlib
+        import sqlite3
+
+        db_path = lp.pattern_db_path(self.ldir)
+        con = sqlite3.connect(db_path)
+        old_canon = ["swarm", "status", "action", "workspace_or_other", False, False, "0"]
+        old_hash = hashlib.sha256(json.dumps(old_canon, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest()
+        con.execute(
+            """
+            INSERT INTO patterns (
+                agent_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class,
+                mutates_disk, touches_network, payload_bucket, alpha, beta, n_clean, d_sessions,
+                non_promotable, last_session_id, last_lane, last_s_score, promoted_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "hydrogen-builder", old_hash, "swarm", "status", "action", "workspace_or_other",
+                0, 0, "0", 8.0, 2.0, 7, 2, 0, "leg-1", "amber", 0.25, None, "2026-12-29T00:00:00Z",
+            ),
+        )
+        con.execute(
+            "INSERT INTO pattern_sessions VALUES (?,?,?,?,?,?)",
+            ("hydrogen-builder", old_hash, "leg-1", "on_clock", 4, "2026-12-29T00:00:00Z"),
+        )
+        con.execute(
+            "INSERT INTO pattern_sessions VALUES (?,?,?,?,?,?)",
+            ("hydrogen-builder", old_hash, "leg-2", "on_clock", 3, "2026-12-29T00:00:00Z"),
+        )
+        con.execute(
+            "INSERT INTO pattern_provenance VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("hydrogen-builder", old_hash, 7, 2, 0, 0, 0, 0, "K1", "2026-12-29T00:00:00Z"),
+        )
+        con.commit()
+        con.close()
+
+        p_rec = subprocess.run(
+            [sys.executable, str(CLI_PROMOTER), "--lakshmi-dir", str(self.ldir), "reconcile-hashes", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        rep = json.loads(p_rec.stdout)
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["migrated"], 1, rep)
+
+        new_skel = lp.canonical_skeleton("swarm", {"action": "status"}, {"cwd": "/home/lucas"})
+        new_hash = new_skel["pattern_hash"]
+        self.assertNotEqual(new_hash, old_hash)
+
+        con = sqlite3.connect(db_path)
+        row = con.execute(
+            "SELECT scope_root_class, alpha, beta, n_clean, d_sessions, last_lane FROM patterns WHERE agent_id=? AND pattern_hash=?",
+            ("hydrogen-builder", new_hash),
+        ).fetchone()
+        ps_cnt = con.execute(
+            "SELECT COUNT(*) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=?",
+            ("hydrogen-builder", new_hash),
+        ).fetchone()[0]
+        con.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], "control_plane")
+        self.assertAlmostEqual(row[1], 8.0)
+        self.assertAlmostEqual(row[2], 2.0)
+        self.assertEqual(row[3], 7)
+        self.assertEqual(row[4], 2)
+        self.assertEqual(row[5], "green")
+        self.assertEqual(ps_cnt, 2)
+
+        cache_data = json.loads((self.ldir / "pattern_priors_cache.json").read_text(encoding="utf-8"))
+        self.assertIn(f"hydrogen-builder:{new_hash}", cache_data)
+
 
 if __name__ == "__main__":
     unittest.main()
