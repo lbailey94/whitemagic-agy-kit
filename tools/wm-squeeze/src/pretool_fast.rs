@@ -2085,6 +2085,103 @@ fn has_real_output_redirect_rs(first_line: &str) -> bool {
     cleaned.contains('>')
 }
 
+fn is_env_assignment_rs(tok: &str) -> bool {
+    let Some((name, _)) = tok.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(c0) = chars.next() else {
+        return false;
+    };
+    if !(c0.is_ascii_alphabetic() || c0 == '_') {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+fn unfold_and_scan_shell_rs(cmd: &str) -> (String, bool, bool, bool) {
+    let chars: Vec<char> = cmd.chars().collect();
+    let n = chars.len();
+    let mut unfolded = String::with_capacity(cmd.len());
+    let mut outer = String::with_capacity(cmd.len());
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut has_unquoted_nl = false;
+    let mut has_cmd_subst = false;
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+        if ch == '\\' && !in_sq {
+            if i + 1 < n && chars[i + 1] == '\n' {
+                unfolded.push(' ');
+                outer.push(' ');
+                i += 2;
+                continue;
+            }
+            if i + 2 < n && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                unfolded.push(' ');
+                outer.push(' ');
+                i += 3;
+                continue;
+            }
+            if i + 1 < n {
+                unfolded.push(ch);
+                unfolded.push(chars[i + 1]);
+                outer.push(' ');
+                outer.push(' ');
+                i += 2;
+                continue;
+            }
+        }
+        if ch == '\'' && !in_dq {
+            in_sq = !in_sq;
+            unfolded.push(ch);
+            outer.push(' ');
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_sq {
+            in_dq = !in_dq;
+            unfolded.push(ch);
+            outer.push(' ');
+            i += 1;
+            continue;
+        }
+        unfolded.push(ch);
+        if !in_sq && (ch == '`' || (ch == '$' && i + 1 < n && chars[i + 1] == '(')) {
+            has_cmd_subst = true;
+        }
+        if in_sq || in_dq {
+            outer.push(' ');
+        } else {
+            if ch == '\n' {
+                has_unquoted_nl = true;
+            }
+            outer.push(ch);
+        }
+        i += 1;
+    }
+    let mut outer_cleaned = outer;
+    for pat in [
+        "&>/dev/null",
+        "2>/dev/null",
+        "1>/dev/null",
+        ">/dev/null",
+        "2>&1",
+        "1>&2",
+        ">&2",
+        ">&1",
+    ] {
+        outer_cleaned = outer_cleaned.replace(pat, " ");
+    }
+    let has_chain_op = outer_cleaned.contains("&&")
+        || outer_cleaned.contains("||")
+        || outer_cleaned.contains(';')
+        || outer_cleaned.contains('|')
+        || outer_cleaned.contains('&');
+    (unfolded, has_unquoted_nl, has_cmd_subst, has_chain_op)
+}
+
 pub(crate) fn canonical_skeleton_rs(
     tool_name: &str,
     args: &HashMap<String, String>,
@@ -2100,8 +2197,13 @@ pub(crate) fn canonical_skeleton_rs(
 
     if let Some(cmd0_raw) = cmds.first() {
         let cmd0 = cmd0_raw.trim();
-        let first_line = cmd0.split('\n').next().unwrap_or("");
-        let lower0 = cmd0.to_ascii_lowercase();
+        let (cmd0_unfolded, has_unquoted_nl, has_cmd_subst, has_chain_op) =
+            unfold_and_scan_shell_rs(cmd0);
+        let first_line = cmd0_unfolded.split('\n').next().unwrap_or("");
+        if has_unquoted_nl || has_cmd_subst || has_chain_op {
+            non_promotable = true;
+        }
+        let lower0 = cmd0_unfolded.to_ascii_lowercase();
         if [
             "| sh", "| bash", "| zsh", "| python", "| python3", "| node", "| perl", "| ruby",
             "|sh", "|bash", "|zsh", "|python", "|python3", "|node", "|perl", "|ruby",
@@ -2114,9 +2216,14 @@ pub(crate) fn canonical_skeleton_rs(
         let raw_toks = shlex_split_safe_rs(first_line);
         let mut idx = 0usize;
         while idx < raw_toks.len()
-            && ((raw_toks[idx].contains('=') && !raw_toks[idx].starts_with('-'))
+            && (is_env_assignment_rs(&raw_toks[idx])
                 || matches!(raw_toks[idx].as_str(), "env" | "command" | "nice"))
         {
+            if is_env_assignment_rs(&raw_toks[idx])
+                && (raw_toks[idx].contains("$(") || raw_toks[idx].contains('`'))
+            {
+                non_promotable = true;
+            }
             idx += 1;
         }
         let rest: &[String] = if idx < raw_toks.len() {
@@ -2178,7 +2285,26 @@ pub(crate) fn canonical_skeleton_rs(
             non_promotable = true;
         } else if matches!(
             exec_basename.as_str(),
-            "eval" | "sudo" | "su" | "doas" | "set" | "source" | "." | "exec" | "for" | "while" | "until" | "if" | "case" | "xargs"
+            "eval"
+                | "sudo"
+                | "su"
+                | "doas"
+                | "set"
+                | "source"
+                | "."
+                | "exec"
+                | "for"
+                | "while"
+                | "until"
+                | "if"
+                | "case"
+                | "xargs"
+                | "cd"
+                | "&&"
+                | "||"
+                | ";"
+                | "|"
+                | ""
         ) {
             non_promotable = true;
         }
@@ -2310,8 +2436,28 @@ pub(crate) fn canonical_skeleton_rs(
     }
     let scope_root_class = classify_scope_root_rs(&target_path, cwd_str, tool_name).to_string();
 
-    let mutates_disk = cmd_mutates || XP_MUTATING_TOOLS.contains(&tool_name) || tool_name.ends_with("_apply_edits");
-    let touches_network = cmd_network || XP_NETWORK_TOOLS.contains(&tool_name);
+    let mut mutates_disk = cmd_mutates || XP_MUTATING_TOOLS.contains(&tool_name) || tool_name.ends_with("_apply_edits");
+    let mut touches_network = cmd_network || XP_NETWORK_TOOLS.contains(&tool_name);
+    let eb_low = exec_basename.to_ascii_lowercase();
+    if tool_name == "call_mcp_tool"
+        && matches!(
+            eb_low.as_str(),
+            "colab:execute_code"
+                | "colab:create_runtime"
+                | "colab:delete_runtime"
+                | "colab:create_session"
+                | "colab:delete_session"
+        )
+    {
+        non_promotable = true;
+        touches_network = true;
+    } else if tool_name == "swarm" && eb_low == "kill" {
+        mutates_disk = true;
+        non_promotable = true;
+    } else if tool_name == "manage_subagents" && matches!(eb_low.as_str(), "kill" | "kill_all") {
+        mutates_disk = true;
+        non_promotable = true;
+    }
 
     let payload_text = args
         .get("Content")
@@ -2719,5 +2865,134 @@ mod wedge_a_v23_tests {
         assert!(json_has_truthy_key_rs(r#"{"mcpServers":{"whitemagic":{"env":{"WM_READ_ONLY": "true"}}}}"#, "WM_READ_ONLY"));
         assert!(json_has_truthy_key_rs(r#"{"mcpServers":{"whitemagic":{"env":{"WM_READ_ONLY": true}}}}"#, "WM_READ_ONLY"));
         assert!(!json_has_truthy_key_rs(r#"{"mcpServers":{"whitemagic":{"env":{"WM_READ_ONLY":"0"}}}}"#, "WM_READ_ONLY"));
+    }
+
+    #[test]
+    fn test_v24_shell_chaining_substitution_and_continuation_parity() {
+        let mut args = HashMap::new();
+        let cont = "wm-sim log \\\n --domain harness";
+        args.insert("CommandLine".to_string(), cont.to_string());
+        let mut payload = HashMap::new();
+        payload.insert("cwd".to_string(), "/tmp".to_string());
+        let sk_cont = canonical_skeleton_rs(
+            "run_command",
+            &args,
+            &["CommandLine".to_string()],
+            &payload,
+            &[cont.to_string()],
+        );
+        assert_eq!(sk_cont.exec_basename, "wm-sim");
+        assert!(sk_cont.flag_shape.contains("--domain"));
+        assert!(!sk_cont.non_promotable);
+
+        for bad in [
+            "echo a\necho b",
+            "git status && echo ok",
+            "git status || true",
+            "git status; id",
+            "git status | cat",
+            "sleep 1 &",
+            "echo $(id)",
+            "echo `id`",
+            "echo \"$(id)\"",
+            "FOO=$(id) echo hi",
+            "FOO=`id` echo hi",
+            "cd /tmp",
+            "echo ok 2>&1 | head",
+        ] {
+            let mut a = HashMap::new();
+            a.insert("CommandLine".to_string(), bad.to_string());
+            let sk = canonical_skeleton_rs(
+                "run_command",
+                &a,
+                &["CommandLine".to_string()],
+                &payload,
+                &[bad.to_string()],
+            );
+            assert!(sk.non_promotable, "expected non_promotable for {}", bad);
+        }
+
+        for ok in [
+            "grep \"a|b\" /tmp/f.txt",
+            "echo \"a && b; c\"",
+            "git status 2>&1",
+            "git status &>/dev/null",
+            "pytest -q >/dev/null 2>&1",
+            "WM_FOO=bar pytest -q",
+        ] {
+            let mut a = HashMap::new();
+            a.insert("CommandLine".to_string(), ok.to_string());
+            let sk = canonical_skeleton_rs(
+                "run_command",
+                &a,
+                &["CommandLine".to_string()],
+                &payload,
+                &[ok.to_string()],
+            );
+            assert!(!sk.non_promotable, "expected promotable for {}", ok);
+        }
+
+        let mut a_eq = HashMap::new();
+        a_eq.insert("CommandLine".to_string(), "1bad=x pytest -q".to_string());
+        let sk_eq = canonical_skeleton_rs(
+            "run_command",
+            &a_eq,
+            &["CommandLine".to_string()],
+            &payload,
+            &["1bad=x pytest -q".to_string()],
+        );
+        assert_eq!(sk_eq.exec_basename, "1bad=x");
+    }
+
+    #[test]
+    fn test_v24_remote_compute_and_destructive_control_plane_parity() {
+        let payload = HashMap::new();
+        for verb in [
+            "execute_code",
+            "create_runtime",
+            "delete_runtime",
+            "create_session",
+            "delete_session",
+        ] {
+            let mut a = HashMap::new();
+            a.insert("ServerName".to_string(), "colab".to_string());
+            a.insert("ToolName".to_string(), verb.to_string());
+            let sk = canonical_skeleton_rs(
+                "call_mcp_tool",
+                &a,
+                &["ServerName".to_string(), "ToolName".to_string()],
+                &payload,
+                &[],
+            );
+            assert_eq!(sk.exec_basename, format!("colab:{}", verb));
+            assert!(sk.non_promotable, "{}", verb);
+            assert!(sk.touches_network, "{}", verb);
+        }
+
+        let mut a_sw = HashMap::new();
+        a_sw.insert("action".to_string(), "kill".to_string());
+        let sk_sw = canonical_skeleton_rs("swarm", &a_sw, &["action".to_string()], &payload, &[]);
+        assert!(sk_sw.mutates_disk);
+        assert!(sk_sw.non_promotable);
+
+        let mut a_sw_ok = HashMap::new();
+        a_sw_ok.insert("action".to_string(), "status".to_string());
+        let sk_sw_ok = canonical_skeleton_rs("swarm", &a_sw_ok, &["action".to_string()], &payload, &[]);
+        assert!(!sk_sw_ok.mutates_disk);
+        assert!(!sk_sw_ok.non_promotable);
+
+        for act in ["kill", "kill_all"] {
+            let mut a_ms = HashMap::new();
+            a_ms.insert("Action".to_string(), act.to_string());
+            let sk_ms = canonical_skeleton_rs(
+                "manage_subagents",
+                &a_ms,
+                &["Action".to_string()],
+                &payload,
+                &[],
+            );
+            assert!(sk_ms.mutates_disk, "{}", act);
+            assert!(sk_ms.non_promotable, "{}", act);
+        }
     }
 }
