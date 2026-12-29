@@ -22,6 +22,8 @@ def _run_pre_tool(payload: dict, env_overrides: dict | None = None) -> dict:
     env.pop("WM_ALLOW_RO_MCP_MUTATION", None)
     env.pop("RED_LANE", None)
     env.pop("WM_READ_ONLY", None)
+    env["WM_TEST_MODE"] = "1"
+    env["WM_XP_SHADOW_OFF"] = "1"
     env["WM_TRICAMERAL_AMBIENT_OFF"] = "1"
     env["WM_SECRET_PREFLIGHT_OFF"] = "1"
     env["WM_CITADEL_IOC_OFF"] = "1"
@@ -44,6 +46,7 @@ def _run_session_start(payload: dict, env_overrides: dict | None = None) -> str:
     env = os.environ.copy()
     env.pop("WM_AGY_BENCH_VANILLA", None)
     env.pop("WM_READ_ONLY", None)
+    env["WM_TEST_MODE"] = "1"
     env["WM_LOCAL_TELEMETRY_OFF"] = "1"
     env["WM_SESSION_START_SKIP_GEN3"] = "1"
     env["WM_SESSION_START_SKIP_WATERFALL"] = "1"

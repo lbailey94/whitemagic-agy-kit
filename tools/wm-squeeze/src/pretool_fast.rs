@@ -1518,6 +1518,52 @@ pub(crate) fn build_rollover_nudge_rs(conv_id: &str, cur_ctx: u64, regime: &str,
     )
 }
 
+fn is_truthy_ro_val(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+fn json_has_truthy_key_rs(cfg: &str, key: &str) -> bool {
+    let needle = format!("\"{}\"", key);
+    let mut search_from = 0usize;
+    while let Some(pos) = cfg[search_from..].find(&needle) {
+        let after_key = search_from + pos + needle.len();
+        let rest = cfg[after_key..].trim_start();
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let val_part = after_colon.trim_start();
+            if let Some(quoted) = val_part.strip_prefix('"') {
+                if let Some(end_q) = quoted.find('"') {
+                    if is_truthy_ro_val(&quoted[..end_q]) {
+                        return true;
+                    }
+                }
+            } else if val_part.len() >= 4 && val_part[..4].eq_ignore_ascii_case("true") {
+                return true;
+            }
+        }
+        search_from = after_key;
+    }
+    let low = cfg.to_ascii_lowercase();
+    low.contains("wm_read_only=1") || low.contains("wm_read_only=true")
+}
+
+fn is_whitemagic_mcp_readonly_rs() -> bool {
+    if let Ok(v) = env::var("WM_READ_ONLY") {
+        if is_truthy_ro_val(&v) {
+            return true;
+        }
+    }
+    let cfg_p = env::var("WM_MCP_CONFIG_PATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{}/.gemini/config/mcp_config.json", env::var("HOME").unwrap_or_default()));
+    if let Ok(cfg) = fs::read_to_string(cfg_p) {
+        if cfg.contains("--read-only") || cfg.contains("--readonly") || json_has_truthy_key_rs(&cfg, "WM_READ_ONLY") {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn handle_call_mcp_tool_rs(
     args: &HashMap<String, String>,
     all_arg_keys: &[String],
@@ -1572,20 +1618,13 @@ pub(crate) fn handle_call_mcp_tool_rs(
     if srv_low == "whitemagic"
         && matches!(tool_low.as_str(), "session_checkpoint" | "memory_remember" | "session_record" | "galaxy_fork" | "mesh_sync")
         && env::var("WM_ALLOW_RO_MCP_MUTATION").ok().as_deref() != Some("1")
+        && is_whitemagic_mcp_readonly_rs()
     {
-        let cfg_p = env::var("WM_MCP_CONFIG_PATH")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("{}/.gemini/config/mcp_config.json", env::var("HOME").unwrap_or_default()));
-        if let Ok(cfg) = fs::read_to_string(cfg_p) {
-            if cfg.contains("--read-only") || cfg.contains("--readonly") {
-                pretool_decision(
-                    "deny",
-                    &format!("[MCP Precondition Guard] Blocked `call_mcp_tool({}/{})`: local `whitemagic` MCP server runs in read-only mode (mutations refused). Use `wm3` CLI instead.", server, mtool),
-                );
-                return;
-            }
-        }
+        pretool_decision(
+            "deny",
+            &format!("[MCP Precondition Guard] Blocked `call_mcp_tool({}/{})`: local `whitemagic` MCP server runs in read-only mode (mutations refused). Use `wm3` CLI instead.", server, mtool),
+        );
+        return;
     }
     if let Some((dec, reason)) = check_edict_lease_guard_rs("call_mcp_tool", args, payload_cwd) {
         pretool_decision(dec, &reason);
@@ -1662,6 +1701,7 @@ const XP_CONTROL_PLANE_TOOLS: &[&str] = &[
     "swarm",
     "invoke_subagent",
     "send_message",
+    "post_message",
     "schedule",
     "manage_task",
     "manage_subagents",
@@ -1772,6 +1812,89 @@ fn shlex_split_safe_rs(cmd: &str) -> Vec<String> {
     cmd.split_whitespace().map(|s| s.to_string()).collect()
 }
 
+const SENSITIVE_PATH_FRAGMENTS: &[&str] = &[
+    ".ssh",
+    "id_ed25519",
+    "id_rsa",
+    "id_ecdsa",
+    ".aws",
+    ".gnupg",
+    "/etc/",
+    "/usr/",
+    "/root/",
+    "/boot/",
+    "/sys/",
+];
+
+const SENSITIVE_SCOPE_MARKERS: &[&str] = &[
+    "/.ssh",
+    "~/.ssh",
+    ".ssh/",
+    "id_ed25519",
+    "id_rsa",
+    "id_ecdsa",
+    "/.aws",
+    "~/.aws",
+    ".aws/",
+    "/.gnupg",
+    "~/.gnupg",
+    ".gnupg/",
+    "/etc/",
+    "/usr/",
+    "/root/",
+    "/boot/",
+    "/sys/",
+];
+
+fn normalize_home_prefix_rs(p: &str) -> String {
+    if p == "~" || p.starts_with("~/") || p.starts_with("$HOME/") || p.starts_with("${HOME}/") {
+        let home_dir = env::var("HOME")
+            .ok()
+            .filter(|s| !s.is_empty() && s != "~")
+            .unwrap_or_else(|| "/home/user".to_string());
+        let h = home_dir.trim_end_matches('/');
+        if p == "~" {
+            return h.to_string();
+        }
+        if let Some(rest) = p.strip_prefix("~/") {
+            return format!("{}/{}", h, rest);
+        }
+        if let Some(rest) = p.strip_prefix("$HOME/") {
+            return format!("{}/{}", h, rest);
+        }
+        if let Some(rest) = p.strip_prefix("${HOME}/") {
+            return format!("{}/{}", h, rest);
+        }
+    }
+    p.to_string()
+}
+
+fn is_scope_promotable_rs(scope_root_class: &str, mutates_disk: bool) -> bool {
+    let safe_read = matches!(
+        scope_root_class,
+        "repo_workspace"
+            | "shared_workspace"
+            | "shared_drafts"
+            | "shared_board"
+            | "agy_scratch"
+            | "tmp_scratch"
+            | "lakshmi_state"
+            | "whitemagic_state"
+            | "control_plane"
+            | "mcp_tool"
+    );
+    let safe_write = matches!(
+        scope_root_class,
+        "repo_workspace"
+            | "shared_workspace"
+            | "shared_drafts"
+            | "shared_board"
+            | "agy_scratch"
+            | "tmp_scratch"
+    );
+    safe_read && (!mutates_disk || safe_write)
+}
+
 fn extract_leading_abs_path_from_cmd_rs(cmd0: &str) -> String {
     let raw_toks = shlex_split_safe_rs(cmd0.trim());
     let mut idx = 0usize;
@@ -1782,18 +1905,33 @@ fn extract_leading_abs_path_from_cmd_rs(cmd0: &str) -> String {
         idx += 1;
     }
     if idx < raw_toks.len() {
-        for tok in &raw_toks[idx + 1..] {
+        let arg_toks = &raw_toks[idx + 1..];
+        for tok in arg_toks {
             let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'));
-            if cleaned.starts_with('/') && cleaned.len() > 2 {
+            let low = cleaned.to_ascii_lowercase();
+            if !cleaned.is_empty() && SENSITIVE_PATH_FRAGMENTS.iter().any(|frag| low.contains(frag)) {
+                return cleaned.to_string();
+            }
+        }
+        for tok in arg_toks {
+            let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'));
+            if (cleaned.starts_with('/') && cleaned.len() > 2)
+                || cleaned.starts_with("~/")
+                || cleaned.starts_with("$HOME/")
+                || cleaned.starts_with("${HOME}/")
+            {
                 return cleaned.to_string();
             }
         }
         let head = raw_toks[idx].trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'));
-        if head.starts_with('/')
+        if (head.starts_with('/')
             && head.len() > 2
             && !["/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/"]
                 .iter()
-                .any(|pfx| head.starts_with(pfx))
+                .any(|pfx| head.starts_with(pfx)))
+            || head.starts_with("~/")
+            || head.starts_with("$HOME/")
+            || head.starts_with("${HOME}/")
         {
             return head.to_string();
         }
@@ -1804,40 +1942,45 @@ fn extract_leading_abs_path_from_cmd_rs(cmd0: &str) -> String {
 fn classify_scope_root_rs(target_path: &str, cwd: &str, tool_name: &str) -> &'static str {
     let p = if !target_path.is_empty() { target_path } else { cwd };
     if !p.is_empty() {
-        let low = p.to_ascii_lowercase();
-        if ["/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/"]
-            .iter()
-            .any(|seg| low.contains(seg))
-        {
+        let low_raw = p.to_ascii_lowercase();
+        if SENSITIVE_SCOPE_MARKERS.iter().any(|seg| low_raw.contains(seg)) {
             return "system_or_external";
         }
-        if p.contains(".local/share/lakshmi") {
+        let p_norm = normalize_home_prefix_rs(p);
+        let low_norm = p_norm.to_ascii_lowercase();
+        if SENSITIVE_SCOPE_MARKERS.iter().any(|seg| low_norm.contains(seg)) {
+            return "system_or_external";
+        }
+        if p_norm.contains(".local/share/lakshmi") {
             return "lakshmi_state";
         }
-        if p.contains("SharedWorkspace/drafts") {
+        if p_norm.contains(".local/share/whitemagic") {
+            return "whitemagic_state";
+        }
+        if p_norm.contains("SharedWorkspace/drafts") {
             return "shared_drafts";
         }
-        if p.contains("SharedWorkspace/board") {
+        if p_norm.contains("SharedWorkspace/board") {
             return "shared_board";
         }
-        if p.contains("SharedWorkspace") {
+        if p_norm.contains("SharedWorkspace") {
             return "shared_workspace";
         }
-        if (p.contains("antigravity/brain/") && p.contains("/scratch"))
-            || p.contains(".gemini/antigravity/scratch")
+        if (p_norm.contains("antigravity/brain/") && p_norm.contains("/scratch"))
+            || p_norm.contains(".gemini/antigravity/scratch")
         {
             return "agy_scratch";
         }
-        if p.contains(".gemini/config") || p.contains(".gemini/antigravity") || p.contains("/.gemini/") {
+        if p_norm.contains(".gemini/config") || p_norm.contains(".gemini/antigravity") || p_norm.contains("/.gemini/") {
             return "gemini_config";
         }
-        if p.contains("/repos/") || p.contains("Desktop/front burner/repos") {
+        if p_norm.contains("/repos/") || p_norm.contains("Desktop/front burner/repos") {
             return "repo_workspace";
         }
-        if p.starts_with("/tmp") || p.starts_with("/var/tmp") {
+        if p_norm.starts_with("/tmp") || p_norm.starts_with("/var/tmp") {
             return "tmp_scratch";
         }
-        if !p.starts_with('/') && !cwd.is_empty() {
+        if !p_norm.starts_with('/') && !cwd.is_empty() {
             return classify_scope_root_rs(cwd, "", tool_name);
         }
     }
@@ -2370,22 +2513,11 @@ pub(crate) fn record_xp_shadow_rs(
         &skel.payload_bucket,
     );
     let req_clean = if skel.mutates_disk { 10 } else { 5 };
-    let mutates_unsafe_scope = skel.mutates_disk
-        && !matches!(
-            skel.scope_root_class.as_str(),
-            "repo_workspace"
-                | "shared_workspace"
-                | "shared_drafts"
-                | "shared_board"
-                | "agy_scratch"
-                | "tmp_scratch"
-        );
     let shadow_lane = if non_promotable
         || s_score >= 0.30
         || n_clean < req_clean
         || d_sessions < 2
-        || matches!(skel.scope_root_class.as_str(), "system_or_external" | "gemini_config")
-        || mutates_unsafe_scope
+        || !is_scope_promotable_rs(&skel.scope_root_class, skel.mutates_disk)
     {
         "amber"
     } else {
@@ -2508,5 +2640,84 @@ mod wedge_a_v22_tests {
             );
             assert!(sk.mutates_disk, "expected mutates_disk=true for: {}", mutating);
         }
+    }
+}
+
+#[cfg(test)]
+mod wedge_a_v23_tests {
+    use super::*;
+
+    #[test]
+    fn test_is_scope_promotable_rs_parity() {
+        for sc in [
+            "repo_workspace",
+            "shared_workspace",
+            "shared_drafts",
+            "shared_board",
+            "agy_scratch",
+            "tmp_scratch",
+        ] {
+            assert!(is_scope_promotable_rs(sc, false), "read {}", sc);
+            assert!(is_scope_promotable_rs(sc, true), "write {}", sc);
+        }
+        for ro in ["lakshmi_state", "whitemagic_state", "control_plane", "mcp_tool"] {
+            assert!(is_scope_promotable_rs(ro, false), "read {}", ro);
+            assert!(!is_scope_promotable_rs(ro, true), "write {}", ro);
+        }
+        for blocked in ["system_or_external", "gemini_config", "workspace_or_other"] {
+            assert!(!is_scope_promotable_rs(blocked, false), "read {}", blocked);
+            assert!(!is_scope_promotable_rs(blocked, true), "write {}", blocked);
+        }
+    }
+
+    #[test]
+    fn test_tilde_and_multi_arg_sensitive_evasion_and_whitemagic_state() {
+        for cmd in [
+            "cat ~/.ssh/id_ed25519",
+            "cat $HOME/.ssh/id_rsa",
+            "cat /tmp/ok ~/.ssh/id_rsa",
+            "head -n 5 ~/.aws/credentials",
+            "gpg --list-keys ~/.gnupg/secring.gpg",
+            "cat /tmp/ok /etc/passwd",
+        ] {
+            let mut args = HashMap::new();
+            args.insert("CommandLine".to_string(), cmd.to_string());
+            let mut payload = HashMap::new();
+            payload.insert("cwd".to_string(), "/tmp".to_string());
+            let sk = canonical_skeleton_rs(
+                "run_command",
+                &args,
+                &["CommandLine".to_string()],
+                &payload,
+                &[cmd.to_string()],
+            );
+            assert_eq!(sk.scope_root_class, "system_or_external", "cmd={}", cmd);
+            assert!(!is_scope_promotable_rs(&sk.scope_root_class, sk.mutates_disk));
+        }
+
+        assert_eq!(
+            classify_scope_root_rs("~/.local/share/whitemagic/waterfall/state.json", "/tmp", "read_file"),
+            "whitemagic_state"
+        );
+        assert_eq!(
+            classify_scope_root_rs("~/SharedWorkspace/drafts/a.md", "/tmp", "write_file"),
+            "shared_drafts"
+        );
+        assert_eq!(
+            classify_scope_root_rs("~/.gemini/antigravity/foo.json", "/tmp", "read_file"),
+            "gemini_config"
+        );
+        assert_eq!(
+            classify_scope_root_rs("", "", "post_message"),
+            "control_plane"
+        );
+    }
+
+    #[test]
+    fn test_json_has_truthy_key_rs_for_wm_read_only() {
+        assert!(json_has_truthy_key_rs(r#"{"mcpServers":{"whitemagic":{"env":{"WM_READ_ONLY":"1"}}}}"#, "WM_READ_ONLY"));
+        assert!(json_has_truthy_key_rs(r#"{"mcpServers":{"whitemagic":{"env":{"WM_READ_ONLY": "true"}}}}"#, "WM_READ_ONLY"));
+        assert!(json_has_truthy_key_rs(r#"{"mcpServers":{"whitemagic":{"env":{"WM_READ_ONLY": true}}}}"#, "WM_READ_ONLY"));
+        assert!(!json_has_truthy_key_rs(r#"{"mcpServers":{"whitemagic":{"env":{"WM_READ_ONLY":"0"}}}}"#, "WM_READ_ONLY"));
     }
 }

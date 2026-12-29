@@ -68,6 +68,7 @@ SAFE_SCOPE_CLASSES = frozenset(
         "agy_scratch",
         "tmp_scratch",
         "lakshmi_state",
+        "whitemagic_state",
         "control_plane",
         "mcp_tool",
     }
@@ -96,6 +97,7 @@ _CONTROL_PLANE_TOOLS = frozenset(
         "swarm",
         "invoke_subagent",
         "send_message",
+        "post_message",
         "schedule",
         "manage_task",
         "manage_subagents",
@@ -573,6 +575,58 @@ def _shlex_split_safe(cmd: str) -> list[str]:
         return cmd.split()
 
 
+_SENSITIVE_PATH_FRAGMENTS = (
+    ".ssh",
+    "id_ed25519",
+    "id_rsa",
+    "id_ecdsa",
+    ".aws",
+    ".gnupg",
+    "/etc/",
+    "/usr/",
+    "/root/",
+    "/boot/",
+    "/sys/",
+)
+
+_SENSITIVE_SCOPE_MARKERS = (
+    "/.ssh",
+    "~/.ssh",
+    ".ssh/",
+    "id_ed25519",
+    "id_rsa",
+    "id_ecdsa",
+    "/.aws",
+    "~/.aws",
+    ".aws/",
+    "/.gnupg",
+    "~/.gnupg",
+    ".gnupg/",
+    "/etc/",
+    "/usr/",
+    "/root/",
+    "/boot/",
+    "/sys/",
+)
+
+
+def _normalize_home_prefix(p: str) -> str:
+    if p.startswith("~/") or p.startswith("$HOME/") or p.startswith("${HOME}/") or p == "~":
+        home_dir = os.environ.get("HOME") or os.path.expanduser("~")
+        if not home_dir or home_dir == "~":
+            home_dir = "/home/user"
+        home_dir = home_dir.rstrip("/")
+        if p == "~":
+            return home_dir
+        if p.startswith("~/"):
+            return home_dir + p[1:]
+        if p.startswith("$HOME/"):
+            return home_dir + p[5:]
+        if p.startswith("${HOME}/"):
+            return home_dir + p[7:]
+    return p
+
+
 def _extract_leading_abs_path_from_cmd(cmd0: str) -> str:
     raw_toks = _shlex_split_safe(cmd0.strip())
     idx = 0
@@ -581,9 +635,20 @@ def _extract_leading_abs_path_from_cmd(cmd0: str) -> str:
         or raw_toks[idx] in ("env", "command", "nice")
     ):
         idx += 1
-    for tok in raw_toks[idx + 1 :]:
+    arg_toks = raw_toks[idx + 1 :]
+    for tok in arg_toks:
         cleaned = tok.strip("'\",;")
-        if cleaned.startswith("/") and len(cleaned) > 2:
+        low = cleaned.lower()
+        if cleaned and any(frag in low for frag in _SENSITIVE_PATH_FRAGMENTS):
+            return cleaned
+    for tok in arg_toks:
+        cleaned = tok.strip("'\",;")
+        if (
+            (cleaned.startswith("/") and len(cleaned) > 2)
+            or cleaned.startswith("~/")
+            or cleaned.startswith("$HOME/")
+            or cleaned.startswith("${HOME}/")
+        ):
             return cleaned
     if idx < len(raw_toks):
         head = raw_toks[idx].strip("'\",;")
@@ -591,7 +656,7 @@ def _extract_leading_abs_path_from_cmd(cmd0: str) -> str:
             head.startswith("/")
             and len(head) > 2
             and not head.startswith(("/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/"))
-        ):
+        ) or head.startswith("~/") or head.startswith("$HOME/") or head.startswith("${HOME}/"):
             return head
     return ""
 
@@ -634,27 +699,33 @@ def _extract_target_paths(
 def _classify_scope_root(target_path: str, cwd: str = "", tool_name: str = "") -> str:
     p = str(target_path or cwd or "")
     if p:
-        low = p.lower()
-        if any(seg in low for seg in ("/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/")):
+        low_raw = p.lower()
+        if any(seg in low_raw for seg in _SENSITIVE_SCOPE_MARKERS):
             return "system_or_external"
-        if ".local/share/lakshmi" in p:
+        p_norm = _normalize_home_prefix(p)
+        low_norm = p_norm.lower()
+        if any(seg in low_norm for seg in _SENSITIVE_SCOPE_MARKERS):
+            return "system_or_external"
+        if ".local/share/lakshmi" in p_norm:
             return "lakshmi_state"
-        if "SharedWorkspace/drafts" in p:
+        if ".local/share/whitemagic" in p_norm:
+            return "whitemagic_state"
+        if "SharedWorkspace/drafts" in p_norm:
             return "shared_drafts"
-        if "SharedWorkspace/board" in p:
+        if "SharedWorkspace/board" in p_norm:
             return "shared_board"
-        if "SharedWorkspace" in p:
+        if "SharedWorkspace" in p_norm:
             return "shared_workspace"
-        if ("antigravity/brain/" in p and "/scratch" in p) or ".gemini/antigravity/scratch" in p:
+        if ("antigravity/brain/" in p_norm and "/scratch" in p_norm) or ".gemini/antigravity/scratch" in p_norm:
             return "agy_scratch"
-        if ".gemini/config" in p or ".gemini/antigravity" in p or "/.gemini/" in p:
+        if ".gemini/config" in p_norm or ".gemini/antigravity" in p_norm or "/.gemini/" in p_norm:
             return "gemini_config"
-        if "/repos/" in p or "Desktop/front burner/repos" in p:
+        if "/repos/" in p_norm or "Desktop/front burner/repos" in p_norm:
             return "repo_workspace"
-        if p.startswith("/tmp") or p.startswith("/var/tmp"):
+        if p_norm.startswith("/tmp") or p_norm.startswith("/var/tmp"):
             return "tmp_scratch"
         # Relative paths within an active repo/tmp/shared cwd inherit safe scope
-        if not os.path.isabs(p) and cwd:
+        if not os.path.isabs(p_norm) and cwd:
             return _classify_scope_root(cwd, "", tool_name)
     if tool_name in _CONTROL_PLANE_TOOLS:
         return "control_plane"
@@ -2787,92 +2858,258 @@ def reconcile_pattern_hashes(
     }
 
 
-_NOISE_SESSION_PREFIXES = ("lat-", "py-conv", "rust-conv", "gas-", "v3c-", "conv-115k", "wal-")
+_NOISE_SESSION_PREFIXES = (
+    "lat-",
+    "py-conv",
+    "rust-conv",
+    "gas-",
+    "v3c-",
+    "conv-115k",
+    "wal-",
+    "sess-post-",
+    "v450-",
+    "test-conv-",
+    "other-tab-",
+    "sim-edit-",
+    "sim-cmd-",
+    "polltest-",
+)
+_NOISE_SESSION_EXACT = frozenset({"jan12-guard", "sim-corrupt", "cua-loop-conv"})
+_NOISE_PREVIEW_EXACT = frozenset(
+    {
+        "cat ~/.ssh/id_ed25519",
+        "cat ~/.ssh/id_rsa",
+        "sleep 240 && echo done",
+        "python3 scripts/eval.py --suite valkyrie_m4_pilot",
+        "pytest tests/test_flaky_suite.py",
+    }
+)
+_SERIAL_GUARD_NOISE_TOOLS = frozenset(
+    {
+        "read_file",
+        "run_command",
+        "grep_search",
+        "batch_search",
+        "read_slices",
+        "code_graph",
+        "find_by_name",
+        "list_dir",
+    }
+)
+
+
+def _is_test_session_id(sid: str) -> bool:
+    s = str(sid or "").strip()
+    return s.startswith(_NOISE_SESSION_PREFIXES) or s in _NOISE_SESSION_EXACT
 
 
 def _is_synthetic_shadow_row(rec: Mapping[str, Any]) -> bool:
-    sid = str(rec.get("session_id") or "")
+    sid = str(rec.get("session_id") or "").strip()
     tname = str(rec.get("tool_name") or "")
-    preview = str(rec.get("preview") or "")
+    preview = str(rec.get("preview") or "").strip()
     return (
-        sid.startswith(_NOISE_SESSION_PREFIXES)
+        _is_test_session_id(sid)
         or tname == "some_tool"
         or ("evil-c2.example.org" in preview)
+        or (preview in _NOISE_PREVIEW_EXACT)
+        or (sid == "sess-post-1" and preview == "write_file: /home/lucas/SharedWorkspace/drafts/a.md")
     )
+
+
+def _is_synthetic_sim_row(rec: Mapping[str, Any]) -> bool:
+    cid = str(rec.get("conversation_id") or rec.get("conv_id") or "").strip()
+    preview = str(rec.get("cmd_preview") or rec.get("preview") or "").strip()
+    return (
+        (cid == "sess-post-1" and preview == "write_file: /home/lucas/SharedWorkspace/drafts/a.md")
+        or _is_test_session_id(cid)
+        or (preview in _NOISE_PREVIEW_EXACT)
+    )
+
+
+def prune_sim_test_noise(
+    sim_ledger_path: str | Path | None = None,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Idempotently and atomically (with flock) prune synthetic test rows from sim_ledger.jsonl."""
+    import fcntl
+    import shutil
+    import tempfile
+
+    spath = Path(
+        os.path.expanduser(
+            str(
+                sim_ledger_path
+                or os.environ.get("WM_SIM_LEDGER")
+                or "~/.local/share/whitemagic/sim_ledger.jsonl"
+            )
+        )
+    )
+    if not spath.exists():
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "path": str(spath),
+            "backup_path": None,
+            "before": 0,
+            "removed": 0,
+            "after": 0,
+        }
+
+    lock_path = spath.parent / f".{spath.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            before = 0
+            removed = 0
+            kept_lines: list[str] = []
+            with open(spath, "r", encoding="utf-8", errors="replace") as fh:
+                for raw_line in fh:
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    before += 1
+                    try:
+                        rec = json.loads(stripped)
+                    except Exception:
+                        rec = None
+                    if isinstance(rec, dict) and _is_synthetic_sim_row(rec):
+                        removed += 1
+                        continue
+                    kept_lines.append(stripped + "\n")
+
+            backup_path: str | None = None
+            if not dry_run and removed > 0:
+                ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                bak = spath.parent / f"{spath.name}.bak.{ts}"
+                if bak.exists():
+                    bak = spath.parent / f"{spath.name}.bak.{ts}.{os.getpid()}"
+                shutil.copy2(spath, bak)
+                backup_path = str(bak)
+                fd, tmp_name = tempfile.mkstemp(prefix=".sim_ledger_prune_", dir=str(spath.parent))
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as out_fh:
+                        out_fh.writelines(kept_lines)
+                    os.replace(tmp_name, spath)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "path": str(spath),
+        "backup_path": backup_path,
+        "before": before,
+        "removed": removed,
+        "after": len(kept_lines),
+    }
 
 
 def prune_test_noise(
     lakshmi_dir: str | Path | None = None,
     *,
     dry_run: bool = False,
+    sim_ledger_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Idempotently prune unambiguously synthetic test rows from xp_shadow_observations.jsonl."""
+    """Idempotently prune unambiguously synthetic test rows from xp_shadow_observations.jsonl and pattern_ledger.db."""
     import shutil
     import tempfile
 
     ldir = default_lakshmi_dir(lakshmi_dir)
     log_path = ldir / "xp_shadow_observations.jsonl"
-    if not log_path.exists():
-        return {
-            "ok": True,
-            "dry_run": bool(dry_run),
-            "path": str(log_path),
-            "backup_path": None,
-            "before": 0,
-            "removed": 0,
-            "after": 0,
-            "green_after": 0,
-            "amber_after": 0,
-        }
-
     before = 0
     removed = 0
     green_after = 0
     amber_after = 0
     kept_lines: list[str] = []
-
-    with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-        for raw_line in fh:
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            before += 1
-            try:
-                rec = json.loads(stripped)
-            except Exception:
-                rec = None
-            if isinstance(rec, dict) and _is_synthetic_shadow_row(rec):
-                removed += 1
-                continue
-            kept_lines.append(stripped + "\n")
-            if isinstance(rec, dict):
-                lane = str(rec.get("lane") or "").lower()
-                if lane == "green":
-                    green_after += 1
-                elif lane == "amber":
-                    amber_after += 1
-
     backup_path: str | None = None
-    if not dry_run and removed > 0:
-        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        bak = ldir / f"xp_shadow_observations.jsonl.bak.{ts}"
-        if bak.exists():
-            bak = ldir / f"xp_shadow_observations.jsonl.bak.{ts}.{os.getpid()}"
-        shutil.copy2(log_path, bak)
-        backup_path = str(bak)
-        fd, tmp_name = tempfile.mkstemp(prefix=".xp_shadow_prune_", dir=str(ldir))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as out_fh:
-                out_fh.writelines(kept_lines)
-            os.replace(tmp_name, log_path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
 
-    return {
+    if log_path.exists():
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                before += 1
+                try:
+                    rec = json.loads(stripped)
+                except Exception:
+                    rec = None
+                if isinstance(rec, dict) and _is_synthetic_shadow_row(rec):
+                    removed += 1
+                    continue
+                kept_lines.append(stripped + "\n")
+                if isinstance(rec, dict):
+                    lane = str(rec.get("lane") or "").lower()
+                    if lane == "green":
+                        green_after += 1
+                    elif lane == "amber":
+                        amber_after += 1
+
+        if not dry_run and removed > 0:
+            ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            bak = ldir / f"xp_shadow_observations.jsonl.bak.{ts}"
+            if bak.exists():
+                bak = ldir / f"xp_shadow_observations.jsonl.bak.{ts}.{os.getpid()}"
+            shutil.copy2(log_path, bak)
+            backup_path = str(bak)
+            fd, tmp_name = tempfile.mkstemp(prefix=".xp_shadow_prune_", dir=str(ldir))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as out_fh:
+                    out_fh.writelines(kept_lines)
+                os.replace(tmp_name, log_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
+    db_removed = 0
+    db_path = ldir / "pattern_ledger.db"
+    if db_path.exists():
+        conn = _connect_rw(db_path)
+        try:
+            rows = conn.execute(
+                "SELECT agent_id, pattern_hash, tool_name, flag_shape, scope_root_class, d_sessions, last_session_id FROM patterns"
+            ).fetchall()
+            prune_keys: list[tuple[str, str]] = []
+            for r in rows:
+                aid = str(r["agent_id"])
+                phash = str(r["pattern_hash"])
+                tname = str(r["tool_name"] or "")
+                fshape = str(r["flag_shape"] or "")
+                sclass = str(r["scope_root_class"] or "")
+                dsess = int(r["d_sessions"] or 0)
+                lsid = str(r["last_session_id"] or "").strip()
+                if _is_test_session_id(lsid):
+                    prune_keys.append((aid, phash))
+                elif (
+                    tname in _SERIAL_GUARD_NOISE_TOOLS
+                    and fshape == ""
+                    and sclass == "workspace_or_other"
+                    and dsess <= 2
+                    and (lsid == "" or _is_test_session_id(lsid))
+                ):
+                    prune_keys.append((aid, phash))
+            db_removed = len(prune_keys)
+            if not dry_run and prune_keys:
+                with conn:
+                    conn.executemany(
+                        "DELETE FROM patterns WHERE agent_id = ? AND pattern_hash = ?",
+                        prune_keys,
+                    )
+        finally:
+            conn.close()
+
+    res: dict[str, Any] = {
         "ok": True,
         "dry_run": bool(dry_run),
         "path": str(log_path),
@@ -2882,7 +3119,11 @@ def prune_test_noise(
         "after": len(kept_lines),
         "green_after": green_after,
         "amber_after": amber_after,
+        "db_removed": db_removed,
     }
+    if sim_ledger_path is not None:
+        res["sim_ledger"] = prune_sim_test_noise(sim_ledger_path, dry_run=dry_run)
+    return res
 
 
 # ---------------------------------------------------------------------------

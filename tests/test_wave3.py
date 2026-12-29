@@ -9,6 +9,9 @@ import tempfile
 import time
 from pathlib import Path
 
+os.environ.setdefault("WM_TEST_MODE", "1")
+os.environ.setdefault("WM_XP_SHADOW_OFF", "1")
+
 KIT = Path(__file__).resolve().parents[1]
 LOCAL_BIN = Path.home() / ".local" / "bin"
 WM_SQUEEZE = LOCAL_BIN / "wm-squeeze"
@@ -2174,7 +2177,10 @@ def test_v451_sidecar_cpr_bridge_and_plugin_scoping():
             mock_log = td_path / "sangha_calls.jsonl"
             mock_sangha = td_path / "mock_sangha.py"
             mock_sangha.write_text(
-                f"#!/usr/bin/env python3\nimport json, sys\nfrom pathlib import Path\nPath({str(mock_log)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\n",
+                f"#!/usr/bin/env python3\nimport json, sys\nfrom pathlib import Path
+
+os.environ.setdefault("WM_TEST_MODE", "1")
+os.environ.setdefault("WM_XP_SHADOW_OFF", "1")\nPath({str(mock_log)!r}).open('a').write(json.dumps(sys.argv[1:]) + '\\n')\n",
                 encoding="utf-8",
             )
             mock_sangha.chmod(0o755)
@@ -2816,7 +2822,10 @@ def test_v470_ultra_efficiency_cockpit_neon_and_spool():
         mock_wm3 = td_path / "mock_wm3.py"
         mock_wm3.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, os, sys\nfrom pathlib import Path\n"
+            "import json, os, sys\nfrom pathlib import Path
+
+os.environ.setdefault("WM_TEST_MODE", "1")
+os.environ.setdefault("WM_XP_SHADOW_OFF", "1")\n"
             "args = sys.argv[1:]\n"
             f"Path({str(wm3_log)!r}).open('a').write(json.dumps(args) + '\\n')\n"
             "if 'serve' in args:\n    sys.exit(1)\n"

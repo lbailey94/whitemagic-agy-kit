@@ -37,6 +37,8 @@ def _load_waterfall(tmp_path: Path, monkeypatch):
 
 def _run_hook(script: Path, payload: dict, env_extra: dict[str, str]) -> dict:
     env = os.environ.copy()
+    env.setdefault("WM_TEST_MODE", "1")
+    env.setdefault("WM_XP_SHADOW_OFF", "1")
     env.update(env_extra)
     p = subprocess.run(
         [sys.executable, "-S", "-B", str(script)],

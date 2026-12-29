@@ -115,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prune = sub.add_parser("prune-test-noise", help="Prune synthetic test rows from xp_shadow_observations.jsonl")
     p_prune.add_argument("--dry-run", action="store_true")
     p_prune.add_argument("--lakshmi-dir", dest="prune_lakshmi_dir", default=None)
+    p_prune.add_argument("--sim-ledger", dest="sim_ledger", default=None)
     p_prune.add_argument("--json", action="store_true")
 
     p_grad = sub.add_parser("graduation-report", help="Spec v2 s3.2 graduation gate report")
@@ -240,6 +241,7 @@ def main(argv: list[str] | None = None) -> int:
         res = lp.prune_test_noise(
             lakshmi_dir=args.prune_lakshmi_dir or ldir,
             dry_run=args.dry_run,
+            sim_ledger_path=args.sim_ledger,
         )
         _emit(res, True)
         return 0
