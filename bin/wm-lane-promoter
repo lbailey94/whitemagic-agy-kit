@@ -117,6 +117,10 @@ def main(argv: list[str] | None = None) -> int:
     p_prune.add_argument("--lakshmi-dir", dest="prune_lakshmi_dir", default=None)
     p_prune.add_argument("--json", action="store_true")
 
+    p_grad = sub.add_parser("graduation-report", help="Spec v2 s3.2 graduation gate report")
+    p_grad.add_argument("--days", type=int, default=3)
+    p_grad.add_argument("--json", action="store_true")
+
     args = parser.parse_args(argv)
     ldir = args.lakshmi_dir
     subcmd = args.subcmd
@@ -238,6 +242,11 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
         )
         _emit(res, True)
+        return 0
+
+    if subcmd == "graduation-report":
+        res = lp.graduation_report(lakshmi_dir=ldir, days=args.days)
+        _emit(res, args.json or True)
         return 0
 
     return 2

@@ -888,6 +888,129 @@ class WedgeALanePromoterTests(unittest.TestCase):
         ):
             self.assertIn(req_tool, post_matcher)
 
+    def test_v22_shell_wrappers_benign_redirects_and_scope_guard(self) -> None:
+        for cmd in (
+            "set -euo pipefail\necho hi",
+            "source /tmp/env.sh",
+            ". /tmp/env.sh",
+            "exec python3 -V",
+            "for f in a b; do echo $f; done",
+            "while true; do break; done",
+            "until false; do break; done",
+            "if true; then echo ok; fi",
+            "case x in x) echo ok;; esac",
+            "xargs rm -f",
+        ):
+            sk = lp.canonical_skeleton("run_command", {"CommandLine": cmd}, {"cwd": str(REPO_ROOT)})
+            self.assertTrue(sk["non_promotable"], f"expected non_promotable=True for {cmd!r}")
+
+        for benign in (
+            "ls -la 2>&1",
+            "ls -la 1>&2",
+            "ls -la >&2",
+            "ls -la >&1",
+            "ls -la 2>/dev/null",
+            "ls -la 1>/dev/null",
+            "ls -la >/dev/null",
+            "ls -la &>/dev/null",
+            'rg -n "a > b" foo.py',
+            "cat <<'EOF'\nfoo > bar\nEOF",
+        ):
+            sk = lp.canonical_skeleton("run_command", {"CommandLine": benign}, {"cwd": str(REPO_ROOT)})
+            self.assertFalse(sk["mutates_disk"], f"expected mutates_disk=False for {benign!r}")
+
+        for mutating in ("echo hi > out.txt", "echo hi >> log.txt", "cmd 1> foo"):
+            sk = lp.canonical_skeleton("run_command", {"CommandLine": mutating}, {"cwd": str(REPO_ROOT)})
+            self.assertTrue(sk["mutates_disk"], f"expected mutates_disk=True for {mutating!r}")
+
+        self.assertTrue(lp.is_scope_promotable("lakshmi_state", False))
+        self.assertFalse(lp.is_scope_promotable("lakshmi_state", True))
+        self.assertTrue(lp.is_scope_promotable("control_plane", False))
+        self.assertFalse(lp.is_scope_promotable("control_plane", True))
+        self.assertTrue(lp.is_scope_promotable("repo_workspace", True))
+        self.assertFalse(lp.is_scope_promotable("system_or_external", False))
+
+    def test_v22_reconcile_demotes_violations_idempotently_and_graduation_report(self) -> None:
+        import sqlite3
+        from datetime import datetime, timedelta, timezone
+
+        db_path = lp.ensure_ledger_schema(self.ldir)
+        con = sqlite3.connect(db_path)
+        bad_rows = [
+            ("set-hash", "run_command", "set", "-e", "repo_workspace", 0, 0),
+            ("py-stdin-hash", "run_command", "python3", "-", "repo_workspace", 0, 0),
+            ("lakshmi-mut-hash", "write_file", "write_file:json", "Path", "lakshmi_state", 1, 0),
+        ]
+        for ph, tn, eb, fs, sc, mut, nprom in bad_rows:
+            con.execute(
+                """
+                INSERT INTO patterns (
+                    agent_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class,
+                    mutates_disk, touches_network, payload_bucket, alpha, beta, n_clean, d_sessions,
+                    non_promotable, last_session_id, last_lane, last_s_score, promoted_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                ("hydrogen-builder", ph, tn, eb, fs, sc, mut, 0, "0", 12.0, 2.0, 12, 3, nprom, "s1", "green", 0.1, "2026-12-28T00:00:00Z", "2026-12-28T00:00:00Z"),
+            )
+        con.execute(
+            """
+            INSERT INTO patterns (
+                agent_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class,
+                mutates_disk, touches_network, payload_bucket, alpha, beta, n_clean, d_sessions,
+                non_promotable, last_session_id, last_lane, last_s_score, promoted_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            ("hydrogen-builder", "amber-cand", "read_file", "read_file:py", "Path", "repo_workspace", 0, 0, "0", 4.0, 2.0, 3, 1, 0, "s1", "amber", 0.25, None, "2026-12-28T00:00:00Z"),
+        )
+        con.commit()
+        con.close()
+
+        rep_before = lp.graduation_report(self.ldir, days=3)
+        self.assertEqual(rep_before["ledger_violations"], 3, rep_before)
+        self.assertEqual(len(rep_before["ledger_violation_samples"]), 3)
+        self.assertFalse(rep_before["ready_to_retire_skip_permissions"])
+        self.assertEqual(rep_before["top_amber_candidates"][0]["pattern_hash"], "amber-cand")
+        self.assertEqual(rep_before["top_amber_candidates"][0]["blocker"], "n_clean<req")
+
+        rec1 = lp.reconcile_pattern_hashes(self.ldir)
+        self.assertEqual(rec1["demoted_violations"], 3, rec1)
+
+        rec2 = lp.reconcile_pattern_hashes(self.ldir)
+        self.assertEqual(rec2["migrated"], 0, rec2)
+        self.assertEqual(rec2["merged"], 0, rec2)
+        self.assertEqual(rec2["demoted_violations"], 0, rec2)
+
+        # Write 3 UTC days >= 80% promotable green shadow observations
+        shadow_log = self.ldir / "xp_shadow_observations.jsonl"
+        base_dt = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+        obs = []
+        for d_off in range(3):
+            ts = (base_dt + timedelta(days=d_off)).timestamp()
+            for i in range(5):
+                lane = "green" if i < 4 else "amber"
+                obs.append(
+                    {
+                        "ts": ts + i,
+                        "exec_basename": "read_file:py",
+                        "flag_shape": "Path",
+                        "scope_root_class": "repo_workspace",
+                        "mutates_disk": False,
+                        "non_promotable": False,
+                        "lane": lane,
+                    }
+                )
+        shadow_log.write_text("\n".join(json.dumps(o) for o in obs) + "\n", encoding="utf-8")
+
+        p_grad = subprocess.run(
+            [sys.executable, str(CLI_PROMOTER), "--lakshmi-dir", str(self.ldir), "graduation-report", "--days", "3", "--json"],
+            capture_output=True, text=True, timeout=5, check=True,
+        )
+        grad = json.loads(p_grad.stdout)
+        self.assertEqual(grad["ledger_violations"], 0, grad)
+        self.assertEqual(grad["shadow_violations"], 0, grad)
+        self.assertEqual(grad["consecutive_days_above_80"], 3, grad)
+        self.assertTrue(grad["ready_to_retire_skip_permissions"], grad)
+
 
 if __name__ == "__main__":
     unittest.main()

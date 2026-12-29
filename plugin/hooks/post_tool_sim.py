@@ -9,6 +9,26 @@ import os
 import sys
 import time
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+
+
+def _locked_jsonl_append(path, entry: dict) -> None:
+    """Append one JSONL line under an exclusive flock (if available) and flush before unlock."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with open(path, "a", encoding="utf-8") as f:
+        if fcntl is not None:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            f.write(line)
+            f.flush()
+        finally:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
 SERIAL_TOOLS = frozenset({"read_file", "run_command", "find_by_name", "grep_search", "list_dir"})
 BATCH_TOOLS = frozenset({"batch_search", "read_slices", "apply_edits", "run_checks", "code_graph"})
 SERIAL_NUDGE_MSG = (
@@ -311,9 +331,7 @@ def main():
                 "error": redact(str(err))[:240],
             }
             try:
-                ledger_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(ledger_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                _locked_jsonl_append(ledger_path, entry)
             except Exception:
                 pass
         else:
@@ -338,9 +356,7 @@ def main():
                 "preview": redact(src_txt)[:180],
             }
             try:
-                telem_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(telem_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                _locked_jsonl_append(telem_path, entry)
             except Exception:
                 pass
 
@@ -370,6 +386,7 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
             MIN_DISTINCT_SESSIONS,
             MUTATING_CLEAN_THRESHOLD,
             READ_CLEAN_THRESHOLD,
+            SAFE_WRITABLE_SCOPE_CLASSES,
             _connect_rw,
             _invalidate_cache,
             _now_iso,
@@ -378,6 +395,7 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
             default_lakshmi_dir,
             ensure_ledger_schema,
             extract_commands,
+            is_scope_promotable,
         )
 
         lak_dir = default_lakshmi_dir()
@@ -412,7 +430,7 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
             beta = float(prow["beta"]) if prow else 2.0
             n_clean = int(prow["n_clean"]) if prow else 0
             d_sessions = int(prow["d_sessions"]) if prow else 0
-            non_prom = bool(prow["non_promotable"]) if prow else bool(skel["non_promotable"])
+            non_prom = bool(skel["non_promotable"]) or (bool(prow["non_promotable"]) if prow else False)
             prev_promoted_at = prow["promoted_at"] if prow else None
 
             if not err:
@@ -470,6 +488,7 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
             req_n = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
             promoted = (
                 (not non_prom)
+                and is_scope_promotable(str(skel["scope_root_class"]), bool(skel["mutates_disk"]))
                 and (not err)
                 and s_score < GREEN_SURPRISE_MAX
                 and n_clean >= req_n
@@ -545,7 +564,6 @@ def _emit_xp_error(exc: Exception, tool_name: str, payload: dict) -> None:
         ledger_path = Path(
             os.environ.get("WM_SIM_LEDGER", str(Path.home() / ".local" / "share" / "whitemagic" / "sim_ledger.jsonl"))
         )
-        ledger_path.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "event": "xp_ledger_error",
             "ts": datetime.now(timezone.utc).isoformat(),
@@ -553,8 +571,7 @@ def _emit_xp_error(exc: Exception, tool_name: str, payload: dict) -> None:
             "tool": tool_name,
             "error": err_txt,
         }
-        with open(ledger_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        _locked_jsonl_append(ledger_path, entry)
     except Exception:
         pass
 

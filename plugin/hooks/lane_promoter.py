@@ -73,6 +73,24 @@ SAFE_SCOPE_CLASSES = frozenset(
     }
 )
 
+SAFE_WRITABLE_SCOPE_CLASSES = frozenset(
+    {
+        "repo_workspace",
+        "shared_workspace",
+        "shared_drafts",
+        "shared_board",
+        "agy_scratch",
+        "tmp_scratch",
+    }
+)
+
+
+def is_scope_promotable(scope_root_class: str, mutates_disk: bool) -> bool:
+    """Return True iff scope_root_class is safe for GREEN auto-exec (stricter when mutating disk)."""
+    return (scope_root_class in SAFE_SCOPE_CLASSES) and (
+        (not mutates_disk) or (scope_root_class in SAFE_WRITABLE_SCOPE_CLASSES)
+    )
+
 _CONTROL_PLANE_TOOLS = frozenset(
     {
         "swarm",
@@ -91,6 +109,62 @@ SAFE_ENV_SUFFIXES = frozenset({"example", "sample", "template", "dist", "schema"
 
 _SHELL_RUNNERS = frozenset({"bash", "sh", "zsh", "dash", "fish"})
 _INLINE_EVAL_RUNNERS = frozenset({"python", "python3", "node", "perl", "ruby"})
+_SHELL_SCRIPT_WRAPPERS = frozenset({"set", "source", ".", "exec", "for", "while", "until", "if", "case", "xargs"})
+_BENIGN_REDIRECT_PATTERNS = (
+    "&>/dev/null",
+    "2>/dev/null",
+    "1>/dev/null",
+    ">/dev/null",
+    "2>&1",
+    "1>&2",
+    ">&2",
+    ">&1",
+)
+
+
+def _has_real_output_redirect(first_line: str) -> bool:
+    """Detect real output redirection on first_line outside quotes and benign fd/null redirects."""
+    if ">" not in first_line:
+        return False
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
+    escaped = False
+    for ch in first_line:
+        if escaped:
+            escaped = False
+            out.append(" ")
+            continue
+        if ch == "\\" and not in_sq:
+            escaped = True
+            out.append(" ")
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            out.append(" ")
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            out.append(" ")
+            continue
+        out.append(" " if (in_sq or in_dq) else ch)
+    cleaned = "".join(out)
+    for pat in _BENIGN_REDIRECT_PATTERNS:
+        cleaned = cleaned.replace(pat, " ")
+    return ">" in cleaned
+
+
+def _is_row_non_promotable(exec_basename: str, flag_shape: str, existing_non_prom: bool = False) -> bool:
+    """Derive whether a ledger/shadow row violates non_promotable invariants."""
+    if existing_non_prom:
+        return True
+    if exec_basename in _SHELL_SCRIPT_WRAPPERS or exec_basename in _PRIV_ESCALATION_BINS:
+        return True
+    if exec_basename in _SHELL_RUNNERS or exec_basename in _INLINE_EVAL_RUNNERS:
+        toks = flag_shape.split()
+        if any(t in ("-", "-c", "-e", "-lc", "-ic") for t in toks):
+            return True
+    return False
 _EXCLUDED_FLAG_SHAPE_KEYS = frozenset(
     {
         "Content",
@@ -677,7 +751,7 @@ def canonical_skeleton(
             "-" in flags or "<<" in first_line or "<<<" in first_line
         ):
             non_promotable = True
-        elif exec_basename in _PRIV_ESCALATION_BINS:
+        elif exec_basename in _PRIV_ESCALATION_BINS or exec_basename in _SHELL_SCRIPT_WRAPPERS:
             non_promotable = True
 
         if not non_promotable and py_module and not subcmd:
@@ -687,7 +761,7 @@ def canonical_skeleton(
         shape_parts = ([subcmd] if subcmd else []) + uniq_flags
         flag_shape = " ".join(shape_parts)
 
-        if exec_basename in _MUTATING_BINS or ">" in cmd0:
+        if exec_basename in _MUTATING_BINS or _has_real_output_redirect(first_line):
             cmd_mutates = True
         elif exec_basename == "git" and subcmd in (
             "commit", "checkout", "switch", "merge", "rebase", "cherry-pick", "worktree", "reset", "add",
@@ -1663,8 +1737,11 @@ def evaluate_tool_call(
     req_clean = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
     amber_reasons: list[str] = []
 
-    if skel["scope_root_class"] not in SAFE_SCOPE_CLASSES:
-        amber_reasons.append(f"scope_outside_workspace:{skel['scope_root_class']}")
+    if not is_scope_promotable(skel["scope_root_class"], bool(skel["mutates_disk"])):
+        if skel["scope_root_class"] not in SAFE_SCOPE_CLASSES:
+            amber_reasons.append(f"scope_outside_workspace:{skel['scope_root_class']}")
+        else:
+            amber_reasons.append(f"scope_not_writable:{skel['scope_root_class']}")
     if non_promotable:
         amber_reasons.append("non_promotable_sink")
     if posture == "on_clock" and tainted:
@@ -1951,12 +2028,13 @@ def record_verified_outcome(
     con = _connect_rw(db_path)
     try:
         prow = con.execute(
-            "SELECT alpha, beta, n_clean, d_sessions FROM patterns WHERE agent_id=? AND pattern_hash=?",
+            "SELECT alpha, beta, n_clean, d_sessions, non_promotable FROM patterns WHERE agent_id=? AND pattern_hash=?",
             (agent_id, skel["pattern_hash"]),
         ).fetchone()
         alpha = float(prow["alpha"]) if prow else 1.0
         beta = float(prow["beta"]) if prow else 2.0
         n_clean = int(prow["n_clean"]) if prow else 0
+        non_prom = bool(skel["non_promotable"]) or (bool(prow["non_promotable"]) if prow else False)
 
         prov_row = con.execute(
             "SELECT * FROM pattern_provenance WHERE agent_id=? AND pattern_hash=?",
@@ -2027,7 +2105,9 @@ def record_verified_outcome(
         )
         req_n = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
         promoted = (
-            eff_posture == "on_clock"
+            (not non_prom)
+            and is_scope_promotable(str(skel["scope_root_class"]), bool(skel["mutates_disk"]))
+            and eff_posture == "on_clock"
             and not tainted
             and recent_faults == 0
             and on_clean >= req_n
@@ -2049,6 +2129,7 @@ def record_verified_outcome(
                 beta=excluded.beta,
                 n_clean=excluded.n_clean,
                 d_sessions=excluded.d_sessions,
+                non_promotable=MAX(patterns.non_promotable, excluded.non_promotable),
                 last_session_id=excluded.last_session_id,
                 last_lane=excluded.last_lane,
                 last_s_score=excluded.last_s_score,
@@ -2069,7 +2150,7 @@ def record_verified_outcome(
                 beta,
                 n_clean,
                 d_sessions,
-                int(skel["non_promotable"]),
+                int(non_prom),
                 session_id,
                 last_lane,
                 s_score,
@@ -2409,6 +2490,7 @@ def reconcile_pattern_hashes(
     con = _connect_rw(db_path)
     migrated = 0
     merged = 0
+    demoted_violations = 0
     scanned = 0
     details: list[dict[str, str]] = []
     now_iso = _now_iso()
@@ -2425,15 +2507,38 @@ def reconcile_pattern_hashes(
             old_mutates = bool(r["mutates_disk"])
             touches_network = bool(r["touches_network"])
             payload_bucket = str(r["payload_bucket"])
+            old_non_prom = bool(r["non_promotable"])
+            old_lane = str(r["last_lane"] or "amber")
 
             new_hash, new_scope, new_mutates, new_flag_shape = _canonical_hash_from_columns(
                 tool_name, exec_basename, flag_shape, old_scope, old_mutates, touches_network, payload_bucket
+            )
+            row_non_prom = _is_row_non_promotable(exec_basename, new_flag_shape, old_non_prom)
+            s_score_check = compute_surprise_score(
+                alpha=float(r["alpha"]),
+                beta=float(r["beta"]),
+                n_clean=int(r["n_clean"]),
+                touches_network=touches_network,
+                payload_bucket=payload_bucket,
+            )
+            req_n_check = MUTATING_CLEAN_THRESHOLD if new_mutates else READ_CLEAN_THRESHOLD
+            is_green_check = (
+                (not row_non_prom)
+                and is_scope_promotable(new_scope, new_mutates)
+                and int(r["n_clean"]) >= req_n_check
+                and int(r["d_sessions"]) >= MIN_DISTINCT_SESSIONS
+                and s_score_check < GREEN_SURPRISE_MAX
+            )
+            new_lane_check = "green" if is_green_check else "amber"
+            needs_violation_fix = (row_non_prom != old_non_prom) or (
+                old_lane == "green" and new_lane_check != "green"
             )
             if (
                 new_hash == old_hash
                 and new_scope == old_scope
                 and new_mutates == old_mutates
                 and new_flag_shape == flag_shape
+                and not needs_violation_fix
             ):
                 continue
 
@@ -2454,6 +2559,8 @@ def reconcile_pattern_hashes(
                     "SELECT 1 FROM patterns WHERE agent_id=? AND pattern_hash=?",
                     (agent_id, new_hash),
                 ).fetchone()
+                if old_lane == "green" and new_lane_check != "green":
+                    demoted_violations += 1
                 if existing and new_hash != old_hash:
                     merged += 1
                 else:
@@ -2470,7 +2577,7 @@ def reconcile_pattern_hashes(
                 m_alpha = max(1.0, float(existing["alpha"]) + max(0.0, float(r["alpha"]) - 1.0))
                 m_beta = max(2.0, float(existing["beta"]) + max(0.0, float(r["beta"]) - 2.0))
                 m_n_clean = int(existing["n_clean"]) + int(r["n_clean"])
-                m_non_prom = max(int(existing["non_promotable"]), int(r["non_promotable"]))
+                m_non_prom = int(row_non_prom or bool(existing["non_promotable"]))
                 m_promoted = existing["promoted_at"] or r["promoted_at"]
 
                 for ps in con.execute(
@@ -2573,11 +2680,13 @@ def reconcile_pattern_hashes(
                 req_n = MUTATING_CLEAN_THRESHOLD if new_mutates else READ_CLEAN_THRESHOLD
                 is_green = (
                     (not m_non_prom)
-                    and new_scope in SAFE_SCOPE_CLASSES
+                    and is_scope_promotable(new_scope, new_mutates)
                     and m_n_clean >= req_n
                     and m_d_sessions >= MIN_DISTINCT_SESSIONS
                     and s_score < GREEN_SURPRISE_MAX
                 )
+                if (old_lane == "green" or str(existing["last_lane"] or "") == "green") and not is_green:
+                    demoted_violations += 1
                 con.execute(
                     """
                     UPDATE patterns SET
@@ -2613,22 +2722,11 @@ def reconcile_pattern_hashes(
                 con.execute("DELETE FROM patterns WHERE agent_id=? AND pattern_hash=?", (agent_id, old_hash))
                 merged += 1
             else:
-                # Re-key in place
-                s_score = compute_surprise_score(
-                    alpha=float(r["alpha"]),
-                    beta=float(r["beta"]),
-                    n_clean=int(r["n_clean"]),
-                    touches_network=touches_network,
-                    payload_bucket=payload_bucket,
-                )
-                req_n = MUTATING_CLEAN_THRESHOLD if new_mutates else READ_CLEAN_THRESHOLD
-                is_green = (
-                    (not bool(r["non_promotable"]))
-                    and new_scope in SAFE_SCOPE_CLASSES
-                    and int(r["n_clean"]) >= req_n
-                    and int(r["d_sessions"]) >= MIN_DISTINCT_SESSIONS
-                    and s_score < GREEN_SURPRISE_MAX
-                )
+                # Re-key / enforce invariants in place
+                s_score = s_score_check
+                is_green = is_green_check
+                if old_lane == "green" and not is_green:
+                    demoted_violations += 1
                 con.execute(
                     """
                     UPDATE patterns SET
@@ -2636,6 +2734,7 @@ def reconcile_pattern_hashes(
                         flag_shape=?,
                         scope_root_class=?,
                         mutates_disk=?,
+                        non_promotable=?,
                         last_lane=?,
                         last_s_score=?,
                         updated_at=?
@@ -2646,6 +2745,7 @@ def reconcile_pattern_hashes(
                         new_flag_shape,
                         new_scope,
                         int(new_mutates),
+                        int(row_non_prom),
                         "green" if is_green else "amber",
                         s_score,
                         now_iso,
@@ -2682,6 +2782,7 @@ def reconcile_pattern_hashes(
         "scanned": scanned,
         "migrated": migrated,
         "merged": merged,
+        "demoted_violations": demoted_violations,
         "details": details[:50],
     }
 
@@ -2836,4 +2937,190 @@ def evaluate_hook_payload(
     return {
         "decision": res["decision"],
         "reason": f"[Wedge A {lane}] {reasons_str}{triage_hint}.",
+    }
+
+
+def graduation_report(
+    lakshmi_dir: str | Path | None = None,
+    *,
+    days: int = 3,
+) -> dict[str, Any]:
+    """Read-only Spec v2 s3.2 graduation gate report across pattern_ledger.db and xp_shadow_observations.jsonl."""
+    from datetime import datetime, timezone
+
+    days_req = max(1, int(days))
+    ldir = default_lakshmi_dir(lakshmi_dir)
+    db_path = pattern_db_path(ldir)
+    shadow_log = Path(os.environ.get("WM_XP_SHADOW_LOG") or (ldir / "xp_shadow_observations.jsonl"))
+
+    ledger_violations_list: list[dict[str, Any]] = []
+    ledger_violations = 0
+    top_amber_candidates: list[dict[str, Any]] = []
+
+    if db_path.is_file():
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            green_rows = con.execute(
+                "SELECT agent_id, pattern_hash, tool_name, exec_basename, flag_shape, "
+                "scope_root_class, mutates_disk, non_promotable "
+                "FROM patterns WHERE last_lane='green'"
+            ).fetchall()
+            for r in green_rows:
+                reasons: list[str] = []
+                eb = str(r["exec_basename"] or "")
+                fs = str(r["flag_shape"] or "")
+                sc = str(r["scope_root_class"] or "")
+                mut = bool(r["mutates_disk"])
+                nprom = bool(r["non_promotable"])
+                if nprom:
+                    reasons.append("non_promotable=1")
+                if _is_row_non_promotable(eb, fs, False):
+                    reasons.append("shell_wrapper_or_inline_eval")
+                if not is_scope_promotable(sc, mut):
+                    reasons.append(f"scope_not_promotable:{sc}")
+                if reasons:
+                    ledger_violations += 1
+                    if len(ledger_violations_list) < 10:
+                        ledger_violations_list.append(
+                            {
+                                "agent_id": str(r["agent_id"]),
+                                "pattern_hash": str(r["pattern_hash"]),
+                                "tool_name": str(r["tool_name"]),
+                                "exec_basename": eb,
+                                "flag_shape": fs,
+                                "scope_root_class": sc,
+                                "mutates_disk": mut,
+                                "non_promotable": nprom,
+                                "reasons": reasons,
+                            }
+                        )
+
+            amber_rows = con.execute(
+                "SELECT agent_id, pattern_hash, tool_name, exec_basename, flag_shape, "
+                "scope_root_class, mutates_disk, n_clean, d_sessions, last_s_score "
+                "FROM patterns WHERE last_lane='amber' AND non_promotable=0 "
+                "ORDER BY n_clean DESC, d_sessions DESC"
+            ).fetchall()
+            for r in amber_rows:
+                eb = str(r["exec_basename"] or "")
+                fs = str(r["flag_shape"] or "")
+                if _is_row_non_promotable(eb, fs, False):
+                    continue
+                sc = str(r["scope_root_class"] or "")
+                mut = bool(r["mutates_disk"])
+                nc = int(r["n_clean"] or 0)
+                ds = int(r["d_sessions"] or 0)
+                s_val = float(r["last_s_score"] or 1.0)
+                req_n = MUTATING_CLEAN_THRESHOLD if mut else READ_CLEAN_THRESHOLD
+                if not is_scope_promotable(sc, mut):
+                    blocker = "scope_not_promotable"
+                elif nc < req_n:
+                    blocker = "n_clean<req"
+                elif ds < MIN_DISTINCT_SESSIONS:
+                    blocker = "d_sessions<2"
+                elif s_val >= GREEN_SURPRISE_MAX:
+                    blocker = "s_score>=0.30"
+                else:
+                    blocker = "other"
+                top_amber_candidates.append(
+                    {
+                        "agent_id": str(r["agent_id"]),
+                        "pattern_hash": str(r["pattern_hash"]),
+                        "tool_name": str(r["tool_name"]),
+                        "exec_basename": eb,
+                        "flag_shape": fs,
+                        "scope_root_class": sc,
+                        "mutates_disk": mut,
+                        "n_clean": nc,
+                        "d_sessions": ds,
+                        "s_score": s_val,
+                        "blocker": blocker,
+                    }
+                )
+                if len(top_amber_candidates) >= 5:
+                    break
+        finally:
+            con.close()
+
+    shadow_violations = 0
+    daily_buckets: dict[str, dict[str, int]] = {}
+    if shadow_log.is_file():
+        with open(shadow_log, "r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                ts_val = rec.get("ts")
+                try:
+                    dt = datetime.fromtimestamp(float(ts_val), tz=timezone.utc)
+                    day_key = dt.strftime("%Y-%m-%d")
+                except Exception:
+                    continue
+                b = daily_buckets.setdefault(
+                    day_key,
+                    {"total_obs": 0, "promotable_obs": 0, "promotable_green": 0, "non_promotable_obs": 0},
+                )
+                b["total_obs"] += 1
+                eb = str(rec.get("exec_basename") or "")
+                fs = str(rec.get("flag_shape") or "")
+                sc = str(rec.get("scope_root_class") or "")
+                mut = bool(rec.get("mutates_disk"))
+                nprom = bool(rec.get("non_promotable")) or _is_row_non_promotable(eb, fs, False)
+                scope_ok = is_scope_promotable(sc, mut)
+                lane = str(rec.get("lane") or "")
+                if lane == "green" and (nprom or not scope_ok):
+                    shadow_violations += 1
+                if (not nprom) and scope_ok:
+                    b["promotable_obs"] += 1
+                    if lane == "green":
+                        b["promotable_green"] += 1
+                else:
+                    b["non_promotable_obs"] += 1
+
+    daily_rates: list[dict[str, Any]] = []
+    for day_key in sorted(daily_buckets.keys()):
+        b = daily_buckets[day_key]
+        p_obs = b["promotable_obs"]
+        p_green = b["promotable_green"]
+        pct = round(100.0 * p_green / p_obs, 2) if p_obs > 0 else 0.0
+        daily_rates.append(
+            {
+                "date": day_key,
+                "total_obs": b["total_obs"],
+                "promotable_obs": p_obs,
+                "promotable_green": p_green,
+                "promotable_green_pct": pct,
+                "non_promotable_obs": b["non_promotable_obs"],
+            }
+        )
+
+    consecutive_days_above_80 = 0
+    for entry in reversed(daily_rates):
+        if entry["promotable_obs"] > 0 and entry["promotable_green_pct"] >= 80.0:
+            consecutive_days_above_80 += 1
+        else:
+            break
+
+    ready = bool(
+        consecutive_days_above_80 >= days_req
+        and ledger_violations == 0
+        and shadow_violations == 0
+    )
+    return {
+        "ok": True,
+        "days_required": days_req,
+        "consecutive_days_above_80": consecutive_days_above_80,
+        "ledger_violations": ledger_violations,
+        "ledger_violation_samples": ledger_violations_list,
+        "shadow_violations": shadow_violations,
+        "daily_rates": daily_rates,
+        "top_amber_candidates": top_amber_candidates,
+        "ready_to_retire_skip_permissions": ready,
     }
