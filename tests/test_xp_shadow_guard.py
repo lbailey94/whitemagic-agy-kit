@@ -239,7 +239,10 @@ class XpShadowGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xp-post-") as td:
             tdir = Path(td)
             env = dict(os.environ)
+            env["WM_TEST_MODE"] = "1"
             env["WM_LAKSHMI_DIR"] = str(tdir)
+            env["WM_SIM_LEDGER"] = str(tdir / "sim_ledger.jsonl")
+            env["WM_AGY_TELEMETRY"] = str(tdir / "agy_telemetry.jsonl")
             env["WM_AGENT_ID"] = "hydrogen-builder"
             env["WM_XP_SHADOW_OFF"] = "0"
 
@@ -301,13 +304,121 @@ class XpShadowGuardTests(unittest.TestCase):
             self.assertAlmostEqual(row2[1], 7.0)
             self.assertEqual(row2[2], 0)
 
+    def test_post_tool_sim_test_mode_isolation(self) -> None:
+        post_hook = KIT / "plugin" / "hooks" / "post_tool_sim.py"
+        with tempfile.TemporaryDirectory(prefix="xp-iso-") as td:
+            fake_home = Path(td)
+            wm_dir = fake_home / ".local" / "share" / "whitemagic"
+            wm_dir.mkdir(parents=True, exist_ok=True)
+            env = dict(os.environ)
+            env["HOME"] = str(fake_home)
+            env["WM_TEST_MODE"] = "1"
+            env["WM_XP_SHADOW_OFF"] = "1"
+            env.pop("WM_SIM_LEDGER", None)
+            env.pop("WM_AGY_TELEMETRY", None)
+
+            err_payload = {
+                "conversationId": "iso-conv-1",
+                "cwd": "/tmp",
+                "error": "boom",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}},
+            }
+            p = subprocess.run(
+                [sys.executable, str(post_hook)],
+                input=json.dumps(err_payload),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse((wm_dir / "sim_ledger.jsonl").exists())
+            self.assertFalse((wm_dir / "agy_telemetry.jsonl").exists())
+
+    def test_v23_rust_scope_guard_and_parity(self) -> None:
+        rs_bin = KIT / "tools" / "wm-squeeze" / "target" / "release" / "wm-squeeze"
+        if not rs_bin.is_file():
+            self.skipTest("wm-squeeze release binary not built yet")
+        ptg = _load_guard()
+        with tempfile.TemporaryDirectory(prefix="xp-v23-rs-") as td:
+            tdir = Path(td)
+            shadow_log = tdir / "xp_shadow_observations.jsonl"
+            env = dict(os.environ)
+            env["WM_TEST_MODE"] = "1"
+            env["WM_LAKSHMI_DIR"] = str(tdir)
+            env["WM_XP_SHADOW_LOG"] = str(shadow_log)
+            env["WM_TRICAMERAL_AMBIENT_OFF"] = "1"
+            env["WM_SECRET_PREFLIGHT_OFF"] = "1"
+            env["WM_CITADEL_IOC_OFF"] = "1"
+            env["WM_AGENT_ID"] = "hydrogen-builder"
+
+            # Seed high-trust priors for all test patterns so ONLY scope guard can block GREEN
+            import sys as _sys
+            hook_dir_s = str(KIT / "plugin" / "hooks")
+            added_path = hook_dir_s not in _sys.path
+            if added_path:
+                _sys.path.insert(0, hook_dir_s)
+            try:
+                import lane_promoter as lp
+                lp.ensure_ledger_schema(tdir)
+                conn = lp._connect_rw(tdir / "pattern_ledger.db")
+                cases = [
+                    ("run_command", {"CommandLine": "cat ~/.ssh/id_ed25519"}, {"cwd": "/tmp"}, ["cat ~/.ssh/id_ed25519"], "system_or_external", "amber"),
+                    ("run_command", {"CommandLine": "cat /tmp/ok ~/.ssh/id_rsa"}, {"cwd": "/tmp"}, ["cat /tmp/ok ~/.ssh/id_rsa"], "system_or_external", "amber"),
+                    ("read_file", {"Path": "~/.local/share/whitemagic/waterfall/state.json"}, {"cwd": "/tmp"}, [], "whitemagic_state", "green"),
+                    ("write_file", {"Path": "/home/lucas/.local/share/whitemagic/waterfall/state.json", "Content": "x"}, {"cwd": "/tmp"}, [], "whitemagic_state", "amber"),
+                    ("read_file", {"Path": "/opt/unknown/file.txt"}, {"cwd": "/opt/unknown"}, [], "workspace_or_other", "amber"),
+                    ("post_message", {"text": "done"}, {}, [], "control_plane", "green"),
+                ]
+                with conn:
+                    for tname, args, pay, cmds, exp_scope, _ in cases:
+                        sk = lp.canonical_skeleton(tname, args, pay, cmds)
+                        self.assertEqual(sk["scope_root_class"], exp_scope, f"py mismatch for {tname} {args}: {sk}")
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO patterns (
+                                agent_id, pattern_hash, tool_name, exec_basename,
+                                flag_shape, scope_root_class, mutates_disk, touches_network,
+                                payload_bucket, non_promotable, alpha, beta, n_clean, d_sessions,
+                                last_session_id, updated_at
+                            ) VALUES ('hydrogen-builder', ?, ?, ?, ?, ?, ?, 0, ?, 0, 25.0, 1.0, 20, 5, 's1', '2026-01-01')
+                            """,
+                            (sk["pattern_hash"], sk["tool_name"], sk["exec_basename"], sk["flag_shape"], sk["scope_root_class"], int(sk["mutates_disk"]), sk["payload_bucket"]),
+                        )
+                conn.close()
+                lp.refresh_pattern_priors_cache(tdir / "pattern_ledger.db", tdir)
+            finally:
+                if added_path and hook_dir_s in _sys.path:
+                    _sys.path.remove(hook_dir_s)
+
+            for tname, args, pay, _, exp_scope, exp_lane in cases:
+                payload = {"conversationId": "v23-rs-1", "cwd": pay.get("cwd", ""), "toolCall": {"name": tname, "args": args}}
+                p = subprocess.run(
+                    [str(rs_bin), "--pre-tool", "--py", str(KIT / "plugin" / "hooks" / "pre_tool_guard.py")],
+                    input=json.dumps(payload),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+
+            obs = [json.loads(line) for line in shadow_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(obs), len(cases), obs)
+            for rec, (tname, _, _, _, exp_scope, exp_lane) in zip(obs, cases):
+                self.assertEqual(rec["scope_root_class"], exp_scope, f"rs scope mismatch for {tname}: {rec}")
+                self.assertEqual(rec["lane"], exp_lane, f"rs lane mismatch for {tname}: {rec}")
+
     def test_post_tool_sim_xp_only_promotes_mcp_and_tmp_scratch_to_green(self) -> None:
         ptg = _load_guard()
         post_hook = KIT / "plugin" / "hooks" / "post_tool_sim.py"
         with tempfile.TemporaryDirectory(prefix="xp-promote-") as td:
             tdir = Path(td)
             env = dict(os.environ)
+            env["WM_TEST_MODE"] = "1"
             env["WM_LAKSHMI_DIR"] = str(tdir)
+            env["WM_SIM_LEDGER"] = str(tdir / "sim_ledger.jsonl")
+            env["WM_AGY_TELEMETRY"] = str(tdir / "agy_telemetry.jsonl")
             env["WM_AGENT_ID"] = "hydrogen-builder"
             env["WM_XP_SHADOW_OFF"] = "0"
 
@@ -579,7 +690,10 @@ class XpShadowGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="xp-v22-np-") as td:
             tdir = Path(td)
             env = dict(os.environ)
+            env["WM_TEST_MODE"] = "1"
             env["WM_LAKSHMI_DIR"] = str(tdir)
+            env["WM_SIM_LEDGER"] = str(tdir / "sim_ledger.jsonl")
+            env["WM_AGY_TELEMETRY"] = str(tdir / "agy_telemetry.jsonl")
             env["WM_AGENT_ID"] = "hydrogen-builder"
             env["WM_XP_SHADOW_OFF"] = "0"
 

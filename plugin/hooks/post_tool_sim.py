@@ -269,9 +269,11 @@ def main():
         )
         redact = lambda text: secret_re.sub("[REDACTED]", text or "")
 
+        is_test_run = os.environ.get("WM_TEST_MODE") == "1" or bool(os.environ.get("PYTEST_CURRENT_TEST", "").strip())
         if err:
+            env_sim_ledger = os.environ.get("WM_SIM_LEDGER", "").strip()
             ledger_path = Path(
-                os.environ.get("WM_SIM_LEDGER", str(Path.home() / ".local" / "share" / "whitemagic" / "sim_ledger.jsonl"))
+                env_sim_ledger or str(Path.home() / ".local" / "share" / "whitemagic" / "sim_ledger.jsonl")
             )
             if tool_name in ("run_command", "Shell"):
                 preview = redact(str(args.get("CommandLine") or args.get("command") or ""))[:180]
@@ -330,13 +332,15 @@ def main():
                 "cmd_preview": preview,
                 "error": redact(str(err))[:240],
             }
-            try:
-                _locked_jsonl_append(ledger_path, entry)
-            except Exception:
-                pass
+            if not (is_test_run and not env_sim_ledger):
+                try:
+                    _locked_jsonl_append(ledger_path, entry)
+                except Exception:
+                    pass
         else:
+            env_telem = os.environ.get("WM_AGY_TELEMETRY", "").strip()
             telem_path = Path(
-                os.environ.get("WM_AGY_TELEMETRY", str(Path.home() / ".local" / "share" / "whitemagic" / "agy_telemetry.jsonl"))
+                env_telem or str(Path.home() / ".local" / "share" / "whitemagic" / "agy_telemetry.jsonl")
             )
             src_txt = str(
                 args.get("Path")
@@ -355,10 +359,11 @@ def main():
                 "bytes": spill_bytes,
                 "preview": redact(src_txt)[:180],
             }
-            try:
-                _locked_jsonl_append(telem_path, entry)
-            except Exception:
-                pass
+            if not (is_test_run and not env_telem):
+                try:
+                    _locked_jsonl_append(telem_path, entry)
+                except Exception:
+                    pass
 
     _update_xp_pattern_ledger(payload, tool_name, args, err)
     sys.stdout.write("{}")
@@ -560,9 +565,13 @@ def _emit_xp_error(exc: Exception, tool_name: str, payload: dict) -> None:
         sys.stderr.flush()
     except Exception:
         pass
+    env_sim_ledger = os.environ.get("WM_SIM_LEDGER", "").strip()
+    is_test_run = os.environ.get("WM_TEST_MODE") == "1" or bool(os.environ.get("PYTEST_CURRENT_TEST", "").strip())
+    if is_test_run and not env_sim_ledger:
+        return
     try:
         ledger_path = Path(
-            os.environ.get("WM_SIM_LEDGER", str(Path.home() / ".local" / "share" / "whitemagic" / "sim_ledger.jsonl"))
+            env_sim_ledger or str(Path.home() / ".local" / "share" / "whitemagic" / "sim_ledger.jsonl")
         )
         entry = {
             "event": "xp_ledger_error",

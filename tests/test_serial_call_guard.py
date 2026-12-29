@@ -51,6 +51,8 @@ def _base_env(root: Path, extra: dict[str, str] | None = None) -> dict[str, str]
         "WM_MANDALA_GUARD",
     ):
         env.pop(k, None)
+    env["WM_TEST_MODE"] = "1"
+    env["WM_XP_SHADOW_OFF"] = "1"
     env["WM_SERIAL_STATE_DIR"] = str(root / "serialstate")
     env["WM_HOOK_STATE_DIR"] = str(root / "hookstate")
     env["WM_HANDOFF_CACHE_DIR"] = str(root / "hcache")

@@ -1011,6 +1011,110 @@ class WedgeALanePromoterTests(unittest.TestCase):
         self.assertEqual(grad["consecutive_days_above_80"], 3, grad)
         self.assertTrue(grad["ready_to_retire_skip_permissions"], grad)
 
+    def test_v23_tilde_and_multi_arg_sensitive_path_evasion(self) -> None:
+        for cmd in (
+            "cat ~/.ssh/id_ed25519",
+            "cat $HOME/.ssh/id_rsa",
+            "cat /tmp/ok ~/.ssh/id_rsa",
+            "head -n 5 ~/.aws/credentials",
+            "gpg --list-keys ~/.gnupg/secring.gpg",
+            "cat /tmp/ok /etc/passwd",
+        ):
+            sk = lp.canonical_skeleton("run_command", {"CommandLine": cmd}, {"cwd": "/tmp"}, [cmd])
+            self.assertEqual(sk["scope_root_class"], "system_or_external", f"cmd={cmd} sk={sk}")
+            self.assertFalse(lp.is_scope_promotable(sk["scope_root_class"], sk["mutates_disk"]))
+
+    def test_v23_whitemagic_state_post_message_and_gemini_config(self) -> None:
+        sk_wm_read = lp.canonical_skeleton(
+            "read_file",
+            {"Path": "~/.local/share/whitemagic/waterfall/state.json"},
+            {"cwd": "/tmp"},
+            [],
+        )
+        self.assertEqual(sk_wm_read["scope_root_class"], "whitemagic_state")
+        self.assertTrue(lp.is_scope_promotable(sk_wm_read["scope_root_class"], False))
+
+        sk_wm_write = lp.canonical_skeleton(
+            "write_file",
+            {"Path": "/home/lucas/.local/share/whitemagic/waterfall/state.json", "Content": "x"},
+            {"cwd": "/tmp"},
+            [],
+        )
+        self.assertEqual(sk_wm_write["scope_root_class"], "whitemagic_state")
+        self.assertFalse(lp.is_scope_promotable(sk_wm_write["scope_root_class"], True))
+
+        sk_pm = lp.canonical_skeleton("post_message", {"text": "hi"}, {}, [])
+        self.assertEqual(sk_pm["scope_root_class"], "control_plane")
+        self.assertTrue(lp.is_scope_promotable(sk_pm["scope_root_class"], False))
+
+        sk_gem = lp.canonical_skeleton("read_file", {"Path": "~/.gemini/antigravity/foo.json"}, {}, [])
+        self.assertEqual(sk_gem["scope_root_class"], "gemini_config")
+        self.assertFalse(lp.is_scope_promotable(sk_gem["scope_root_class"], False))
+
+    def test_v23_prune_test_noise_and_prune_sim_test_noise(self) -> None:
+        shadow_log = self.ldir / "xp_shadow_observations.jsonl"
+        rows = [
+            {"session_id": "sess-post-1", "tool_name": "write_file", "preview": "write_file: /home/lucas/SharedWorkspace/drafts/a.md", "lane": "amber"},
+            {"session_id": "jan12-guard", "tool_name": "run_command", "preview": "sleep 240 && echo done", "lane": "amber"},
+            {"session_id": "real-sess-99", "tool_name": "run_command", "preview": "cat ~/.ssh/id_ed25519", "lane": "amber"},
+            {"session_id": "real-sess-99", "tool_name": "run_command", "preview": "python3 scripts/eval.py --suite valkyrie_m4_pilot", "lane": "amber"},
+            {"session_id": "real-sess-99", "tool_name": "run_command", "preview": "pytest tests/test_flaky_suite.py", "lane": "amber"},
+            {"session_id": "real-sess-99", "tool_name": "read_file", "preview": "read_file: /home/lucas/Desktop/front burner/repos/x.py", "lane": "green"},
+        ]
+        shadow_log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        conn = lp._connect_rw(self.ldir / "pattern_ledger.db")
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO patterns (
+                    agent_id, pattern_hash, tool_name, exec_basename,
+                    flag_shape, scope_root_class, mutates_disk, touches_network,
+                    payload_bucket, non_promotable, alpha, beta, n_clean, d_sessions,
+                    last_session_id, updated_at
+                ) VALUES
+                    ('a', 'h1', 'read_file', 'read_file', '', 'workspace_or_other', 0, 0, 'none', 0, 2, 1, 1, 1, '', '2026-01-01'),
+                    ('a', 'h2', 'read_file', 'read_file:py', 'Path', 'repo_workspace', 0, 0, 'none', 0, 10, 1, 9, 3, 'real-sess-99', '2026-01-01'),
+                    ('a', 'h3', 'write_file', 'write_file:md', 'Path', 'shared_drafts', 1, 0, 'small', 0, 3, 2, 2, 1, 'sess-post-1', '2026-01-01')
+                """
+            )
+        conn.close()
+
+        sim_log = self.ldir / "sim_ledger.jsonl"
+        sim_rows = [
+            {"event": "tool_failure", "conversation_id": "sess-post-1", "cmd_preview": "write_file: /home/lucas/SharedWorkspace/drafts/a.md"},
+            {"event": "tool_failure", "conversation_id": "real-conv-1", "cmd_preview": "pytest tests/test_real.py"},
+        ]
+        sim_log.write_text("\n".join(json.dumps(r) for r in sim_rows) + "\n", encoding="utf-8")
+
+        p_res = subprocess.run(
+            [
+                sys.executable,
+                str(CLI_PROMOTER),
+                "--lakshmi-dir",
+                str(self.ldir),
+                "prune-test-noise",
+                "--sim-ledger",
+                str(sim_log),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        res = json.loads(p_res.stdout)
+        self.assertEqual(res["removed"], 5, res)
+        self.assertEqual(res["after"], 1, res)
+        self.assertEqual(res["db_removed"], 2, res)
+        self.assertEqual(res["sim_ledger"]["removed"], 1, res)
+        self.assertEqual(res["sim_ledger"]["after"], 1, res)
+
+        conn = lp._connect_rw(self.ldir / "pattern_ledger.db")
+        rem_keys = [r[0] for r in conn.execute("SELECT pattern_hash FROM patterns").fetchall()]
+        conn.close()
+        self.assertEqual(rem_keys, ["h2"])
+
 
 if __name__ == "__main__":
     unittest.main()
