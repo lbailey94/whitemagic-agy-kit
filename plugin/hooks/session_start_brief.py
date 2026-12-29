@@ -426,6 +426,85 @@ def _read_active_waterfall_and_ganying(conv_id: str = ""):
     return out
 
 
+def _read_citta_engrams(query_text: str = "", max_items: int = 3, max_bytes: int = 260) -> list[str]:
+    """Query zodiac_state.db engram_anchors for compact Turn-0 Citta recall and record reuse hits."""
+    if os.environ.get("WM_SESSION_START_SKIP_CITTA") == "1":
+        return []
+    zdb_env = os.environ.get("WM_ZODIAC_DB", "").strip()
+    zdb = Path(zdb_env).expanduser() if zdb_env else (DATA_DIR / "zodiac_state.db")
+    if not zdb.is_file():
+        return []
+    writable = os.environ.get("WM_ENGRAM_READONLY") != "1" and (
+        bool(zdb_env)
+        or (not _is_whitemagic_readonly() and not os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    toks = [t for t in re.findall(r"[a-zA-Z0-9_]{3,}", (query_text or "").lower()) if t not in {"the", "and", "for", "from", "with", "pool", "track"}][:8]
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{zdb}?mode=ro", uri=True, timeout=0.05)
+        rows = con.execute(
+            "SELECT prefix_hex, key_text, source, hits, cpr_ref, gate, gana_opcode, sutra "
+            "FROM engram_anchors WHERE source IN "
+            "('waterfall_invariant','sim_lesson','waterfall_antipattern','curiosity_resolved','sim_failure','citta_sync_blocker','citta_sync_discovery') "
+            "LIMIT 250"
+        ).fetchall()
+    except Exception:
+        return []
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    if not rows:
+        return []
+    scored = []
+    for pfx, kt, src, hits, cpr_ref, gate, gana_op, sutra in rows:
+        low = str(kt or "").lower()
+        ov = sum(1 for t in toks if t in low)
+        sc = ov * 3.0 + (1.5 if src in ("waterfall_antipattern", "sim_failure", "citta_sync_blocker") else 1.0)
+        scored.append((sc, pfx, str(kt or "").strip(), str(src), str(cpr_ref or ""), str(gate or "fermentation"), int(gana_op or 9), str(sutra or "鏡")))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    picked = scored[:max_items]
+    snips = []
+    used = 0
+    for _sc, _pfx, kt, src, _cpr, _gate, _go, _su in picked:
+        short_src = src.replace("waterfall_", "wf_").replace("citta_sync_", "cs_")
+        s = _trunc_word(f"{short_src}:{kt}", 72)
+        if used + len(s.encode("utf-8")) + 3 > max_bytes:
+            break
+        snips.append(s)
+        used += len(s.encode("utf-8")) + 3
+    if not snips:
+        return []
+    if writable:
+        wcon = None
+        try:
+            import hashlib as _hl
+            now_ms = int(time.time() * 1000)
+            wcon = sqlite3.connect(str(zdb), timeout=0.08)
+            for _sc, pfx, kt, src, cpr_r, gate, gana_op, sutra in picked:
+                wcon.execute("UPDATE engram_anchors SET hits = hits + 1 WHERE prefix_hex = ?", (pfx,))
+                norm = " ".join(kt.lower().split())[:120]
+                kh = _hl.sha256(norm.encode("utf-8")).hexdigest()[:16]
+                wcon.execute(
+                    "INSERT INTO engram_reuse(key_hash,key_text,source,reuse_count,cpr_ref,gate,gana_opcode,sutra,promoted,updated_ms) "
+                    "VALUES(?,?,?,1,?,?,?,?,0,?) "
+                    "ON CONFLICT(key_hash) DO UPDATE SET reuse_count = engram_reuse.reuse_count + 1, updated_ms = excluded.updated_ms",
+                    (kh, norm, src, cpr_r, gate, gana_op, sutra, now_ms),
+                )
+            wcon.commit()
+        except Exception:
+            pass
+        finally:
+            if wcon is not None:
+                try:
+                    wcon.close()
+                except Exception:
+                    pass
+    return [_trunc_word(f"[Citta] {' | '.join(snips)}", max_bytes + 12)]
+
+
 def _sangha_db_path():
     for env_key in ("WM_SANGHA_DB", "WM_SANGHA_IDE_DB", "SANGHA_IDE_DB"):
         explicit = (os.environ.get(env_key) or "").strip()
@@ -639,6 +718,7 @@ def build_brief(conv_id: str = ""):
                 preflight_lines.extend(f"  {_trunc_word(c, 115)}" for c in claims)
 
     wf_gy_lines = _read_active_waterfall_and_ganying(conv_id=conv_id)
+    citta_lines = _read_citta_engrams(query_text=" ".join(wf_gy_lines))
     discovery_lines = _read_fleet_discoveries()
 
     sim_header = ""
@@ -693,6 +773,10 @@ def build_brief(conv_id: str = ""):
         cand_w = "\n".join(out_lines + [wl])
         if len(cand_w.encode("utf-8")) + reserve_dream <= 1450:
             out_lines.append(wl)
+    for cl in citta_lines:
+        cand_c = "\n".join(out_lines + [cl])
+        if len(cand_c.encode("utf-8")) + reserve_dream <= 1450:
+            out_lines.append(cl)
     if len(discovery_lines) >= 2:
         disc_hdr = discovery_lines[0]
         disc_added = []
