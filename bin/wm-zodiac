@@ -763,13 +763,24 @@ class ZodiacStateStore:
                   updated_ms  INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS gen3_mirror_meta (
-                  file_path  TEXT PRIMARY KEY,
-                  size_bytes INTEGER NOT NULL,
-                  mtime_ns   INTEGER NOT NULL,
-                  rows_added INTEGER NOT NULL DEFAULT 0
+                  file_path    TEXT PRIMARY KEY,
+                  size_bytes   INTEGER NOT NULL,
+                  mtime_ns     INTEGER NOT NULL,
+                  rows_added   INTEGER NOT NULL DEFAULT 0,
+                  byte_offset  INTEGER NOT NULL DEFAULT 0,
+                  last_row_idx INTEGER NOT NULL DEFAULT 0
                 );
                 """
             )
+            # Idempotent migration for pre-v2.4 databases lacking byte_offset/last_row_idx
+            for alter_sql in (
+                "ALTER TABLE gen3_mirror_meta ADD COLUMN byte_offset INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE gen3_mirror_meta ADD COLUMN last_row_idx INTEGER NOT NULL DEFAULT 0",
+            ):
+                try:
+                    conn.execute(alter_sql)
+                except sqlite3.OperationalError:
+                    pass
             try:
                 conn.execute(
                     "CREATE VIRTUAL TABLE IF NOT EXISTS gen3_mirror_fts USING fts5("
@@ -895,8 +906,12 @@ class ZodiacStateStore:
                 (p.status, p.resolved_cpr, p.probe_id),
             )
 
-    def sync_gen3_fts(self, gen3_dir: Path, *, max_lines_per_file: int = 800) -> int:
-        """Incrementally index high-signal Gen3 JSONL artifacts into SQLite FTS5 (<2ms recall)."""
+    def sync_gen3_fts(self, gen3_dir: Path, *, max_lines_per_file: int | None = None) -> int:
+        """Incrementally index Gen3 JSONL artifacts into SQLite FTS5 via byte-offset tailing (<2ms recall).
+
+        Replaces the legacy 800-row cap: tracks byte_offset & last_row_idx per file in gen3_mirror_meta,
+        only reading appended complete lines. Resets cleanly on file truncation/rotation or initial backfill.
+        """
         if not gen3_dir.is_dir():
             return 0
         targets = (
@@ -917,19 +932,63 @@ class ZodiacStateStore:
                     continue
                 st = fpath.stat()
                 meta = conn.execute(
-                    "SELECT size_bytes, mtime_ns FROM gen3_mirror_meta WHERE file_path = ?",
+                    "SELECT size_bytes, mtime_ns, rows_added, byte_offset, last_row_idx "
+                    "FROM gen3_mirror_meta WHERE file_path = ?",
                     (str(fpath),),
                 ).fetchone()
-                if meta and int(meta["size_bytes"]) == st.st_size and int(meta["mtime_ns"]) == st.st_mtime_ns:
+                prev_offset = int(meta["byte_offset"] or 0) if meta else 0
+                prev_rows = int(meta["rows_added"] or 0) if meta else 0
+                prev_idx = int(meta["last_row_idx"] or 0) if meta else 0
+                prev_size = int(meta["size_bytes"] or 0) if meta else 0
+                prev_mtime = int(meta["mtime_ns"] or 0) if meta else 0
+
+                if meta and prev_offset > 0 and prev_size == st.st_size and prev_mtime == st.st_mtime_ns:
                     continue
-                conn.execute("DELETE FROM gen3_mirror_fts WHERE source = ?", (src_tag,))
-                rows_added = 0
+
+                # Truncation/rotation or legacy 800-cap row (byte_offset == 0): full backfill from 0
+                need_reset = (meta is None) or (prev_offset == 0) or (st.st_size < prev_offset)
+                if need_reset:
+                    conn.execute("DELETE FROM gen3_mirror_fts WHERE source = ?", (src_tag,))
+                    start_offset = 0
+                    row_idx = 0
+                    total_rows = 0
+                else:
+                    start_offset = prev_offset
+                    row_idx = prev_idx
+                    total_rows = prev_rows
+
+                if st.st_size < start_offset:
+                    start_offset = 0
                 try:
-                    raw_lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    with fpath.open("rb") as fh:
+                        fh.seek(start_offset)
+                        chunk = fh.read()
                 except OSError:
                     continue
-                for idx, ln in enumerate(raw_lines[-max_lines_per_file:]):
-                    ln = ln.strip()
+
+                # Only consume complete newline-terminated lines (or EOF if final line has no newline? Keep partial line safe!)
+                if not chunk:
+                    new_offset = start_offset
+                    raw_lines: list[bytes] = []
+                else:
+                    last_nl = chunk.rfind(b"\n")
+                    if last_nl == -1:
+                        # No newline yet; wait for writer to finish line (avoid re-skipping partial JSON)
+                        new_offset = start_offset
+                        raw_lines = []
+                    else:
+                        complete = chunk[: last_nl + 1]
+                        new_offset = start_offset + len(complete)
+                        raw_lines = complete.splitlines()
+
+                if max_lines_per_file is not None and max_lines_per_file > 0 and len(raw_lines) > max_lines_per_file:
+                    raw_lines = raw_lines[-max_lines_per_file:]
+
+                rows_added_now = 0
+                for raw_ln in raw_lines:
+                    ln = raw_ln.decode("utf-8", errors="ignore").strip()
+                    idx = row_idx
+                    row_idx += 1
                     if not ln:
                         continue
                     try:
@@ -956,13 +1015,17 @@ class ZodiacStateStore:
                         "INSERT INTO gen3_mirror_fts(rec_id, source, cpr_ref, title, content) VALUES(?,?,?,?,?)",
                         (rec_id, src_tag, cpr_v, title, content),
                     )
-                    rows_added += 1
+                    rows_added_now += 1
+                total_rows += rows_added_now
                 conn.execute(
-                    "INSERT INTO gen3_mirror_meta(file_path, size_bytes, mtime_ns, rows_added) VALUES(?,?,?,?) "
-                    "ON CONFLICT(file_path) DO UPDATE SET size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns, rows_added=excluded.rows_added",
-                    (str(fpath), st.st_size, st.st_mtime_ns, rows_added),
+                    "INSERT INTO gen3_mirror_meta(file_path, size_bytes, mtime_ns, rows_added, byte_offset, last_row_idx) "
+                    "VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(file_path) DO UPDATE SET "
+                    "size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns, rows_added=excluded.rows_added, "
+                    "byte_offset=excluded.byte_offset, last_row_idx=excluded.last_row_idx",
+                    (str(fpath), st.st_size, st.st_mtime_ns, total_rows, new_offset, row_idx),
                 )
-                added_total += rows_added
+                added_total += rows_added_now
         return added_total
 
     def search_gen3_fts(self, query: str, *, limit: int = 8) -> list[dict[str, Any]]:

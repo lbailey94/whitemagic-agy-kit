@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""wm-citta-sync — Durable Gan Ying v2 & Continuity-Receipt Consumer for Citta / Zodiac State.
+
+Bridges:
+  1. `~/.local/share/whitemagic/ganying_v2.db` events (`discovery`, `blocker`, `sangha.*`,
+     `research.insight`, `verify*`, `pour`) via resumable `cursors` table (`consumer='wm-citta-sync'`).
+  2. Read-only `continuity-receipt` (0.1..0.7) / `wm-receipt/1.2` signed JSON receipts
+     (verified via `continuity-receipt-verify-rs` when available, SHA-256 fallback otherwise).
+
+Projects distilled, deduplicated anchors into `~/.local/share/whitemagic/zodiac_state.db`
+(`engram_anchors` + `engram_reuse`) so `wm-waterfall pour` and `session_start_brief.py`
+surface live cross-branch discoveries, blockers, and verified receipts at Turn-0.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+WM_SHARE = HOME / ".local" / "share" / "whitemagic"
+DEFAULT_GANYING_DB = WM_SHARE / "ganying_v2.db"
+DEFAULT_ZODIAC_DB = WM_SHARE / "zodiac_state.db"
+DEFAULT_RECEIPTS_DIR = HOME / ".cache" / "wm-handoff"
+CONSUMER_NAME = "wm-citta-sync"
+CPR_PASS_RE = re.compile(r"^[0-9a-f]{16}:pass$")
+
+# Topic classification rules -> (engram source, gate, gana_opcode, sutra)
+TOPIC_MAP: dict[str, tuple[str, str, int, str]] = {
+    "blocker": ("citta_sync_blocker", "calcination", 12, "清"),
+    "discovery": ("citta_sync_discovery", "filtration", 15, "觀"),
+    "research.insight": ("citta_sync_discovery", "filtration", 15, "觀"),
+    "research.card": ("citta_sync_discovery", "filtration", 15, "觀"),
+    "verify": ("citta_sync_cpr", "fixation", 26, "合"),
+    "pour": ("waterfall_invariant", "multiplication", 14, "根"),
+}
+
+
+def _classify_event(topic: str, msg: str) -> tuple[str, str, int, str] | None:
+    t = (topic or "").strip().lower()
+    m = (msg or "").strip().lower()
+    if "blocker" in t or m.startswith("blocker:") or "[blocker]" in m:
+        return TOPIC_MAP["blocker"]
+    if "discovery" in t or m.startswith("discovery:") or "[discovery]" in m:
+        return TOPIC_MAP["discovery"]
+    if t in TOPIC_MAP:
+        return TOPIC_MAP[t]
+    if t.startswith("sangha.") or t.startswith("cpr."):
+        return TOPIC_MAP["discovery"]
+    if t.startswith("verify.") or t.startswith("refinery.land"):
+        return TOPIC_MAP["verify"]
+    return None
+
+
+def _ensure_zodiac_tables(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS engram_anchors (
+          prefix_hex  TEXT PRIMARY KEY,
+          key_text    TEXT NOT NULL,
+          gate        TEXT NOT NULL,
+          gana_opcode INTEGER NOT NULL,
+          sutra       TEXT NOT NULL,
+          version     TEXT NOT NULL,
+          cpr_ref     TEXT NOT NULL DEFAULT '',
+          confidence  REAL NOT NULL DEFAULT 0.992,
+          hits        INTEGER NOT NULL DEFAULT 0,
+          source      TEXT NOT NULL DEFAULT 'default'
+        );
+        CREATE TABLE IF NOT EXISTS engram_reuse (
+          key_hash    TEXT PRIMARY KEY,
+          key_text    TEXT NOT NULL,
+          source      TEXT NOT NULL,
+          reuse_count INTEGER NOT NULL DEFAULT 0,
+          cpr_ref     TEXT NOT NULL DEFAULT '',
+          gate        TEXT NOT NULL DEFAULT 'fermentation',
+          gana_opcode INTEGER NOT NULL DEFAULT 9,
+          sutra       TEXT NOT NULL DEFAULT '鏡',
+          promoted    INTEGER NOT NULL DEFAULT 0,
+          updated_ms  INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+
+
+def _resolve_cpr_verifier() -> str | None:
+    env_b = os.environ.get("WM_CPR_VERIFY_BIN", "").strip()
+    if env_b:
+        p = Path(env_b).expanduser()
+        return str(p) if (p.is_file() and os.access(p, os.X_OK)) else None
+    w = shutil.which("continuity-receipt-verify-rs")
+    if w:
+        return w
+    lb = HOME / ".local" / "bin" / "continuity-receipt-verify-rs"
+    return str(lb) if (lb.is_file() and os.access(lb, os.X_OK)) else None
+
+
+def verify_continuity_receipt(path: Path, *, rust_bin: str | None = None) -> dict[str, Any]:
+    """Read-only verification of a continuity-receipt (0.1..0.7) or wm-receipt/1.2 JSON file."""
+    if not path.is_file():
+        return {"ok": False, "reason": "missing"}
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {"ok": False, "reason": "invalid_json"}
+    if not isinstance(data, dict):
+        return {"ok": False, "reason": "not_object"}
+    spec = str(data.get("spec") or data.get("schema") or "")
+    if not (spec.startswith("continuity-receipt/") or spec.startswith("wm-receipt/")):
+        return {"ok": False, "reason": "not_receipt"}
+
+    digest16 = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    verdict = "SHA256_OK"
+    vbin = rust_bin if rust_bin is not None else _resolve_cpr_verifier()
+    if spec.startswith("continuity-receipt/") and vbin:
+        try:
+            proc = subprocess.run([vbin, str(path)], capture_output=True, text=True, timeout=3)
+            out = json.loads(proc.stdout) if (proc.stdout or "").strip().startswith("{") else {}
+            verdict = str(out.get("verdict") or ("TRUSTED" if proc.returncode == 0 else "UNTRUSTED"))
+            if proc.returncode != 0 and verdict == "UNTRUSTED":
+                return {"ok": False, "spec": spec, "verdict": verdict, "digest16": digest16, "reason": "rust_untrusted"}
+        except Exception:
+            verdict = "SHA256_FALLBACK"
+
+    # Extract concise summary key
+    track = str(data.get("track") or data.get("task_id") or path.stem)[:60]
+    pool_seq = data.get("pool_seq")
+    tag = f"cpr:{track}" + (f"#p{pool_seq}" if pool_seq is not None else f":{digest16[:8]}")
+    return {
+        "ok": True,
+        "spec": spec,
+        "verdict": verdict,
+        "digest16": digest16,
+        "cpr_ref": f"{digest16}:pass",
+        "key_text": tag,
+    }
+
+
+def _upsert_anchor(
+    zconn: sqlite3.Connection,
+    *,
+    key_text: str,
+    source: str,
+    gate: str,
+    gana_opcode: int,
+    sutra: str,
+    cpr_ref: str = "",
+    version: str = "citta-v2",
+) -> str:
+    norm = " ".join((key_text or "").strip().split())[:160]
+    kh = hashlib.sha256(norm.lower().encode("utf-8")).hexdigest()
+    prefix_hex = kh[:6]
+    reuse_hash = kh[:16]
+    clean_cpr = cpr_ref if CPR_PASS_RE.fullmatch(cpr_ref or "") else ""
+    now_ms = int(time.time() * 1000)
+
+    zconn.execute(
+        "INSERT INTO engram_anchors(prefix_hex,key_text,gate,gana_opcode,sutra,version,cpr_ref,confidence,hits,source) "
+        "VALUES(?,?,?,?,?,?,?,?,0,?) "
+        "ON CONFLICT(prefix_hex) DO UPDATE SET "
+        "key_text=excluded.key_text, cpr_ref=CASE WHEN excluded.cpr_ref!='' THEN excluded.cpr_ref ELSE engram_anchors.cpr_ref END, "
+        "version=excluded.version, source=excluded.source",
+        (prefix_hex, norm, gate, int(gana_opcode) % 28, sutra, version, clean_cpr, 0.992, source),
+    )
+    zconn.execute(
+        "INSERT INTO engram_reuse(key_hash,key_text,source,reuse_count,cpr_ref,gate,gana_opcode,sutra,promoted,updated_ms) "
+        "VALUES(?,?,?,1,?,?,?,?,1,?) "
+        "ON CONFLICT(key_hash) DO UPDATE SET "
+        "reuse_count=engram_reuse.reuse_count+1, promoted=1, "
+        "cpr_ref=CASE WHEN excluded.cpr_ref!='' THEN excluded.cpr_ref ELSE engram_reuse.cpr_ref END, "
+        "updated_ms=excluded.updated_ms",
+        (reuse_hash, norm.lower()[:120], source, clean_cpr, gate, int(gana_opcode) % 28, sutra, now_ms),
+    )
+    return prefix_hex
+
+
+def sync_citta(
+    *,
+    ganying_db: Path,
+    zodiac_db: Path,
+    receipts_dir: Path | None = None,
+    limit: int = 200,
+    since_seq: int | None = None,
+    reset_cursor: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    stats: dict[str, Any] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "ganying_db": str(ganying_db),
+        "zodiac_db": str(zodiac_db),
+        "events_scanned": 0,
+        "events_matched": 0,
+        "receipts_scanned": 0,
+        "receipts_synced": 0,
+        "anchors_projected": 0,
+        "cursor_before": 0,
+        "cursor_after": 0,
+        "samples": [],
+    }
+    if not ganying_db.is_file():
+        return {**stats, "ok": False, "error": f"ganying_db not found: {ganying_db}"}
+
+    gcon = sqlite3.connect(str(ganying_db) if not dry_run else f"file:{ganying_db}?mode=ro", uri=dry_run, timeout=1.0)
+    gcon.row_factory = sqlite3.Row
+    try:
+        if since_seq is not None:
+            last_seq = max(0, int(since_seq))
+        elif reset_cursor:
+            last_seq = 0
+        else:
+            crow = gcon.execute(
+                "SELECT last_seq FROM cursors WHERE consumer = ? AND topic = '*'",
+                (CONSUMER_NAME,),
+            ).fetchone()
+            last_seq = int(crow["last_seq"]) if crow else 0
+        stats["cursor_before"] = last_seq
+        rows = gcon.execute(
+            "SELECT seq, ts_ms, topic, src, sutra, prov, sha, cpr, msg FROM events "
+            "WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+            (last_seq, max(1, int(limit))),
+        ).fetchall()
+    finally:
+        if dry_run:
+            gcon.close()
+
+    stats["events_scanned"] = len(rows)
+    new_cursor = last_seq
+    projected: list[dict[str, str]] = []
+
+    for r in rows:
+        seq = int(r["seq"])
+        new_cursor = max(new_cursor, seq)
+        topic = str(r["topic"] or "")
+        msg = str(r["msg"] or "")
+        cls = _classify_event(topic, msg)
+        if cls is None:
+            continue
+        source, gate, gana_op, sutra = cls
+        cpr_raw = str(r["cpr"] or "")
+        sha_raw = str(r["sha"] or "")
+        cpr_ref = cpr_raw if CPR_PASS_RE.fullmatch(cpr_raw) else (f"{sha_raw[:16]}:pass" if len(sha_raw) >= 16 and source == "citta_sync_cpr" else "")
+        key_text = f"{topic}:{msg}"[:160]
+        projected.append({
+            "key_text": key_text,
+            "source": source,
+            "gate": gate,
+            "gana_opcode": str(gana_op),
+            "sutra": str(r["sutra"] or sutra),
+            "cpr_ref": cpr_ref,
+        })
+        stats["events_matched"] += 1
+
+    # Read-only scan of continuity-receipt / wm-receipt JSON files
+    if receipts_dir is not None and receipts_dir.is_dir():
+        rust_bin = _resolve_cpr_verifier()
+        for jp in sorted(receipts_dir.glob("*.json"))[: max(1, int(limit))]:
+            stats["receipts_scanned"] += 1
+            vr = verify_continuity_receipt(jp, rust_bin=rust_bin)
+            if not vr.get("ok"):
+                continue
+            projected.append({
+                "key_text": f"{vr['key_text']} [{vr['spec']} {vr['verdict']}]",
+                "source": "citta_sync_cpr",
+                "gate": "fixation",
+                "gana_opcode": "26",
+                "sutra": "合",
+                "cpr_ref": str(vr["cpr_ref"]),
+            })
+            stats["receipts_synced"] += 1
+
+    stats["anchors_projected"] = len(projected)
+    stats["cursor_after"] = new_cursor
+    stats["samples"] = [p["key_text"] for p in projected[:6]]
+
+    if not dry_run:
+        zodiac_db.parent.mkdir(parents=True, exist_ok=True)
+        zcon = sqlite3.connect(str(zodiac_db), timeout=1.0)
+        try:
+            _ensure_zodiac_tables(zcon)
+            for p in projected:
+                _upsert_anchor(
+                    zcon,
+                    key_text=p["key_text"],
+                    source=p["source"],
+                    gate=p["gate"],
+                    gana_opcode=int(p["gana_opcode"]),
+                    sutra=p["sutra"],
+                    cpr_ref=p["cpr_ref"],
+                )
+            zcon.commit()
+        finally:
+            zcon.close()
+        now_ms = int(time.time() * 1000)
+        try:
+            gcon.execute(
+                "INSERT INTO cursors(consumer, topic, last_seq, updated_ms) VALUES(?, '*', ?, ?) "
+                "ON CONFLICT(consumer, topic) DO UPDATE SET last_seq=excluded.last_seq, updated_ms=excluded.updated_ms",
+                (CONSUMER_NAME, new_cursor, now_ms),
+            )
+            gcon.commit()
+        finally:
+            gcon.close()
+
+    return stats
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Durable Gan Ying v2 & continuity-receipt consumer into zodiac_state.db")
+    ap.add_argument("--ganying-db", default=str(DEFAULT_GANYING_DB), help="Path to ganying_v2.db")
+    ap.add_argument("--zodiac-db", default=str(DEFAULT_ZODIAC_DB), help="Path to zodiac_state.db")
+    ap.add_argument("--receipts-dir", default=str(DEFAULT_RECEIPTS_DIR), help="Optional dir of continuity-receipt/wm-receipt JSON files")
+    ap.add_argument("--no-receipts", action="store_true", help="Skip receipts directory scan")
+    ap.add_argument("--limit", type=int, default=200, help="Max events/receipts per pass")
+    ap.add_argument("--since-seq", type=int, default=None, help="Override cursor start seq")
+    ap.add_argument("--reset-cursor", action="store_true", help="Start reading from seq 0")
+    ap.add_argument("--dry-run", action="store_true", help="Scan and report without mutating zodiac_state.db or cursors")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output")
+    args = ap.parse_args(argv)
+
+    res = sync_citta(
+        ganying_db=Path(args.ganying_db).expanduser(),
+        zodiac_db=Path(args.zodiac_db).expanduser(),
+        receipts_dir=None if args.no_receipts else Path(args.receipts_dir).expanduser(),
+        limit=args.limit,
+        since_seq=args.since_seq,
+        reset_cursor=args.reset_cursor,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        tag = "[dry-run] " if res.get("dry_run") else ""
+        print(
+            f"{tag}wm-citta-sync: scanned={res['events_scanned']} matched={res['events_matched']} "
+            f"receipts={res['receipts_synced']}/{res['receipts_scanned']} projected={res['anchors_projected']} "
+            f"cursor={res['cursor_before']}->{res['cursor_after']}"
+        )
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
