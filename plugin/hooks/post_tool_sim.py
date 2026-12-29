@@ -170,6 +170,13 @@ def main():
     conv_id = str(
         payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or ""
     )
+    xp_only = "--xp-only" in sys.argv[1:]
+    if xp_only:
+        _update_xp_pattern_ledger(payload, tool_name, args, err)
+        sys.stdout.write("{}")
+        sys.stdout.flush()
+        return
+
     mcp_tool_name = str(args.get("ToolName") or "")
     _update_serial_streak(conv_id, tool_name, mcp_tool_name)
     raw_out = (
@@ -480,6 +487,38 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
         finally:
             con.close()
         _invalidate_cache(db_path)
+    except Exception as exc:
+        _emit_xp_error(exc, tool_name, payload)
+
+
+def _emit_xp_error(exc: Exception, tool_name: str, payload: dict) -> None:
+    """Emit non-silent error telemetry when pattern_ledger.db update fails."""
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    conv_id = str(
+        payload.get("conversationId") or payload.get("conversation_id") or payload.get("session_id") or ""
+    )[:16]
+    err_txt = f"{type(exc).__name__}: {exc}"[:240]
+    try:
+        sys.stderr.write(f"[post_tool_sim] xp_ledger_error ({tool_name}): {err_txt}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        ledger_path = Path(
+            os.environ.get("WM_SIM_LEDGER", str(Path.home() / ".local" / "share" / "whitemagic" / "sim_ledger.jsonl"))
+        )
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "event": "xp_ledger_error",
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "conversation_id": conv_id,
+            "tool": tool_name,
+            "error": err_txt,
+        }
+        with open(ledger_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     except Exception:
         pass
 

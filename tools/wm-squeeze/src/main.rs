@@ -196,9 +196,81 @@ fn log_stats(cmd_label: &str, raw_bytes: usize, out_bytes: usize, spilled: bool,
             cache_hit
         );
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-            let _ = f.write_all(line.as_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::io::AsRawFd;
+                extern "C" {
+                    fn flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int;
+                }
+                const LOCK_EX: std::os::raw::c_int = 2;
+                const LOCK_UN: std::os::raw::c_int = 8;
+                let fd = f.as_raw_fd();
+                unsafe { let _ = flock(fd, LOCK_EX); }
+                let _ = f.write_all(line.as_bytes());
+                let _ = f.flush();
+                unsafe { let _ = flock(fd, LOCK_UN); }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = f.write_all(line.as_bytes());
+            }
         }
     }
+}
+
+pub(crate) fn normalize_cmd_head(raw: &str) -> String {
+    let mut s = raw.trim();
+    for prefix in ["set -o pipefail;", "(set +o pipefail", "set +o pipefail;"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    if let Some((_, rhs)) = s.split_once("&&") {
+        let lhs = s.split("&&").next().unwrap_or("").trim();
+        if lhs.starts_with("cd ") {
+            s = rhs.trim();
+        }
+    }
+    let first_line = s.lines().next().unwrap_or("").trim();
+    let seg = first_line.split('|').next().unwrap_or(first_line).trim();
+    let mut toks: Vec<&str> = Vec::new();
+    for tok in seg.split_whitespace() {
+        if toks.is_empty() && tok.contains('=') && !tok.starts_with('-') {
+            continue;
+        }
+        toks.push(tok);
+        if toks.len() >= 4 {
+            break;
+        }
+    }
+    if toks.is_empty() {
+        return "cmd".to_string();
+    }
+    let base = Path::new(toks[0]).file_name().and_then(|x| x.to_str()).unwrap_or(toks[0]);
+    let mut out = String::from(base);
+    let mut i = 1usize;
+    while i < toks.len() {
+        let t = toks[i];
+        if base == "git" && t == "-C" {
+            i += 2;
+            continue;
+        }
+        if base == "git" && t.starts_with("-C") {
+            i += 1;
+            continue;
+        }
+        if (base == "python3" || base == "python") && t == "-m" {
+            if let Some(m) = toks.get(i + 1) {
+                out.push_str(" -m ");
+                out.push_str(m);
+            }
+            break;
+        }
+        out.push(' ');
+        out.push_str(t);
+        break;
+    }
+    out.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '/' | '.' | ' ')).take(40).collect()
 }
 
 fn print_stats() {
@@ -305,14 +377,37 @@ fn fast_git_head(dir: &Path) -> Option<String> {
     None
 }
 
+fn resolve_git_cache_dir(dir: &Path, cmd_base: &str, args: &[String]) -> PathBuf {
+    if cmd_base == "git" {
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a == "-C" && i + 1 < args.len() {
+                let p = Path::new(&args[i + 1]);
+                return if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
+            }
+            if let Some(rest) = a.strip_prefix("-C") {
+                if !rest.is_empty() {
+                    let p = Path::new(rest);
+                    return if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
+                }
+            }
+            i += 1;
+        }
+    }
+    dir.to_path_buf()
+}
+
 /// Fast git workspace fingerprint (<5ms) for content-addressed read-only command caching.
 fn workspace_cache_key(dir: &Path, cmd: &str, args: &[String], max_bytes: usize) -> Option<String> {
-    let head_sha = if let Some(s) = fast_git_head(dir) {
+    let cmd_base = Path::new(cmd).file_name().and_then(|s| s.to_str()).unwrap_or(cmd);
+    let git_dir = resolve_git_cache_dir(dir, cmd_base, args);
+    let head_sha = if let Some(s) = fast_git_head(&git_dir) {
         s
     } else {
         let head = Command::new("git")
             .args(["rev-parse", "HEAD"])
-            .current_dir(dir)
+            .current_dir(&git_dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .output()
@@ -324,7 +419,7 @@ fn workspace_cache_key(dir: &Path, cmd: &str, args: &[String], max_bytes: usize)
     };
     let status = Command::new("git")
         .args(["status", "--porcelain"])
-        .current_dir(dir)
+        .current_dir(&git_dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
@@ -334,11 +429,11 @@ fn workspace_cache_key(dir: &Path, cmd: &str, args: &[String], max_bytes: usize)
     }
     let st_text = String::from_utf8_lossy(&status.stdout);
     let mut fp = String::with_capacity(512);
-    fp.push_str(&dir.to_string_lossy());
+    fp.push_str(&git_dir.to_string_lossy());
     fp.push('|');
     fp.push_str(&head_sha);
     fp.push('|');
-    fp.push_str(cmd);
+    fp.push_str(cmd_base);
     for a in args {
         fp.push('\x1f');
         fp.push_str(a);
@@ -349,7 +444,7 @@ fn workspace_cache_key(dir: &Path, cmd: &str, args: &[String], max_bytes: usize)
         fp.push_str(line);
         if line.len() >= 4 {
             let rel = line[3..].trim().trim_matches('"');
-            let p = dir.join(rel);
+            let p = git_dir.join(rel);
             if let Ok(m) = fs::metadata(&p) {
                 let mt = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
                 let _ = write!(fp, ":{}:{}", m.len(), mt);
@@ -1146,6 +1241,7 @@ struct PipeFlags {
     kind_auto: bool,
     max_bytes: usize,
     max_bytes_explicit: bool,
+    cmd_label: Option<String>,
 }
 
 fn parse_pipe_flags(args: &[String]) -> PipeFlags {
@@ -1154,6 +1250,7 @@ fn parse_pipe_flags(args: &[String]) -> PipeFlags {
     let mut kind_auto = false;
     let mut max_bytes = PIPE_DEFAULT_MAX_BYTES;
     let mut max_bytes_explicit = false;
+    let mut cmd_label: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1169,10 +1266,30 @@ fn parse_pipe_flags(args: &[String]) -> PipeFlags {
                 max_bytes = args[i + 1].parse().unwrap_or(DEFAULT_MAX_BYTES).clamp(512, 9200);
                 i += 2;
             }
+            "--cmd" if i + 1 < args.len() => {
+                let v = args[i + 1].trim();
+                if !v.is_empty() {
+                    cmd_label = Some(v.to_string());
+                }
+                i += 2;
+            }
             _ => i += 1,
         }
     }
-    PipeFlags { kind, kind_explicit, kind_auto, max_bytes, max_bytes_explicit }
+    PipeFlags { kind, kind_explicit, kind_auto, max_bytes, max_bytes_explicit, cmd_label }
+}
+
+fn kind_tag(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Cargo => "cargo",
+        Kind::Pytest => "pytest",
+        Kind::GoTest => "gotest",
+        Kind::Linter => "linter",
+        Kind::Git => "git",
+        Kind::Rg => "rg",
+        Kind::Ls => "ls",
+        Kind::Generic => "generic",
+    }
 }
 
 fn resolve_pipe_kind(flags: &PipeFlags, norm: &str) -> Kind {
@@ -2468,12 +2585,59 @@ fn extract_json_array_elements(arr_raw: &str, max_items: usize) -> Vec<String> {
     out
 }
 
-fn run_post_tool(host: HostKind) {
+fn spawn_xp_post_tool(host: HostKind, py_fb: Option<&str>, stdin_buf: &str) {
+    if host != HostKind::Agy || env::var("WM_XP_SHADOW_OFF").ok().as_deref() == Some("1") {
+        return;
+    }
+    if stdin_buf.contains("\"is_interrupt\":true") || stdin_buf.contains("\"is_interrupt\": true") {
+        return;
+    }
+    let Some(py_raw) = py_fb else {
+        return;
+    };
+    let resolved = if Path::new(py_raw).is_file() {
+        Some(PathBuf::from(py_raw))
+    } else {
+        env::var("HOME").ok().and_then(|h| {
+            let p = PathBuf::from(h).join(".gemini/config/plugins/whitemagic-agy-kit/hooks/post_tool_sim.py");
+            if p.is_file() { Some(p) } else { None }
+        })
+    };
+    let Some(py_path) = resolved else {
+        return;
+    };
+    let payload_bytes = stdin_buf.as_bytes().to_vec();
+    let py_str = py_path.to_string_lossy().into_owned();
+    if let Ok(mut child) = Command::new("python3")
+        .args(["-S", "-B", &py_str, "--xp-only"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut cin) = child.stdin.take() {
+            if payload_bytes.len() <= 49_152 {
+                let _ = cin.write_all(&payload_bytes);
+                drop(cin);
+            } else {
+                std::thread::spawn(move || {
+                    let _ = cin.write_all(&payload_bytes);
+                });
+            }
+        }
+        std::mem::forget(child);
+    } else {
+        eprintln!("[wm-squeeze] xp_ledger_error: failed to spawn {}", py_str);
+    }
+}
+
+fn run_post_tool(host: HostKind, py_fb: Option<&str>) {
     let mut stdin_buf = String::new();
     if io::stdin().read_to_string(&mut stdin_buf).is_err() || stdin_buf.trim().is_empty() {
         println!("{{}}");
         return;
     }
+    spawn_xp_post_tool(host, py_fb, &stdin_buf);
 
     // Ultra-fast clean path (<2ms total runtime): small payload with no error field cannot fail or spill.
     // run_command / *_run_checks still parse so a success can clear cmd_retries_<san>.json.
@@ -5286,10 +5450,12 @@ fn classify_run_command_rs(cmd_line: &str) -> SimpleCmdOutcome {
         if let Some(&first_r) = rest.first() {
             if is_safe_py_test_or_bench_rs(first_r) {
                 let sq = resolve_sq();
+                let cmd_lbl = normalize_cmd_head(clean_tail);
                 return SimpleCmdOutcome::Rewrite(format!(
-                    "set -o pipefail; {} 2>&1 | {} --pipe --kind generic",
+                    "set -o pipefail; {} 2>&1 | {} --pipe --kind generic --cmd {}",
                     clean_tail,
-                    shell_quote(&sq)
+                    shell_quote(&sq),
+                    shell_quote(&cmd_lbl)
                 ));
             }
         }
@@ -6354,16 +6520,20 @@ fn main() {
     }
     if args[0] == "--post-tool" {
         let mut host = HostKind::Agy;
+        let mut py_fb: Option<String> = None;
         let mut i = 1;
         while i < args.len() {
             if args[i] == "--host" && i + 1 < args.len() {
                 host = HostKind::from_str(&args[i + 1]);
                 i += 2;
+            } else if args[i] == "--py" && i + 1 < args.len() {
+                py_fb = Some(args[i + 1].clone());
+                i += 2;
             } else {
                 i += 1;
             }
         }
-        run_post_tool(host);
+        run_post_tool(host, py_fb.as_deref());
         return;
     }
     if args[0] == "--pre-tool" {
@@ -6406,7 +6576,18 @@ fn main() {
             PIPE_DEFAULT_MAX_BYTES
         };
         let (out, spilled) = squeeze(&raw, kind, max_bytes);
-        log_stats("pipe", raw.len(), out.len(), spilled, false);
+        let pipe_label = flags
+            .cmd_label
+            .as_deref()
+            .map(normalize_cmd_head)
+            .or_else(|| {
+                env::var("WM_SQUEEZE_CMD")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| normalize_cmd_head(&s))
+            })
+            .unwrap_or_else(|| format!("pipe:{}", kind_tag(kind)));
+        log_stats(&pipe_label, raw.len(), out.len(), spilled, false);
         println!("{}", out);
         return;
     }
@@ -6458,11 +6639,12 @@ fn main() {
     };
 
     let work_dir = cwd.map(PathBuf::from).unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let label = if let Some(sub) = cmd_args.first() {
-        format!("{} {}", Path::new(cmd).file_name().and_then(|s| s.to_str()).unwrap_or(cmd), sub)
-    } else {
-        cmd.clone()
-    };
+    let mut joined_cmd = String::from(cmd.as_str());
+    for a in cmd_args.iter().take(4) {
+        joined_cmd.push(' ');
+        joined_cmd.push_str(a);
+    }
+    let label = normalize_cmd_head(&joined_cmd);
 
     let t0 = Instant::now();
     let ckey = if cacheable { workspace_cache_key(&work_dir, cmd, cmd_args, max_bytes) } else { None };
@@ -6901,5 +7083,36 @@ mod tests {
         assert!(!is_session_tracked_in(&wf, "untracked-9999"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_normalize_cmd_head_and_git_c_cache_key() {
+        assert_eq!(normalize_cmd_head("cd /tmp && /usr/bin/git -C /repo status"), "git status");
+        assert_eq!(normalize_cmd_head("python3 -m pytest -q tests/a.py"), "python3 -m pytest");
+        assert_eq!(normalize_cmd_head("python3 tests/test_foo.py --v"), "python3 tests/test_foo.py");
+        assert_ne!(normalize_cmd_head("ls -la | head"), "pipe");
+
+        let flags = parse_pipe_flags(&pipe_args(&["--pipe", "--cmd", "cd /tmp && pytest -q"]));
+        assert_eq!(flags.cmd_label.as_deref(), Some("cd /tmp && pytest -q"));
+        assert_eq!(normalize_cmd_head(flags.cmd_label.as_deref().unwrap()), "pytest -q");
+
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let non_repo = env::temp_dir();
+        let k_direct = workspace_cache_key(&repo, "git", &["status".into()], 8000);
+        let k_dash_c = workspace_cache_key(
+            &non_repo,
+            "/usr/bin/git",
+            &["-C".into(), repo.to_string_lossy().into_owned(), "status".into()],
+            8000,
+        );
+        assert!(k_direct.is_some());
+        assert!(k_dash_c.is_some());
+        let k_dash_c_2 = workspace_cache_key(
+            &non_repo,
+            "git",
+            &["-C".into(), repo.to_string_lossy().into_owned(), "status".into()],
+            8000,
+        );
+        assert_eq!(k_dash_c, k_dash_c_2);
     }
 }

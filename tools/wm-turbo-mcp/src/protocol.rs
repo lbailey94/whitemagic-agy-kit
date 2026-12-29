@@ -39,8 +39,26 @@ pub fn record_fast_telemetry(tool: &str, out_text: &str, wall_ms: u64, is_error:
         "wall_ms": wall_ms,
         "err": is_error,
     });
+    let line = format!("{row}\n");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&stats_path) {
-        let _ = writeln!(f, "{row}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe extern "C" {
+                fn flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int;
+            }
+            const LOCK_EX: std::os::raw::c_int = 2;
+            const LOCK_UN: std::os::raw::c_int = 8;
+            let fd = f.as_raw_fd();
+            unsafe { let _ = flock(fd, LOCK_EX); }
+            let _ = f.write_all(line.as_bytes());
+            let _ = f.flush();
+            unsafe { let _ = flock(fd, LOCK_UN); }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
     }
 }
 

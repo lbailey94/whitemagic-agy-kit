@@ -36,7 +36,13 @@ function recordFastTelemetry(
       wall_ms: Math.max(0, Math.round(wallMs)),
       err: isError,
     });
-    fs.appendFileSync(statsPath, row + "\n", "utf8");
+    const buf = Buffer.from(row + "\n", "utf8");
+    const fd = fs.openSync(statsPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND, 0o644);
+    try {
+      fs.writeSync(fd, buf, 0, buf.length);
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
     // Telemetry is strictly fail-open.
   }

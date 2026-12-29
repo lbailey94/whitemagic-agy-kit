@@ -301,6 +301,96 @@ class XpShadowGuardTests(unittest.TestCase):
             self.assertAlmostEqual(row2[1], 7.0)
             self.assertEqual(row2[2], 0)
 
+    def test_post_tool_sim_xp_only_promotes_mcp_and_tmp_scratch_to_green(self) -> None:
+        ptg = _load_guard()
+        post_hook = KIT / "plugin" / "hooks" / "post_tool_sim.py"
+        with tempfile.TemporaryDirectory(prefix="xp-promote-") as td:
+            tdir = Path(td)
+            env = dict(os.environ)
+            env["WM_LAKSHMI_DIR"] = str(tdir)
+            env["WM_AGENT_ID"] = "hydrogen-builder"
+            env["WM_XP_SHADOW_OFF"] = "0"
+
+            patterns = [
+                (
+                    "mcp_whitemagic-agy-kit_fast_batch_search",
+                    {"queries": [{"type": "text", "pattern": "foo"}]},
+                    "/home/lucas/SharedWorkspace",
+                    5,
+                ),
+                (
+                    "write_file",
+                    {"Path": "/tmp/scratch_test.py", "Content": "print(1)"},
+                    "/tmp",
+                    10,
+                ),
+            ]
+            for tool_name, args, cwd, n_runs in patterns:
+                # n_runs clean runs across 2 distinct sessions -> GREEN promotion
+                for idx in range(n_runs):
+                    sid = "sess-a" if idx < (n_runs // 2) else "sess-b"
+                    pl = {"conversationId": sid, "cwd": cwd, "toolCall": {"name": tool_name, "args": args}}
+                    p = subprocess.run(
+                        [sys.executable, str(post_hook), "--xp-only"],
+                        input=json.dumps(pl),
+                        text=True,
+                        capture_output=True,
+                        env=env,
+                        check=False,
+                    )
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual(p.stdout.strip(), "{}")
+
+                skel = ptg._xp_canonical_skeleton(tool_name, args, {"cwd": cwd}, [])
+                con = sqlite3.connect(tdir / "pattern_ledger.db")
+                prow = con.execute(
+                    "SELECT n_clean, d_sessions, last_lane, promoted_at FROM patterns WHERE agent_id=? AND pattern_hash=?",
+                    ("hydrogen-builder", skel["pattern_hash"]),
+                ).fetchone()
+                ps_count = con.execute(
+                    "SELECT SUM(clean_runs), COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=?",
+                    ("hydrogen-builder", skel["pattern_hash"]),
+                ).fetchone()
+                con.close()
+                self.assertIsNotNone(prow, f"missing pattern row for {tool_name}")
+                self.assertEqual(prow[0], n_runs)
+                self.assertEqual(prow[1], 2)
+                self.assertEqual(prow[2], "green", f"expected green for {tool_name}, got {prow}")
+                self.assertTrue(prow[3], f"expected promoted_at for {tool_name}")
+                self.assertEqual(ps_count, (n_runs, 2))
+
+    def test_post_tool_sim_non_silent_error_telemetry(self) -> None:
+        post_hook = KIT / "plugin" / "hooks" / "post_tool_sim.py"
+        with tempfile.TemporaryDirectory(prefix="xp-err-") as td:
+            tdir = Path(td)
+            bad_db = tdir / "corrupt_ledger.db"
+            bad_db.write_text("NOT_A_SQLITE_DB", encoding="utf-8")
+            sim_ledger = tdir / "sim_ledger.jsonl"
+            env = dict(os.environ)
+            env["WM_LAKSHMI_DIR"] = str(tdir)
+            env["WM_XP_PATTERN_DB"] = str(bad_db)
+            env["WM_SIM_LEDGER"] = str(sim_ledger)
+            env["WM_XP_SHADOW_OFF"] = "0"
+
+            pl = {
+                "conversationId": "sess-err-1",
+                "cwd": "/tmp",
+                "toolCall": {"name": "read_file", "args": {"Path": "/tmp/a.py"}},
+            }
+            p = subprocess.run(
+                [sys.executable, str(post_hook), "--xp-only"],
+                input=json.dumps(pl),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(p.returncode, 0)
+            self.assertIn("xp_ledger_error", p.stderr)
+            self.assertTrue(sim_ledger.is_file())
+            rows = [json.loads(line) for line in sim_ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(any(r.get("event") == "xp_ledger_error" for r in rows), rows)
+
 
 if __name__ == "__main__":
     unittest.main()

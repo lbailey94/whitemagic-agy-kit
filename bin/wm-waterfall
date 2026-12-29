@@ -4232,16 +4232,27 @@ def do_pour(
             else:
                 sj.record_step(sj_run_id, "pool_seal", status="COMPLETED", input_data={"pool_seq": pool_seq, "crystal_sha": crystal_sha}, idempotency_key=seal_idemp, output={"pool_seq": pool_seq, "crystal_sha256": crystal_sha})
                 sj_steps["pool_seal"] = "COMPLETED"
+            sj.close_run(
+                sj_run_id,
+                status="COMPLETED",
+                metadata={"pool_seq": pool_seq, "crystal_sha256": crystal_sha},
+            )
             entry["step_journal"] = {
                 "db": str(sj_db_path),
                 "run_id": sj_run_id,
+                "status": "COMPLETED",
                 "steps": sj_steps,
                 "replayed_steps": sj_replayed,
             }
         else:
             entry["step_journal"] = None
-    finally:
-        pass
+    except Exception:
+        if sj is not None:
+            try:
+                sj.close_run(sj_run_id, status="FAILED")
+            except Exception:
+                pass
+        raise
 
     with open(tdir / "chain.jsonl", "a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
