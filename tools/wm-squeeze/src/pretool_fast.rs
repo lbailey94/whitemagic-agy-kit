@@ -1325,7 +1325,8 @@ pub(crate) fn maybe_wrap_safe_compound_rs(cmd_line: &str) -> Option<String> {
                         let bh = before_hd.trim();
                         if bh.ends_with("python3 -") || bh.ends_with("python -") || bh.contains("python3 -") {
                             let clean_first = strip_trailing_redirs_rs(first);
-                            let mut out = format!("set -o pipefail; {} 2>&1 | {} --pipe --kind generic", clean_first, shell_quote(&sq));
+                            let cmd_lbl = crate::normalize_cmd_head(clean_first);
+                            let mut out = format!("set -o pipefail; {} 2>&1 | {} --pipe --kind generic --cmd {}", clean_first, shell_quote(&sq), shell_quote(&cmd_lbl));
                             for ln in &lines[1..] {
                                 out.push('\n');
                                 out.push_str(ln);
@@ -1341,10 +1342,12 @@ pub(crate) fn maybe_wrap_safe_compound_rs(cmd_line: &str) -> Option<String> {
     let segs = split_unquoted_pipeline_or_seq(s);
     if let Some(segs) = segs {
         if !segs.is_empty() && segs.iter().all(|seg| is_compound_segment_safe_rs(seg)) {
+            let cmd_lbl = crate::normalize_cmd_head(s);
             return Some(format!(
-                "set -o pipefail; (set +o pipefail\n{}\n) 2>&1 | {} --pipe --kind generic",
+                "set -o pipefail; (set +o pipefail\n{}\n) 2>&1 | {} --pipe --kind generic --cmd {}",
                 s,
-                shell_quote(&sq)
+                shell_quote(&sq),
+                shell_quote(&cmd_lbl)
             ));
         }
     }
@@ -1480,10 +1483,12 @@ fn maybe_wrap_safe_readonly_for_loop_rs(s: &str, sq: &str) -> Option<String> {
         return None;
     }
 
+    let cmd_lbl = crate::normalize_cmd_head(cleaned);
     Some(format!(
-        "set -o pipefail; (set +o pipefail\n{}\n) 2>&1 | {} --pipe --kind generic",
+        "set -o pipefail; (set +o pipefail\n{}\n) 2>&1 | {} --pipe --kind generic --cmd {}",
         s,
-        shell_quote(sq)
+        shell_quote(sq),
+        shell_quote(&cmd_lbl)
     ))
 }
 
