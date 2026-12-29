@@ -369,6 +369,93 @@ class PretoolFastpathTests(unittest.TestCase):
                 # Kekkai test fixture isolation check (101.13.4.119 and PYTEST_CURRENT_TEST)
                 self.assertTrue(ptg._is_kekkai_test_fixture("curl http://101.13.4.119/c2", ""))
                 self.assertTrue(ptg._is_kekkai_test_fixture("harmless", "101.13.4.119"))
+
+                # Wedge A v2.1 hardening parity: heredoc, -m module, excluded keys, shadow scope guard
+                heredoc_cmd = "python3 - <<'EOF'\nprint(-len(kv[1]))\nEOF"
+                sk_hd = lp.canonical_skeleton("run_command", {"CommandLine": heredoc_cmd}, {"cwd": str(KIT)})
+                self.assertTrue(sk_hd["non_promotable"])
+                self.assertEqual(sk_hd["flag_shape"], "-")
+
+                sk_pytest = lp.canonical_skeleton("run_command", {"CommandLine": "python3 -m pytest -q"}, {"cwd": str(KIT)})
+                sk_http = lp.canonical_skeleton("run_command", {"CommandLine": "python3 -m http.server"}, {"cwd": str(KIT)})
+                self.assertFalse(sk_pytest["non_promotable"])
+                self.assertEqual(sk_pytest["flag_shape"], "m:pytest -m -q")
+                self.assertEqual(sk_http["flag_shape"], "m:http.server -m")
+                self.assertNotEqual(sk_pytest["pattern_hash"], sk_http["pattern_hash"])
+
+                sk_rf_base = lp.canonical_skeleton("read_file", {"Path": str(KIT / "README.md")}, {"cwd": str(KIT)})
+                sk_rf_noisy = lp.canonical_skeleton(
+                    "read_file",
+                    {
+                        "Path": str(KIT / "README.md"),
+                        "StartLine": 1,
+                        "EndLine": 40,
+                        "ByteOffset": 0,
+                        "toolSummary": "read readme",
+                    },
+                    {"cwd": str(KIT)},
+                )
+                self.assertEqual(sk_rf_base["flag_shape"], "Path")
+                self.assertEqual(sk_rf_base["pattern_hash"], sk_rf_noisy["pattern_hash"])
+
+                # Rust parity on heredoc & -m module & shadow scope guard
+                shadow_log.write_text("", encoding="utf-8")
+                _run_squeeze(
+                    {
+                        "conversationId": "parity-hd",
+                        "agentId": "hydrogen-builder",
+                        "cwd": str(KIT),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": heredoc_cmd}},
+                    },
+                    env,
+                )
+                _run_squeeze(
+                    {
+                        "conversationId": "parity-m1",
+                        "agentId": "hydrogen-builder",
+                        "cwd": str(KIT),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m pytest -q"}},
+                    },
+                    env,
+                )
+                _run_squeeze(
+                    {
+                        "conversationId": "parity-m2",
+                        "agentId": "hydrogen-builder",
+                        "cwd": str(KIT),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -m http.server"}},
+                    },
+                    env,
+                )
+                rs_rows = [json.loads(ln) for ln in shadow_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                self.assertEqual(len(rs_rows), 3)
+                self.assertEqual(rs_rows[0]["pattern_hash"], sk_hd["pattern_hash"])
+                self.assertTrue(rs_rows[0]["non_promotable"])
+                self.assertEqual(rs_rows[0]["lane"], "amber")
+                self.assertEqual(rs_rows[1]["pattern_hash"], sk_pytest["pattern_hash"])
+                self.assertEqual(rs_rows[2]["pattern_hash"], sk_http["pattern_hash"])
+                self.assertNotEqual(rs_rows[1]["pattern_hash"], rs_rows[2]["pattern_hash"])
+
+                # Test-run telemetry isolation: WM_TEST_MODE=1 with no override env vars must not touch HOME/.local/share/lakshmi
+                iso_home = root / "iso_home"
+                (iso_home / ".local" / "share" / "lakshmi").mkdir(parents=True)
+                iso_env = {
+                    k: v
+                    for k, v in env.items()
+                    if k not in ("WM_LAKSHMI_DIR", "WM_XP_SHADOW_LOG", "WM_XP_PATTERN_DB", "PYTEST_CURRENT_TEST")
+                }
+                iso_env["HOME"] = str(iso_home)
+                iso_env["WM_TEST_MODE"] = "1"
+                _run_squeeze(
+                    {
+                        "conversationId": "iso-conv",
+                        "agentId": "hydrogen-builder",
+                        "cwd": str(KIT),
+                        "toolCall": {"name": "read_file", "args": {"Path": str(KIT / "README.md")}},
+                    },
+                    iso_env,
+                )
+                self.assertFalse((iso_home / ".local" / "share" / "lakshmi" / "xp_shadow_observations.jsonl").exists())
         finally:
             sys.path[:] = orig_sys_path
 

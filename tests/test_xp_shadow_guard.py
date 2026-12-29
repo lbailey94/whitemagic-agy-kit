@@ -502,6 +502,78 @@ class XpShadowGuardTests(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, p.stderr)
             self.assertFalse(telem.exists(), "40KB reversible drafts must not trigger large_write_file spill")
 
+    def test_test_mode_telemetry_isolation_and_shadow_scope_guard(self) -> None:
+        ptg = _load_guard()
+        post_spec = importlib.util.spec_from_file_location("_test_xp_post", str(KIT / "plugin" / "hooks" / "post_tool_sim.py"))
+        pts = importlib.util.module_from_spec(post_spec)
+        assert post_spec and post_spec.loader
+        post_spec.loader.exec_module(pts)
+
+        with tempfile.TemporaryDirectory(prefix="xp-iso-") as td:
+            root = Path(td)
+            home_lak = root / ".local" / "share" / "lakshmi"
+            home_lak.mkdir(parents=True)
+
+            saved = {k: os.environ.get(k) for k in ("HOME", "WM_TEST_MODE", "PYTEST_CURRENT_TEST", "WM_LAKSHMI_DIR", "WM_XP_SHADOW_LOG", "WM_XP_PATTERN_DB")}
+            try:
+                os.environ["HOME"] = str(root)
+                os.environ["WM_TEST_MODE"] = "1"
+                for k in ("WM_LAKSHMI_DIR", "WM_XP_SHADOW_LOG", "WM_XP_PATTERN_DB"):
+                    os.environ.pop(k, None)
+
+                res = ptg._record_xp_shadow_observation(
+                    "read_file",
+                    {"Path": str(KIT / "README.md")},
+                    {"cwd": str(KIT), "conversationId": "iso-py"},
+                    [],
+                )
+                self.assertIsNone(res)
+                self.assertFalse((home_lak / "xp_shadow_observations.jsonl").exists())
+
+                pts._update_xp_pattern_ledger(
+                    {"cwd": str(KIT), "conversationId": "iso-py"},
+                    "read_file",
+                    {"Path": str(KIT / "README.md")},
+                    None,
+                )
+                self.assertFalse((home_lak / "pattern_ledger.db").exists())
+
+                # Shadow scope guard: system_or_external, gemini_config, and mutating lakshmi_state never green
+                tdir = root / "explicit_lak"
+                tdir.mkdir()
+                pat_db = tdir / "pattern_ledger.db"
+                _init_pattern_db(pat_db)
+                shadow_log = tdir / "xp_shadow_observations.jsonl"
+                os.environ["WM_LAKSHMI_DIR"] = str(tdir)
+                os.environ["WM_XP_SHADOW_LOG"] = str(shadow_log)
+
+                unsafe_cases = [
+                    ("read_file", {"Path": "/etc/hosts"}, "/etc"),
+                    ("read_file", {"Path": "/home/lucas/.gemini/config/settings.json"}, "/home/lucas"),
+                    ("write_file", {"Path": "/home/lucas/.local/share/lakshmi/state.json", "Content": "{}"}, "/home/lucas"),
+                ]
+                con = sqlite3.connect(pat_db)
+                for tn, ta, cw in unsafe_cases:
+                    sk = ptg._xp_canonical_skeleton(tn, ta, {"cwd": cw}, [])
+                    con.execute(
+                        "INSERT OR REPLACE INTO patterns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        ("hydrogen-builder", sk["pattern_hash"], tn, sk["exec_basename"], sk["flag_shape"], sk["scope_root_class"], int(sk["mutates_disk"]), int(sk["touches_network"]), sk["payload_bucket"], 50.0, 1.0, 50, 5, 0),
+                    )
+                con.commit()
+                con.close()
+
+                for tn, ta, cw in unsafe_cases:
+                    rec = ptg._record_xp_shadow_observation(tn, ta, {"cwd": cw, "conversationId": "scope-guard"}, [])
+                    self.assertIsNotNone(rec)
+                    assert rec is not None
+                    self.assertEqual(rec["lane"], "amber", (tn, ta, rec))
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
