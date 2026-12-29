@@ -574,6 +574,88 @@ class XpShadowGuardTests(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_v22_post_tool_sim_upgrades_non_promotable_and_enforces_scope_guard(self) -> None:
+        post_hook = KIT / "plugin" / "hooks" / "post_tool_sim.py"
+        with tempfile.TemporaryDirectory(prefix="xp-v22-np-") as td:
+            tdir = Path(td)
+            env = dict(os.environ)
+            env["WM_LAKSHMI_DIR"] = str(tdir)
+            env["WM_AGENT_ID"] = "hydrogen-builder"
+            env["WM_XP_SHADOW_OFF"] = "0"
+
+            lp_spec = importlib.util.spec_from_file_location("_test_lp_np", str(KIT / "plugin" / "hooks" / "lane_promoter.py"))
+            lp = importlib.util.module_from_spec(lp_spec)
+            assert lp_spec and lp_spec.loader
+            lp_spec.loader.exec_module(lp)
+            db_path = lp.ensure_ledger_schema(tdir)
+
+            cmd = "python3 - <<'PY'\nprint(1)\nPY"
+            skel = lp.canonical_skeleton("run_command", {"CommandLine": cmd}, {"cwd": "/tmp"})
+            self.assertTrue(skel["non_promotable"])
+
+            con = sqlite3.connect(db_path)
+            con.execute(
+                """
+                INSERT INTO patterns (
+                    agent_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class,
+                    mutates_disk, touches_network, payload_bucket, alpha, beta, n_clean, d_sessions,
+                    non_promotable, last_session_id, last_lane, last_s_score, promoted_at, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    "hydrogen-builder", skel["pattern_hash"], "run_command", skel["exec_basename"],
+                    skel["flag_shape"], skel["scope_root_class"], int(skel["mutates_disk"]),
+                    int(skel["touches_network"]), skel["payload_bucket"],
+                    12.0, 2.0, 10, 2, 0, "s1", "green", 0.1, "2026-12-29T00:00:00Z", "2026-12-29T00:00:00Z",
+                ),
+            )
+            con.commit()
+            con.close()
+
+            pl = {"conversationId": "s2", "cwd": "/tmp", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+            p = subprocess.run([sys.executable, str(post_hook), "--xp-only"], input=json.dumps(pl), text=True, capture_output=True, env=env, check=True)
+            self.assertEqual(p.stdout.strip(), "{}")
+
+            con = sqlite3.connect(db_path)
+            row = con.execute(
+                "SELECT non_promotable, last_lane FROM patterns WHERE agent_id=? AND pattern_hash=?",
+                ("hydrogen-builder", skel["pattern_hash"]),
+            ).fetchone()
+            con.close()
+            self.assertEqual(row, (1, "amber"))
+
+    def test_v22_concurrent_sim_ledger_flock_no_corruption(self) -> None:
+        import threading
+
+        pts_spec = importlib.util.spec_from_file_location("_test_pts_flock", str(KIT / "plugin" / "hooks" / "post_tool_sim.py"))
+        pts = importlib.util.module_from_spec(pts_spec)
+        assert pts_spec and pts_spec.loader
+        pts_spec.loader.exec_module(pts)
+
+        with tempfile.TemporaryDirectory(prefix="sim-flock-") as td:
+            ledger = Path(td) / "sim_ledger.jsonl"
+            errors: list[Exception] = []
+
+            def _worker(idx: int) -> None:
+                try:
+                    for j in range(15):
+                        pts._locked_jsonl_append(ledger, {"worker": idx, "seq": j, "payload": "x" * 200})
+                except Exception as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            self.assertFalse(errors, errors)
+            lines = [ln for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 90)
+            for ln in lines:
+                obj = json.loads(ln)
+                self.assertIn("worker", obj)
+
 
 if __name__ == "__main__":
     unittest.main()

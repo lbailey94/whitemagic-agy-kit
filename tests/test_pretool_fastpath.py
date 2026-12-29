@@ -398,6 +398,40 @@ class PretoolFastpathTests(unittest.TestCase):
                 self.assertEqual(sk_rf_base["flag_shape"], "Path")
                 self.assertEqual(sk_rf_base["pattern_hash"], sk_rf_noisy["pattern_hash"])
 
+                # Wedge A v2.2 parity: set -euo pipefail non_promotable & 2>&1 benign redirect
+                v22_cases = [
+                    ("set -euo pipefail\necho hi", True, False),
+                    ("ls -la 2>&1", False, False),
+                    ("echo hi > out.txt", False, True),
+                ]
+                for cmd_s, exp_np, exp_mut in v22_cases:
+                    t_args = {"CommandLine": cmd_s}
+                    sk_lp = lp.canonical_skeleton("run_command", t_args, {"cwd": str(KIT)})
+                    sk_ptg = ptg._xp_canonical_skeleton("run_command", t_args, {"cwd": str(KIT)}, [cmd_s])
+                    self.assertEqual(sk_lp["non_promotable"], exp_np, cmd_s)
+                    self.assertEqual(sk_ptg["non_promotable"], exp_np, cmd_s)
+                    self.assertEqual(sk_lp["mutates_disk"], exp_mut, cmd_s)
+                    self.assertEqual(sk_ptg["mutates_disk"], exp_mut, cmd_s)
+                    self.assertEqual(sk_lp["pattern_hash"], sk_ptg["pattern_hash"], cmd_s)
+
+                    before_cnt = len(shadow_log.read_text(encoding="utf-8").splitlines())
+                    out_v22, _ = _run_squeeze(
+                        {
+                            "conversationId": "parity-v22",
+                            "agentId": "hydrogen-builder",
+                            "cwd": str(KIT),
+                            "toolCall": {"name": "run_command", "args": t_args},
+                        },
+                        env,
+                    )
+                    self.assertEqual(out_v22.get("decision"), "allow", (cmd_s, out_v22))
+                    after_rows = [json.loads(ln) for ln in shadow_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                    self.assertEqual(len(after_rows), before_cnt + 1)
+                    last_r = after_rows[-1]
+                    self.assertEqual(last_r["pattern_hash"], sk_lp["pattern_hash"], cmd_s)
+                    self.assertEqual(last_r["non_promotable"], exp_np, cmd_s)
+                    self.assertEqual(last_r["mutates_disk"], exp_mut, cmd_s)
+
                 # Rust parity on heredoc & -m module & shadow scope guard
                 shadow_log.write_text("", encoding="utf-8")
                 _run_squeeze(

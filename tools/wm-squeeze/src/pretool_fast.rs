@@ -1895,6 +1895,53 @@ fn extract_target_path_rs(
         .unwrap_or_default()
 }
 
+fn has_real_output_redirect_rs(first_line: &str) -> bool {
+    if !first_line.contains('>') {
+        return false;
+    }
+    let mut out = String::with_capacity(first_line.len());
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut escaped = false;
+    for ch in first_line.chars() {
+        if escaped {
+            escaped = false;
+            out.push(' ');
+            continue;
+        }
+        if ch == '\\' && !in_sq {
+            escaped = true;
+            out.push(' ');
+            continue;
+        }
+        if ch == '\'' && !in_dq {
+            in_sq = !in_sq;
+            out.push(' ');
+            continue;
+        }
+        if ch == '"' && !in_sq {
+            in_dq = !in_dq;
+            out.push(' ');
+            continue;
+        }
+        out.push(if in_sq || in_dq { ' ' } else { ch });
+    }
+    let mut cleaned = out;
+    for pat in [
+        "&>/dev/null",
+        "2>/dev/null",
+        "1>/dev/null",
+        ">/dev/null",
+        "2>&1",
+        "1>&2",
+        ">&2",
+        ">&1",
+    ] {
+        cleaned = cleaned.replace(pat, " ");
+    }
+    cleaned.contains('>')
+}
+
 pub(crate) fn canonical_skeleton_rs(
     tool_name: &str,
     args: &HashMap<String, String>,
@@ -1986,7 +2033,10 @@ pub(crate) fn canonical_skeleton_rs(
         ) && (flags.iter().any(|f| f == "-") || first_line.contains("<<") || first_line.contains("<<<"))
         {
             non_promotable = true;
-        } else if matches!(exec_basename.as_str(), "eval" | "sudo" | "su" | "doas") {
+        } else if matches!(
+            exec_basename.as_str(),
+            "eval" | "sudo" | "su" | "doas" | "set" | "source" | "." | "exec" | "for" | "while" | "until" | "if" | "case" | "xargs"
+        ) {
             non_promotable = true;
         }
 
@@ -2007,7 +2057,7 @@ pub(crate) fn canonical_skeleton_rs(
         if matches!(
             exec_basename.as_str(),
             "rm" | "mv" | "cp" | "mkdir" | "touch" | "tee" | "sed" | "chmod" | "chown"
-        ) || cmd0.contains('>')
+        ) || has_real_output_redirect_rs(first_line)
         {
             cmd_mutates = true;
         } else if exec_basename == "git"
@@ -2394,6 +2444,69 @@ pub(crate) fn record_xp_shadow_rs(
             if let Ok(mut fh) = OpenOptions::new().create(true).append(true).open(&shadow_log) {
                 let _ = fh.write_all(line.as_bytes());
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wedge_a_v22_tests {
+    use super::*;
+
+    #[test]
+    fn test_shell_wrappers_and_benign_redirects_parity() {
+        let mut args = HashMap::new();
+        let mut payload = HashMap::new();
+        payload.insert("cwd".to_string(), "/tmp".to_string());
+
+        for cmd in [
+            "set -euo pipefail\necho hi",
+            "source /tmp/env.sh",
+            ". /tmp/env.sh",
+            "for f in a b; do echo $f; done",
+            "while true; do break; done",
+            "if true; then echo ok; fi",
+            "xargs rm -f",
+        ] {
+            args.insert("CommandLine".to_string(), cmd.to_string());
+            let sk = canonical_skeleton_rs(
+                "run_command",
+                &args,
+                &["CommandLine".to_string()],
+                &payload,
+                &[cmd.to_string()],
+            );
+            assert!(sk.non_promotable, "expected non_promotable for: {}", cmd);
+        }
+
+        for benign in [
+            "ls -la 2>&1",
+            "ls -la >/dev/null 2>&1",
+            "ls -la 2>/dev/null",
+            "ls -la &>/dev/null",
+            "rg -n \"a > b\" foo.py",
+            "cat <<'EOF'\nfoo > bar\nEOF",
+        ] {
+            args.insert("CommandLine".to_string(), benign.to_string());
+            let sk = canonical_skeleton_rs(
+                "run_command",
+                &args,
+                &["CommandLine".to_string()],
+                &payload,
+                &[benign.to_string()],
+            );
+            assert!(!sk.mutates_disk, "expected mutates_disk=false for: {}", benign);
+        }
+
+        for mutating in ["echo hi > out.txt", "echo hi >> log.txt", "cmd 1> foo"] {
+            args.insert("CommandLine".to_string(), mutating.to_string());
+            let sk = canonical_skeleton_rs(
+                "run_command",
+                &args,
+                &["CommandLine".to_string()],
+                &payload,
+                &[mutating.to_string()],
+            );
+            assert!(sk.mutates_disk, "expected mutates_disk=true for: {}", mutating);
         }
     }
 }

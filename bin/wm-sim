@@ -14,6 +14,11 @@ import shutil
 import subprocess
 import sys
 import time
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,8 +83,16 @@ def read_entries():
 
 def append_entry(entry):
     ensure_ledger()
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
     with open(LEDGER_PATH, "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        if fcntl is not None:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            f.write(line)
+            f.flush()
+        finally:
+            if fcntl is not None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def cmd_log(args):

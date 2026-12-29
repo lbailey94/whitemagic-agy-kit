@@ -4891,14 +4891,19 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
             non_promotable = True
         elif exec_basename in ("python", "python3", "node", "perl", "ruby") and any(f in ("-c", "-e") for f in flags):
             non_promotable = True
-        elif exec_basename in ("eval", "sudo", "su", "doas"):
+        elif exec_basename in ("eval", "sudo", "su", "doas", "set", "source", ".", "exec", "for", "while", "until", "if", "case", "xargs"):
             non_promotable = True
 
         uniq_flags = sorted(set(flags))[:12]
         shape_parts = ([subcmd] if subcmd else []) + uniq_flags
         flag_shape = " ".join(shape_parts)
 
-        if exec_basename in ("rm", "mv", "cp", "mkdir", "touch", "tee", "sed", "chmod", "chown") or ">" in cmd0:
+        try:
+            from lane_promoter import _has_real_output_redirect as _lp_has_redir
+            has_redir = _lp_has_redir(cmd0.split("\n", 1)[0])
+        except Exception:
+            has_redir = ">" in cmd0.split("\n", 1)[0]
+        if exec_basename in ("rm", "mv", "cp", "mkdir", "touch", "tee", "sed", "chmod", "chown") or has_redir:
             cmd_mutates = True
         elif exec_basename == "git" and subcmd in ("commit", "checkout", "switch", "merge", "rebase", "cherry-pick", "worktree", "reset", "add"):
             cmd_mutates = True
@@ -5271,21 +5276,27 @@ def _record_xp_shadow_observation(tool_name: str, args: dict, payload: dict, cmd
 
         req_clean = 5 if not skel["mutates_disk"] else 10
         scope_cls = str(skel.get("scope_root_class") or "")
-        mutates_unsafe_scope = bool(skel["mutates_disk"]) and scope_cls not in (
-            "repo_workspace",
-            "shared_workspace",
-            "shared_drafts",
-            "shared_board",
-            "agy_scratch",
-            "tmp_scratch",
-        )
+        try:
+            from lane_promoter import SAFE_WRITABLE_SCOPE_CLASSES, is_scope_promotable
+            scope_ok = is_scope_promotable(scope_cls, bool(skel["mutates_disk"]))
+        except Exception:
+            _writable_scopes = (
+                "repo_workspace",
+                "shared_workspace",
+                "shared_drafts",
+                "shared_board",
+                "agy_scratch",
+                "tmp_scratch",
+            )
+            scope_ok = (scope_cls not in ("system_or_external", "gemini_config")) and (
+                (not skel["mutates_disk"]) or (scope_cls in _writable_scopes)
+            )
         if (
             non_promotable
             or s_score >= 0.30
             or n_clean < req_clean
             or d_sessions < 2
-            or scope_cls in ("system_or_external", "gemini_config")
-            or mutates_unsafe_scope
+            or not scope_ok
         ):
             shadow_lane = "amber"
         else:
