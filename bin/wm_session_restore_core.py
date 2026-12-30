@@ -973,11 +973,32 @@ def _read_vault_bundle_transcript(bundle_path: Path) -> Tuple[List[dict], List[s
                 artifacts.append(name)
         chosen = None
         for cand in ("transcript_full.jsonl", "transcript.jsonl"):
-            for name in names:
-                if name.endswith(cand):
-                    chosen = names[name]
-                    break
-            if chosen:
+            best_rank = None
+            best_member = None
+            for name, member in names.items():
+                norm = name.lstrip("./")
+                is_subagent = "subagent" in norm.lower()
+                if norm == f".system_generated/logs/{cand}":
+                    rank = (0, 0, len(norm))
+                elif norm == f"logs/{cand}":
+                    rank = (1, 0, len(norm))
+                elif norm == cand:
+                    rank = (2, 0, len(norm))
+                elif norm.endswith(f"/.system_generated/logs/{cand}") and not is_subagent:
+                    rank = (3, norm.count("/"), len(norm))
+                elif norm.endswith(f"/logs/{cand}") and not is_subagent:
+                    rank = (4, norm.count("/"), len(norm))
+                elif (norm == cand or norm.endswith(f"/{cand}")) and not is_subagent:
+                    rank = (5, norm.count("/"), len(norm))
+                elif norm == cand or norm.endswith(f"/{cand}"):
+                    rank = (6, norm.count("/"), len(norm))
+                else:
+                    continue
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    best_member = member
+            if best_member is not None:
+                chosen = best_member
                 break
         if chosen:
             raw = tf.extractfile(chosen).read().decode("utf-8", errors="replace")
@@ -1251,3 +1272,278 @@ def get_stats(db_path: Path = DEFAULT_DB) -> dict:
         "with_waterfall_crystal": with_crystal,
         "sync_meta": sync_meta,
     }
+
+
+def _normalize_file_query(raw: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return (normalized_path, basename) for file-link graph lookup."""
+    if not raw or not isinstance(raw, str):
+        return None, None
+    s = raw.strip()
+    if s.startswith("file://"):
+        s = s[7:]
+    if "#" in s:
+        s = s.split("#", 1)[0]
+    s = s.rstrip(".,;:!?)'\"`]>")
+    m_line = re.match(r"^(.+\.[A-Za-z0-9_]{1,10}):\d+(?::\d+)?$", s)
+    if m_line:
+        s = m_line.group(1)
+    s = re.sub(r"/+", "/", s).strip()
+    if not s or len(s) < 2:
+        return None, None
+    base = os.path.basename(s.rstrip("/"))
+    if not base or base in (".", ".."):
+        return None, None
+    return s, base
+
+
+def get_health_summary(
+    db_path: Path = DEFAULT_DB,
+    manifest_path: Path = DEFAULT_VAULT_MANIFEST,
+) -> dict:
+    """Fast (<15ms), read-only health summary of session_restore.db and vault manifest."""
+    t0 = time.perf_counter()
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = open_db(db_path, readonly=True)
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS sessions,
+                COALESCE(SUM(CASE WHEN vault_bundle_path IS NOT NULL THEN 1 ELSE 0 END), 0) AS with_vault_bundle,
+                COALESCE(SUM(CASE WHEN brain_dir IS NOT NULL THEN 1 ELSE 0 END), 0) AS with_brain_dir,
+                COALESCE(SUM(CASE WHEN waterfall_crystal IS NOT NULL THEN 1 ELSE 0 END), 0) AS with_waterfall_crystal
+            FROM sessions
+            """
+        ).fetchone()
+        turns_cnt = conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0]
+        tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_file_links', 'session_embeddings')"
+            )
+        }
+        file_edges = (
+            conn.execute("SELECT COUNT(*) FROM session_file_links").fetchone()[0]
+            if "session_file_links" in tables
+            else 0
+        )
+        embeddings = (
+            conn.execute("SELECT COUNT(*) FROM session_embeddings").fetchone()[0]
+            if "session_embeddings" in tables
+            else 0
+        )
+        size_bytes = db_path.stat().st_size if db_path.exists() else 0
+        vault_manifest_count = 0
+        if manifest_path.exists():
+            with manifest_path.open("rb") as mf:
+                vault_manifest_count = sum(1 for ln in mf if ln.strip())
+        return {
+            "ok": True,
+            "db_path": str(db_path),
+            "db_size_mb": round(size_bytes / (1024 * 1024), 2),
+            "sessions": int(row["sessions"] or 0),
+            "turns": int(turns_cnt or 0),
+            "with_vault_bundle": int(row["with_vault_bundle"] or 0),
+            "with_brain_dir": int(row["with_brain_dir"] or 0),
+            "with_waterfall_crystal": int(row["with_waterfall_crystal"] or 0),
+            "file_edges": int(file_edges or 0),
+            "embeddings": int(embeddings or 0),
+            "vault_manifest_count": int(vault_manifest_count),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "db_path": str(db_path),
+            "error": str(exc),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def query_context_bounded(
+    query: str = "",
+    files: Optional[List[str]] = None,
+    exclude_cid: Optional[str] = None,
+    track: Optional[str] = None,
+    limit: int = 5,
+    max_bytes: int = 4096,
+    db_path: Path = DEFAULT_DB,
+) -> dict:
+    """Read-only FTS5 + session_file_links lookup strictly bounded to max_bytes UTF-8 JSON."""
+    t0 = time.perf_counter()
+    eff_limit = max(1, min(int(limit), 20))
+    eff_max_bytes = max(256, int(max_bytes))
+    conn: Optional[sqlite3.Connection] = None
+
+    def _fit_json(payload: dict) -> dict:
+        def _byte_len(obj: dict) -> int:
+            return len(json.dumps(obj).encode("utf-8"))
+
+        payload["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        payload["bytes"] = 9999  # reserve up to 4 digits before final measurement
+        if _byte_len(payload) <= eff_max_bytes:
+            b = _byte_len(payload)
+            payload["bytes"] = b
+            b2 = _byte_len(payload)
+            if b2 != b:
+                payload["bytes"] = b2
+            return payload
+
+        payload["truncated"] = True
+        fts = payload.get("fts_hits") or []
+        fgraph = payload.get("file_graph_hits") or []
+
+        for snip_cap, title_cap in ((140, 96), (72, 64), (32, 48), (0, 36)):
+            for h in fts:
+                if h.get("snippet"):
+                    s = h["snippet"]
+                    h["snippet"] = (s[: max(0, snip_cap - 3)] + "...") if snip_cap > 3 and len(s) > snip_cap else ("" if snip_cap == 0 else s[:snip_cap])
+                if h.get("title") and len(h["title"]) > title_cap:
+                    h["title"] = h["title"][: max(0, title_cap - 3)] + "..."
+            for h in fgraph:
+                if h.get("title") and len(h["title"]) > title_cap:
+                    h["title"] = h["title"][: max(0, title_cap - 3)] + "..."
+                if isinstance(h.get("matched_paths"), list) and len(h["matched_paths"]) > 1:
+                    h["matched_paths"] = h["matched_paths"][:1]
+            if _byte_len(payload) <= eff_max_bytes:
+                break
+
+        while _byte_len(payload) > eff_max_bytes and (fts or fgraph):
+            if len(fts) >= len(fgraph) and fts:
+                fts.pop()
+            elif fgraph:
+                fgraph.pop()
+            else:
+                fts.pop()
+
+        payload["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        b = _byte_len(payload)
+        payload["bytes"] = b
+        b2 = _byte_len(payload)
+        if b2 != b:
+            payload["bytes"] = b2
+        return payload
+
+    try:
+        conn = open_db(db_path, readonly=True)
+        fts_hits: List[dict] = []
+        file_graph_hits: List[dict] = []
+
+        q_clean = (query or "").strip()
+        if q_clean:
+            sr = search_sessions(
+                q_clean,
+                db_path=db_path,
+                track=track,
+                limit=eff_limit + (2 if exclude_cid else 0),
+            )
+            for r in sr.get("results") or []:
+                if exclude_cid and (r.get("ide_conversation_id") == exclude_cid or r.get("session_id") == exclude_cid):
+                    continue
+                fts_hits.append({
+                    "session_id": r.get("session_id"),
+                    "ide_conversation_id": r.get("ide_conversation_id"),
+                    "title": r.get("title"),
+                    "track": r.get("track"),
+                    "updated_iso": r.get("updated_iso"),
+                    "score": r.get("score"),
+                    "match_source": r.get("match_source"),
+                    "snippet": r.get("snippet") or "",
+                })
+                if len(fts_hits) >= eff_limit:
+                    break
+
+        if files:
+            has_sfl = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_file_links'"
+            ).fetchone()
+            if has_sfl:
+                norm_paths: List[str] = []
+                basenames: List[str] = []
+                seen_p = set()
+                seen_b = set()
+                for raw_f in files[:16]:
+                    np, bp = _normalize_file_query(raw_f)
+                    if np and np not in seen_p:
+                        seen_p.add(np)
+                        norm_paths.append(np)
+                    if bp and bp not in seen_b:
+                        seen_b.add(bp)
+                        basenames.append(bp)
+
+                clauses: List[str] = []
+                params: List[Any] = []
+                if norm_paths:
+                    ph = ",".join("?" for _ in norm_paths)
+                    clauses.append(f"l.path IN ({ph})")
+                    params.extend(norm_paths)
+                if basenames:
+                    ph = ",".join("?" for _ in basenames)
+                    clauses.append(f"l.basename IN ({ph})")
+                    params.extend(basenames)
+
+                if clauses:
+                    excl_sql = ""
+                    if exclude_cid:
+                        excl_sql = "AND COALESCE(s.ide_conversation_id, '') != ? AND s.session_id != ?"
+                        params.extend([exclude_cid, exclude_cid])
+                    sql_fg = f"""
+                        SELECT
+                            s.session_id,
+                            s.ide_conversation_id,
+                            s.title,
+                            s.track,
+                            s.updated_at,
+                            SUM(l.mentions) AS total_mentions,
+                            GROUP_CONCAT(DISTINCT l.path) AS matched_paths
+                        FROM session_file_links l
+                        JOIN sessions s ON s.session_id = l.session_id
+                        WHERE ({" OR ".join(clauses)}) {excl_sql}
+                        GROUP BY s.session_id
+                        ORDER BY total_mentions DESC, COALESCE(s.updated_at, 0) DESC
+                        LIMIT ?
+                    """
+                    params.append(eff_limit)
+                    for r in conn.execute(sql_fg, params):
+                        mpaths = [p for p in (r["matched_paths"] or "").split(",") if p][:3]
+                        file_graph_hits.append({
+                            "session_id": r["session_id"],
+                            "ide_conversation_id": r["ide_conversation_id"],
+                            "title": r["title"],
+                            "track": r["track"],
+                            "updated_iso": fmt_ts(r["updated_at"]),
+                            "mentions": int(r["total_mentions"] or 0),
+                            "matched_paths": mpaths,
+                        })
+
+        return _fit_json({
+            "ok": True,
+            "elapsed_ms": 0.0,
+            "bytes": 0,
+            "fts_hits": fts_hits,
+            "file_graph_hits": file_graph_hits,
+            "truncated": False,
+        })
+    except Exception as exc:
+        err_payload = {
+            "ok": False,
+            "error": str(exc)[:180],
+            "elapsed_ms": 0.0,
+            "bytes": 0,
+            "fts_hits": [],
+            "file_graph_hits": [],
+            "truncated": False,
+        }
+        return _fit_json(err_payload)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass

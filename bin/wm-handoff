@@ -587,6 +587,60 @@ def _resolve_waterfall_bin() -> Path | None:
     return None
 
 
+def _load_restore_core():
+    """Load wm_session_restore_core in-process, resolving symlink targets if invoked from ~/.local/bin."""
+    try:
+        import wm_session_restore_core  # type: ignore
+        return wm_session_restore_core
+    except Exception:
+        pass
+    import importlib.util
+    candidates = [
+        Path(__file__).resolve().parent / "wm_session_restore_core.py",
+        (Path.home() / ".local" / "bin" / "wm-session-restore").resolve().parent / "wm_session_restore_core.py",
+        Path.home() / "whitemagic-agy-kit" / "bin" / "wm_session_restore_core.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("wm_session_restore_core", str(cand))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
+def _format_restore_section(res: dict) -> str:
+    if not res or not res.get("ok"):
+        return ""
+    fts = res.get("fts_hits") or []
+    fgraph = res.get("file_graph_hits") or []
+    if not fts and not fgraph:
+        return ""
+    out = ["\n## Related Prior Sessions (wm-session-restore)"]
+    seen: set[str] = set()
+    for h in fgraph[:4]:
+        cid = (h.get("ide_conversation_id") or h.get("session_id") or "")[:12]
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        title = (h.get("title") or "untitled").replace("\n", " ")[:70]
+        paths = ", ".join((h.get("matched_paths") or [])[:2])
+        out.append(f"- `[file-graph]` `{cid}` ({h.get('mentions', 0)}x: {paths}) — {title}")
+    for h in fts[:4]:
+        cid = (h.get("ide_conversation_id") or h.get("session_id") or "")[:12]
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        title = (h.get("title") or "untitled").replace("\n", " ")[:70]
+        snip = (h.get("snippet") or "").replace("\n", " ")[:120]
+        out.append(f"- `[fts]` `{cid}` ({h.get('updated_iso') or 'unknown'}) — {title}: {snip}")
+    return "\n".join(out) if len(out) > 1 else ""
+
+
 def _derive_track_slug(cwd: str) -> str:
     name = ""
     if cwd and Path(cwd).is_dir():
@@ -708,6 +762,8 @@ def main():
     ap.add_argument("--next", default="", help="Immediate next action for Waterfall v2 crystal")
     ap.add_argument("--waterfall", action="store_true", help="Force Crystal Waterfall v2 pool compaction")
     ap.add_argument("--no-waterfall", "--legacy", dest="no_waterfall", action="store_true", help="Bypass Crystal Waterfall v2 and emit raw CliffCompaction")
+    ap.add_argument("--no-restore", action="store_true", default=False, help="Skip in-process wm-session-restore prior-session lookup")
+    ap.add_argument("--restore-query", default=None, help="Optional FTS5 query for wm-session-restore prior-session lookup")
     args = ap.parse_args()
 
     if args.flush_wm3:
@@ -786,6 +842,25 @@ def main():
         lines.append("\n## Verbatim Latest Diagnostic Lines (Do Not Rephrase)")
         for e in st["recent_errors"]:
             lines.append(f"- `{e}`")
+
+    if not args.no_restore:
+        try:
+            restore_mod = _load_restore_core()
+            if restore_mod is not None:
+                max_b = min(4096, 4096 if args.restore_query else 1200)
+                r_res = restore_mod.query_context_bounded(
+                    query=args.restore_query or "",
+                    files=(st.get("edited_files") or [])[:6],
+                    exclude_cid=st.get("conv_id"),
+                    track=args.track,
+                    limit=5,
+                    max_bytes=max_b,
+                )
+                r_sec = _format_restore_section(r_res)
+                if r_sec:
+                    lines.append(r_sec)
+        except Exception:
+            pass
 
     body = "\n".join(lines)
     if len(body) > 6800:
