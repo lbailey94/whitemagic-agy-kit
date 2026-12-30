@@ -34,7 +34,7 @@
 | exact | `tricameral` | 43.59 (5) | `Lane 2: Adaptive Router v1 + Ambient Tricameral...` | 260.61 (5) | `Lane 2: Adaptive Router v1 + Ambient Tricameral...` (`n/a`) |
 
 ## 4. Opt-In MCP Server Configuration (`mcp_config.json` Snippet)
-Do **not** auto-enable; add the following under `mcpServers` in `~/.gemini/antigravity/mcp_config.json` to opt in:
+Do **not** auto-enable; add the following under `mcpServers` in `~/.gemini/config/mcp_config.json` to opt in:
 
 ```json
 {

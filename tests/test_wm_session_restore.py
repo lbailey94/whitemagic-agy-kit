@@ -346,3 +346,11 @@ def test_stats(synthetic_env: dict[str, Path]) -> None:
     assert st["turns_total"] == 3
     assert st["with_vault_bundle"] == 1
     assert st["with_waterfall_crystal"] == 1
+
+
+def test_parse_timestamp_filters_zero_time() -> None:
+    assert core.parse_timestamp("0001-01-01T00:00:00Z") is None
+    assert core.parse_timestamp(-62135596800) is None
+    assert core.parse_timestamp(0) is None
+    assert core.fmt_ts(-62135596800) == "unknown"
+    assert core.parse_timestamp("2026-12-30T15:00:00Z") is not None

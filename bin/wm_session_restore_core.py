@@ -37,6 +37,9 @@ def deterministic_wm_sid(cid: str) -> str:
     return str(uuid.uuid5(AGY_NS, f"agy:{cid}"))
 
 
+MIN_VALID_TS = 946684800  # 2000-01-01T00:00:00Z (filters Go zero-time 0001-01-01)
+
+
 def parse_timestamp(val: Any) -> Optional[int]:
     if val is None or val == "":
         return None
@@ -45,12 +48,14 @@ def parse_timestamp(val: Any) -> Optional[int]:
         if v <= 0:
             return None
         if v > 1e16:
-            return int(v / 1e9)
-        if v > 1e13:
-            return int(v / 1e6)
-        if v > 1e10:
-            return int(v / 1e3)
-        return int(v)
+            ts = int(v / 1e9)
+        elif v > 1e13:
+            ts = int(v / 1e6)
+        elif v > 1e10:
+            ts = int(v / 1e3)
+        else:
+            ts = int(v)
+        return ts if ts >= MIN_VALID_TS else None
     if isinstance(val, str):
         s = val.strip()
         if not s:
@@ -69,18 +74,20 @@ def parse_timestamp(val: Any) -> Optional[int]:
             d = dt.datetime.fromisoformat(s_norm)
             if d.tzinfo is None:
                 d = d.replace(tzinfo=dt.timezone.utc)
-            return int(d.timestamp())
+            ts = int(d.timestamp())
+            return ts if ts >= MIN_VALID_TS else None
         except ValueError:
             try:
                 d = dt.datetime.strptime(s[:10], "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
-                return int(d.timestamp())
+                ts = int(d.timestamp())
+                return ts if ts >= MIN_VALID_TS else None
             except ValueError:
                 return None
     return None
 
 
 def fmt_ts(ts: Optional[int]) -> str:
-    if not ts:
+    if not ts or ts < MIN_VALID_TS:
         return "unknown"
     return dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
 
@@ -374,9 +381,13 @@ def _merge_session(sessions_map: Dict[str, dict], sid: str, patch: dict) -> dict
         if v is None or v == "":
             continue
         if k == "started_at":
+            if v < MIN_VALID_TS:
+                continue
             if cur["started_at"] is None or v < cur["started_at"]:
                 cur["started_at"] = v
         elif k == "updated_at":
+            if v < MIN_VALID_TS:
+                continue
             if cur["updated_at"] is None or v > cur["updated_at"]:
                 cur["updated_at"] = v
         elif k == "turn_count":
