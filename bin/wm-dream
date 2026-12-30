@@ -428,7 +428,7 @@ def main():
     )
     all_low_v_n = sum(
         1 for r in stop_rows
-        if "hydrogen" in str(r.get("model") or "").lower()
+        if ("hydrogen" in str(r.get("model") or "").lower() or "helium" in str(r.get("model") or "").lower())
         and "low" in str(r.get("model") or "").lower()
     )
     tot_stops_n = max(len(stop_rows), 1)
@@ -543,6 +543,7 @@ def main():
         "neon_bg_target_pct": NEON_BG_TARGET_PCT,
         "neon_bg_ok": neon_bg_ok,
         "exec_h_pct": round(all_exec_h_pct, 1),
+        "low_v_stops": all_low_v_n,
         "low_v_pct": round(all_low_v_pct, 1),
         "flips": flips_n,
     }

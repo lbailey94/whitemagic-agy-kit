@@ -192,6 +192,23 @@ def ensure_lakshmi_dbs(lakshmi_dir: Path | None = None) -> Path:
             frozen_until TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS apotheosis_gate_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            action TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            target TEXT NOT NULL,
+            ok INTEGER NOT NULL,
+            verdict TEXT NOT NULL,
+            reason TEXT,
+            maker_id TEXT,
+            checker_id TEXT,
+            cpr_pointer TEXT,
+            vault_path TEXT,
+            vault_nodes INTEGER NOT NULL DEFAULT 0,
+            vault_cycles INTEGER NOT NULL DEFAULT 0,
+            articles_json TEXT NOT NULL,
+            recorded_at TEXT NOT NULL
+        );
         """
     )
     acon.commit()
@@ -1600,6 +1617,318 @@ def update_loadout(
         con.close()
 
 
+CPR_POINTER_RE = re.compile(r"^[0-9a-f]{16}:pass$")
+SIMULATION_MARKER_RE = re.compile(
+    r"\b(?:simulated|simulation|mocked|fake[_ -]?pass|synthetic[_ -]?pass|placeholder|stubbed|todo[_ -]?verify)\b",
+    re.IGNORECASE,
+)
+
+
+def default_geneseed_vault_path() -> Path:
+    raw = os.environ.get("WM_GENESEED_VAULT")
+    if raw:
+        return Path(raw)
+    return Path.home() / ".local" / "share" / "whitemagic" / "gen3" / "geneseed_vault.jsonl"
+
+
+def _check_geneseed_vault_acyclicity(vault_path: Path, lineage_node_id: str | None = None) -> dict[str, Any]:
+    """Article 7: verify Geneseed vault parent_id DAG is strictly acyclic."""
+    if not vault_path.is_file():
+        return {
+            "ok": False,
+            "reason": "ERR_F7_ART7_VAULT_UNAVAILABLE",
+            "vault_path": str(vault_path),
+            "nodes": 0,
+            "cycles": 0,
+            "malformed_lines": 0,
+        }
+    parents: dict[str, str] = {}
+    nodes: set[str] = set()
+    malformed = 0
+    cycle_nodes: list[str] = []
+    try:
+        with vault_path.open("r", encoding="utf-8", errors="strict") as fh:
+            for raw in fh:
+                ln = raw.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except (ValueError, TypeError):
+                    malformed += 1
+                    continue
+                if not isinstance(obj, dict):
+                    malformed += 1
+                    continue
+                nid = str(obj.get("id") or "").strip()
+                if not nid:
+                    malformed += 1
+                    continue
+                nodes.add(nid)
+                pid_raw = obj.get("parent_id")
+                if pid_raw is not None and str(pid_raw).strip():
+                    pid = str(pid_raw).strip()
+                    if nid in parents and parents[nid] != pid:
+                        cycle_nodes.append(nid)
+                    parents[nid] = pid
+                    if pid == nid:
+                        cycle_nodes.append(nid)
+    except OSError as exc:
+        return {
+            "ok": False,
+            "reason": f"ERR_F7_ART7_VAULT_UNREADABLE:{exc}",
+            "vault_path": str(vault_path),
+            "nodes": 0,
+            "cycles": 0,
+            "malformed_lines": malformed,
+        }
+
+    # Full DAG cycle detection via 3-color iterative/recursive walk (0=unvisited, 1=visiting, 2=done)
+    state: dict[str, int] = {}
+    for start in parents:
+        if state.get(start, 0) != 0:
+            continue
+        path: list[str] = []
+        cur: str | None = start
+        while cur is not None:
+            st = state.get(cur, 0)
+            if st == 1:
+                cycle_nodes.append(cur)
+                break
+            if st == 2:
+                break
+            state[cur] = 1
+            path.append(cur)
+            cur = parents.get(cur)
+        for pnode in path:
+            state[pnode] = 2
+
+    if malformed > 0:
+        return {
+            "ok": False,
+            "reason": "ERR_F7_ART7_VAULT_MALFORMED",
+            "vault_path": str(vault_path),
+            "nodes": len(nodes),
+            "cycles": len(set(cycle_nodes)),
+            "malformed_lines": malformed,
+        }
+    if cycle_nodes:
+        return {
+            "ok": False,
+            "reason": "ERR_F7_ART7_LINEAGE_CYCLE",
+            "vault_path": str(vault_path),
+            "nodes": len(nodes),
+            "cycles": len(set(cycle_nodes)),
+            "cycle_sample": sorted(set(cycle_nodes))[:5],
+            "malformed_lines": 0,
+        }
+    if lineage_node_id and lineage_node_id.strip() and lineage_node_id.strip() not in nodes:
+        return {
+            "ok": False,
+            "reason": "ERR_F7_ART7_LINEAGE_NODE_MISSING",
+            "vault_path": str(vault_path),
+            "nodes": len(nodes),
+            "cycles": 0,
+            "malformed_lines": 0,
+            "lineage_node_id": lineage_node_id.strip(),
+        }
+    return {
+        "ok": True,
+        "reason": "PASS",
+        "vault_path": str(vault_path),
+        "nodes": len(nodes),
+        "edges": len(parents),
+        "cycles": 0,
+        "malformed_lines": 0,
+    }
+
+
+def evaluate_apotheosis_f7_gate(
+    *,
+    maker_id: str | None,
+    checker_id: str | None,
+    cpr_pointer: str | None,
+    evidence_claims: list[str] | None = None,
+    simulated: bool = False,
+    lineage_node_id: str | None = None,
+    geneseed_vault_path: Path | None = None,
+) -> dict[str, Any]:
+    """F7 Apotheosis precondition gate (Art. 6 Maker!=Checker, Art. 7 acyclic lineage, Art. 9 anti-sim + <16hex>:pass)."""
+    maker = (maker_id or "").strip()
+    checker = (checker_id or "").strip()
+    cpr = (cpr_pointer or "").strip()
+    vault_path = Path(geneseed_vault_path) if geneseed_vault_path is not None else default_geneseed_vault_path()
+
+    # Art. 6: Maker != Checker
+    art6_ok = bool(maker and checker and maker != checker)
+    art6 = {
+        "ok": art6_ok,
+        "reason": "PASS" if art6_ok else "ERR_F7_ART6_MAKER_EQUALS_CHECKER",
+        "maker_id": maker,
+        "checker_id": checker,
+    }
+
+    # Art. 7: Acyclic lineage in geneseed_vault.jsonl
+    art7 = _check_geneseed_vault_acyclicity(vault_path, lineage_node_id=lineage_node_id)
+
+    # Art. 9: Anti-simulation honesty + <16hex>:pass CPR pointer
+    claims = [str(c) for c in (evidence_claims or []) if c is not None]
+    flagged_marker = None
+    for text in claims:
+        m = SIMULATION_MARKER_RE.search(text)
+        if m:
+            flagged_marker = m.group(0)
+            break
+    if simulated or flagged_marker is not None:
+        art9 = {
+            "ok": False,
+            "reason": "ERR_F7_ART9_SIMULATION_FORBIDDEN",
+            "simulated": bool(simulated),
+            "flagged_marker": flagged_marker,
+            "cpr_pointer": cpr,
+        }
+    elif not CPR_POINTER_RE.fullmatch(cpr):
+        art9 = {
+            "ok": False,
+            "reason": "ERR_F7_ART9_INVALID_CPR_POINTER",
+            "simulated": False,
+            "flagged_marker": None,
+            "cpr_pointer": cpr,
+        }
+    else:
+        art9 = {
+            "ok": True,
+            "reason": "PASS",
+            "simulated": False,
+            "flagged_marker": None,
+            "cpr_pointer": cpr,
+        }
+
+    articles = {"art6": art6, "art7": art7, "art9": art9}
+    first_fail = next((art["reason"] for art in (art6, art7, art9) if not art["ok"]), None)
+    ok = first_fail is None
+    return {
+        "ok": ok,
+        "verdict": "PASS" if ok else "BLOCKED",
+        "reason": "PASS" if ok else str(first_fail),
+        "articles": articles,
+        "maker_id": maker,
+        "checker_id": checker,
+        "cpr_pointer": cpr,
+        "vault_path": str(vault_path),
+        "vault_nodes": int(art7.get("nodes") or 0),
+        "vault_cycles": int(art7.get("cycles") or 0),
+    }
+
+
+def _record_apotheosis_audit(
+    con: sqlite3.Connection,
+    *,
+    action: str,
+    agent_id: str,
+    target: str,
+    gate: dict[str, Any],
+    recorded_at: str | None = None,
+) -> int:
+    ts = recorded_at or datetime.now(timezone.utc).isoformat()
+    cur = con.execute(
+        """
+        INSERT INTO apotheosis_gate_audit (
+            action, agent_id, target, ok, verdict, reason,
+            maker_id, checker_id, cpr_pointer, vault_path,
+            vault_nodes, vault_cycles, articles_json, recorded_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            action,
+            agent_id,
+            target,
+            1 if gate["ok"] else 0,
+            gate["verdict"],
+            gate["reason"],
+            gate["maker_id"],
+            gate["checker_id"],
+            gate["cpr_pointer"],
+            gate["vault_path"],
+            gate["vault_nodes"],
+            gate["vault_cycles"],
+            json.dumps(gate["articles"], sort_keys=True),
+            ts,
+        ),
+    )
+    return int(cur.lastrowid or 0)
+
+
+def unlock_sphere_node(
+    agent_id: str,
+    node_id: str,
+    *,
+    maker_id: str | None = None,
+    checker_id: str | None = None,
+    cpr_pointer: str | None = None,
+    evidence_claims: list[str] | None = None,
+    simulated: bool = False,
+    lineage_node_id: str | None = None,
+    geneseed_vault_path: Path | None = None,
+    lakshmi_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Unlock a Sphere Grid node only after passing the auditable F7 Apotheosis precondition gate."""
+    base = ensure_lakshmi_dbs(lakshmi_dir)
+    grid = load_sphere_grid(base)
+    nodes_by_id = {n["id"]: n for n in grid.get("nodes", [])}
+    if node_id not in nodes_by_id:
+        return {"ok": False, "code": "ERR_UNKNOWN_NODE", "error": f"ERR_UNKNOWN_NODE: {node_id}"}
+
+    gate = evaluate_apotheosis_f7_gate(
+        maker_id=maker_id,
+        checker_id=checker_id,
+        cpr_pointer=cpr_pointer,
+        evidence_claims=evidence_claims,
+        simulated=simulated,
+        lineage_node_id=lineage_node_id,
+        geneseed_vault_path=geneseed_vault_path,
+    )
+    now_iso = datetime.now(timezone.utc).isoformat()
+    con = sqlite3.connect(base / "agent_sheets.db")
+    try:
+        row = _ensure_agent_row(con, agent_id)
+        audit_id = _record_apotheosis_audit(
+            con,
+            action="unlock_sphere_node",
+            agent_id=agent_id,
+            target=node_id,
+            gate=gate,
+            recorded_at=now_iso,
+        )
+        if not gate["ok"]:
+            con.commit()
+            return {
+                "ok": False,
+                "code": "ERR_APOTHEOSIS_F7_BLOCKED",
+                "error": f"ERR_APOTHEOSIS_F7_BLOCKED: {gate['reason']}",
+                "audit_id": audit_id,
+                "apotheosis_f7": gate,
+            }
+        unlocked = list(json.loads(row["unlocked_nodes_json"]))
+        if node_id not in unlocked:
+            unlocked.append(node_id)
+        con.execute(
+            "UPDATE agent_sheets SET unlocked_nodes_json=?, updated_at=? WHERE agent_id=?",
+            (json.dumps(unlocked), now_iso, agent_id),
+        )
+        con.commit()
+        return {
+            "ok": True,
+            "agent_id": agent_id,
+            "node_id": node_id,
+            "unlocked_nodes": unlocked,
+            "audit_id": audit_id,
+            "apotheosis_f7": gate,
+        }
+    finally:
+        con.close()
+
+
 def mint_key_sphere(
     agent_id: str,
     allowed_operations: list[str],
@@ -1609,12 +1938,29 @@ def mint_key_sphere(
     net_allowlist: list[str] | None = None,
     max_spend_usdc: float = 0.0,
     ttl_s: int = 900,
+    maker_id: str | None = None,
+    checker_id: str | None = None,
+    cpr_pointer: str | None = None,
+    evidence_claims: list[str] | None = None,
+    simulated: bool = False,
+    lineage_node_id: str | None = None,
+    geneseed_vault_path: Path | None = None,
     lakshmi_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Prepare a bounded Red-lane MandalaPass Key Sphere draft for local hardware signing."""
+    """Prepare a bounded Red-lane MandalaPass Key Sphere draft gated by F7 Apotheosis audit."""
     base = ensure_lakshmi_dbs(lakshmi_dir)
     if any("*" in op for op in allowed_operations):
         return {"ok": False, "error": "ERR_WILDCARD_OPERATION_FORBIDDEN"}
+
+    gate = evaluate_apotheosis_f7_gate(
+        maker_id=maker_id,
+        checker_id=checker_id,
+        cpr_pointer=cpr_pointer,
+        evidence_claims=evidence_claims,
+        simulated=simulated,
+        lineage_node_id=lineage_node_id,
+        geneseed_vault_path=geneseed_vault_path,
+    )
 
     now_dt = datetime.now(timezone.utc)
     ttl_clamped = max(60, min(3600, int(ttl_s)))
@@ -1626,6 +1972,23 @@ def mint_key_sphere(
     con = sqlite3.connect(base / "agent_sheets.db")
     try:
         _ensure_agent_row(con, agent_id)
+        audit_id = _record_apotheosis_audit(
+            con,
+            action="mint_key_sphere",
+            agent_id=agent_id,
+            target=f"{scope_root}:{','.join(allowed_operations)}",
+            gate=gate,
+            recorded_at=created_at,
+        )
+        if not gate["ok"]:
+            con.commit()
+            return {
+                "ok": False,
+                "code": "ERR_APOTHEOSIS_F7_BLOCKED",
+                "error": f"ERR_APOTHEOSIS_F7_BLOCKED: {gate['reason']}",
+                "audit_id": audit_id,
+                "apotheosis_f7": gate,
+            }
         con.execute(
             """
             INSERT INTO key_spheres (
@@ -1661,6 +2024,8 @@ def mint_key_sphere(
             "expires_at": expires_at,
             "allowed_operations": allowed_operations,
             "scope_root": scope_root,
+            "audit_id": audit_id,
+            "apotheosis_f7": gate,
         }
     finally:
         con.close()

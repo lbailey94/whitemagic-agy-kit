@@ -143,9 +143,12 @@ class XpCockpitEngineAndMcpTests(unittest.TestCase):
             "hydrogen-builder",
             ["git.push.branch"],
             "local_repo",
+            maker_id="hydrogen-builder",
+            checker_id="gemini-helium-low",
+            cpr_pointer="0123456789abcdef:pass",
             lakshmi_dir=self.lakshmi_dir,
         )
-        self.assertTrue(ks["ok"])
+        self.assertTrue(ks["ok"], ks)
         con = sqlite3.connect(self.lakshmi_dir / "agent_sheets.db")
         con.execute("UPDATE key_spheres SET status='active' WHERE pass_id=?", (ks["pass_id"],))
         con.commit()
@@ -296,6 +299,117 @@ class XpCockpitEngineAndMcpTests(unittest.TestCase):
         # 4. Tool call returns both text content and structuredContent
         self.assertIn("structuredContent", by_id[5])
         self.assertEqual(by_id[6]["structuredContent"]["schema"], "wm-xp-cockpit-snapshot/1.0")
+
+    def test_apotheosis_f7_gate_unlock_and_mint_key_sphere(self) -> None:
+        vault = self.lakshmi_dir / "geneseed_vault.jsonl"
+        vault.write_text(
+            "\n".join([
+                json.dumps({"id": "root-1", "parent_id": None, "tier": "Standard"}),
+                json.dumps({"id": "child-1", "parent_id": "root-1", "tier": "Heavy"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # Missing / same Maker==Checker blocked (Art. 6) and audited
+        bad_art6 = engine.mint_key_sphere(
+            "hydrogen-builder",
+            ["git.push.branch"],
+            "local_repo",
+            maker_id="hydrogen-builder",
+            checker_id="hydrogen-builder",
+            cpr_pointer="deadbeef01234567:pass",
+            geneseed_vault_path=vault,
+            lakshmi_dir=self.lakshmi_dir,
+        )
+        self.assertFalse(bad_art6["ok"])
+        self.assertEqual(bad_art6["code"], "ERR_APOTHEOSIS_F7_BLOCKED")
+        self.assertEqual(bad_art6["apotheosis_f7"]["reason"], "ERR_F7_ART6_MAKER_EQUALS_CHECKER")
+
+        # Cycle in geneseed_vault.jsonl blocked (Art. 7)
+        cyclic = self.lakshmi_dir / "geneseed_cyclic.jsonl"
+        cyclic.write_text(
+            "\n".join([
+                json.dumps({"id": "a", "parent_id": "b"}),
+                json.dumps({"id": "b", "parent_id": "a"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        bad_art7 = engine.unlock_sphere_node(
+            "hydrogen-builder",
+            "ext.gh_read",
+            maker_id="hydrogen-builder",
+            checker_id="gemini-helium-low",
+            cpr_pointer="deadbeef01234567:pass",
+            geneseed_vault_path=cyclic,
+            lakshmi_dir=self.lakshmi_dir,
+        )
+        self.assertFalse(bad_art7["ok"])
+        self.assertEqual(bad_art7["apotheosis_f7"]["reason"], "ERR_F7_ART7_LINEAGE_CYCLE")
+        self.assertGreaterEqual(bad_art7["apotheosis_f7"]["vault_cycles"], 1)
+
+        # Simulation / dishonest evidence claim blocked (Art. 9)
+        bad_sim = engine.mint_key_sphere(
+            "hydrogen-builder",
+            ["git.push.branch"],
+            "local_repo",
+            maker_id="hydrogen-builder",
+            checker_id="gemini-helium-low",
+            cpr_pointer="deadbeef01234567:pass",
+            evidence_claims=["tests simulated locally"],
+            geneseed_vault_path=vault,
+            lakshmi_dir=self.lakshmi_dir,
+        )
+        self.assertFalse(bad_sim["ok"])
+        self.assertEqual(bad_sim["apotheosis_f7"]["reason"], "ERR_F7_ART9_SIMULATION_FORBIDDEN")
+
+        # Invalid CPR pointer format blocked (Art. 9)
+        bad_cpr = engine.unlock_sphere_node(
+            "hydrogen-builder",
+            "ext.gh_read",
+            maker_id="hydrogen-builder",
+            checker_id="gemini-helium-low",
+            cpr_pointer="not-a-16hex-cpr",
+            geneseed_vault_path=vault,
+            lakshmi_dir=self.lakshmi_dir,
+        )
+        self.assertFalse(bad_cpr["ok"])
+        self.assertEqual(bad_cpr["apotheosis_f7"]["reason"], "ERR_F7_ART9_INVALID_CPR_POINTER")
+
+        # Valid F7 proof passes unlock_sphere_node & mint_key_sphere and persists audit rows
+        good_unlock = engine.unlock_sphere_node(
+            "hydrogen-builder",
+            "ext.gh_read",
+            maker_id="hydrogen-builder",
+            checker_id="gemini-helium-low",
+            cpr_pointer="a1b2c3d4e5f60718:pass",
+            lineage_node_id="child-1",
+            geneseed_vault_path=vault,
+            lakshmi_dir=self.lakshmi_dir,
+        )
+        self.assertTrue(good_unlock["ok"], good_unlock)
+        self.assertIn("ext.gh_read", good_unlock["unlocked_nodes"])
+        self.assertEqual(good_unlock["apotheosis_f7"]["verdict"], "PASS")
+
+        good_mint = engine.mint_key_sphere(
+            "hydrogen-builder",
+            ["git.push.branch"],
+            "local_repo",
+            maker_id="hydrogen-builder",
+            checker_id="gemini-helium-low",
+            cpr_pointer="a1b2c3d4e5f60718:pass",
+            lineage_node_id="child-1",
+            geneseed_vault_path=vault,
+            lakshmi_dir=self.lakshmi_dir,
+        )
+        self.assertTrue(good_mint["ok"], good_mint)
+        self.assertEqual(good_mint["apotheosis_f7"]["vault_nodes"], 2)
+
+        # Verify all 6 attempts (4 blocked + 2 passed) are audited in SQLite
+        con = sqlite3.connect(self.lakshmi_dir / "agent_sheets.db")
+        rows = con.execute("SELECT action, ok, reason FROM apotheosis_gate_audit ORDER BY id ASC").fetchall()
+        con.close()
+        self.assertEqual(len(rows), 6)
+        self.assertEqual([r[1] for r in rows], [0, 0, 0, 0, 1, 1])
 
 
 if __name__ == "__main__":
