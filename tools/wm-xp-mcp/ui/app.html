@@ -909,6 +909,109 @@
   }
   .toast.show { opacity: 1; transform: translateY(0); }
   .toast.err { border-color: var(--red); border-left-color: var(--red); color: #fecaca; }
+
+  /* W2: Sovereign Assurance, Proprioception Pulse, Kintsugi Fracture & NaviCust Compiler Drawer */
+  .proprio-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 11px;
+    margin-bottom: 8px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--lav-lt);
+    background: rgba(18,17,26,0.82);
+    font-size: 11px;
+  }
+  body[data-theme="day"] .proprio-strip {
+    background: rgba(255,253,247,0.92);
+    border-color: rgba(109,72,184,0.22);
+    border-left-color: var(--lav);
+  }
+  body[data-posture="off_clock"] .proprio-strip { border-left-color: var(--seafoam); }
+  body[data-posture="on_clock"] .proprio-strip { border-left-color: var(--gold); }
+  .proprio-text {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    color: var(--muted);
+    white-space: pre-wrap;
+    line-height: 1.4;
+    flex: 1;
+    min-width: 240px;
+  }
+  .arch-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    border: 1px solid var(--lav);
+    color: var(--lav-lt);
+    background: rgba(167,139,250,0.12);
+    text-transform: uppercase;
+  }
+  body[data-theme="day"] .arch-badge { color: #5b21b6; background: rgba(109,72,184,0.09); }
+  .navicust-drawer {
+    margin-top: 8px;
+    border: 1px solid var(--border);
+    border-top: 2px solid var(--cyan);
+    background: rgba(13,12,20,0.90);
+    padding: 10px 12px;
+    font-size: 11px;
+  }
+  body[data-theme="day"] .navicust-drawer {
+    background: rgba(255,253,247,0.96);
+    border-color: rgba(109,72,184,0.25);
+  }
+  .navicust-drawer.hidden { display: none; }
+  .eff-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+    gap: 6px;
+    margin: 7px 0;
+  }
+  .eff-cell {
+    border: 1px solid var(--border);
+    padding: 5px 7px;
+    background: rgba(255,255,255,0.02);
+  }
+  .eff-label { font-size: 9px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }
+  .eff-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--ink); margin-top: 2px; word-break: break-word; }
+  .frac-box {
+    margin-top: 8px;
+    padding: 7px 9px;
+    border: 1px solid rgba(232,193,90,0.4);
+    border-left: 3px solid var(--gold);
+    background: rgba(232,193,90,0.06);
+    font-size: 10.5px;
+  }
+  .frac-box.class-b { border-color: rgba(167,139,250,0.5); border-left-color: var(--lav-lt); background: rgba(167,139,250,0.07); }
+  .frac-box.class-c { border-color: rgba(248,113,113,0.55); border-left-color: var(--red); background: rgba(248,113,113,0.08); }
+  .assurance-summary-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+    gap: 6px;
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .scitt-pill { padding: 1px 6px; font-size: 9.5px; font-weight: 700; border: 1px solid currentColor; letter-spacing: 0.3px; }
+  .scitt-pill.locked { color: var(--seafoam); background: rgba(139,216,193,0.12); }
+  .scitt-pill.unobs { color: var(--gold); background: rgba(232,193,90,0.10); }
+  .scitt-pill.fracture { color: var(--red); background: rgba(248,113,113,0.12); }
+  .pa-chip {
+    display: inline-block;
+    padding: 2px 7px;
+    margin: 2px 4px 2px 0;
+    border: 1px solid rgba(139,216,193,0.45);
+    background: rgba(139,216,193,0.09);
+    color: var(--seafoam);
+    font-size: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
 </style>
 </head>
 <body data-posture="on_clock">
@@ -1023,7 +1126,15 @@
           <span class="ceremony" style="font-size:12px;color:var(--ink);">FFX Sphere Grid</span>
           <span class="dim" style="margin-left:8px;">4 Constellations · Tiers 0–4 · Scroll zoom / drag pan</span>
         </div>
-        <button id="btn-party-overlay" class="cam-btn active" title="Toggle party frontier markers">Party Markers: ON</button>
+        <div class="row" style="gap:6px;">
+          <span id="grid-arch-badge" class="arch-badge">Artificer</span>
+          <button id="btn-navicust-drawer" class="cam-btn" title="Toggle NaviCust EffectSignature Compiler Drawer">NaviCust Effects</button>
+          <button id="btn-party-overlay" class="cam-btn active" title="Toggle party frontier markers">Party Markers: ON</button>
+        </div>
+      </div>
+      <div id="grid-proprio-strip" class="proprio-strip" style="margin:6px 10px 0 10px;">
+        <div class="proprio-text" id="grid-proprio-text">[WM-PROPRIO] awaiting snapshot...</div>
+        <span id="grid-epoch-pill" class="pill lav mono">OFF-CLK e=0</span>
       </div>
       <div class="grid-stage">
         <div class="grid-controls">
@@ -1041,11 +1152,22 @@
         </div>
         <svg id="sphere-svg" viewBox="0 0 880 640" aria-label="Interactive FFX Sphere Grid"></svg>
       </div>
+      <div id="navicust-drawer" class="navicust-drawer hidden" style="margin:0 10px 8px 10px;">
+        <div class="between">
+          <span class="ceremony" style="font-size:11px;color:var(--cyan);">NaviCust EffectSignature Compiler</span>
+          <span id="nc-preflight-badge" class="pill sea">PASS</span>
+        </div>
+        <div id="nc-effects-grid" class="eff-grid"></div>
+        <div id="nc-bus-row" class="muted mono" style="margin-top:4px;"></div>
+        <div id="nc-conflicts-row" style="margin-top:5px;"></div>
+        <div id="nc-advances-row" style="margin-top:5px;"></div>
+      </div>
       <div class="grid-legend">
         <span class="leg-item"><span class="leg-dot" style="background:var(--seafoam);box-shadow:0 0 6px var(--seafoam);"></span>Equipped</span>
         <span class="leg-item"><span class="leg-dot" style="background:transparent;border:2px solid var(--lav-lt);"></span>Unlocked</span>
-        <span class="leg-item"><span class="leg-dot" style="background:transparent;border:2px dashed var(--gold);"></span>Staged Delta</span>
-        <span class="leg-item"><span class="leg-dot" style="background:#1c1b29;border:1px solid #6b6580;"></span>Locked / Lv.3 Seal</span>
+        <span class="leg-item"><span class="leg-dot" style="background:transparent;border:2px dashed var(--gold);"></span>Class A Fracture</span>
+        <span class="leg-item"><span class="leg-dot" style="background:transparent;border:2px solid var(--red);"></span>Class C Breach</span>
+        <span class="leg-item"><span class="leg-dot" style="background:var(--seafoam);border:1px solid #fff;"></span>SCITT Seal</span>
         <span class="leg-item"><span class="leg-dot" style="background:var(--red);border-radius:0;transform:rotate(45deg);"></span>Tier 4 Key Sphere</span>
       </div>
     </section>
@@ -1079,14 +1201,21 @@
   <section id="tab-sheet" class="sheet-split non-inline hidden">
     <div class="wm-card">
       <div class="between" style="margin-bottom:8px;">
-        <span class="ceremony" style="font-size:12px;color:var(--ink);">Agent RPG Character Sheet</span>
+        <div class="row" style="gap:8px;">
+          <span class="ceremony" style="font-size:12px;color:var(--ink);">Agent RPG Character Sheet</span>
+          <span id="sheet-arch-badge" class="arch-badge">Artificer</span>
+        </div>
         <span id="sheet-schema" class="dim mono">lakshmi-agent-sheet/1.1</span>
+      </div>
+      <div id="sheet-proprio-strip" class="proprio-strip">
+        <div class="proprio-text" id="sheet-proprio-text">[WM-PROPRIO] awaiting snapshot...</div>
       </div>
       <div class="row" style="align-items:flex-start;gap:14px;">
         <svg id="radar-svg" viewBox="0 0 240 220" width="220" height="200" style="flex-shrink:0;" aria-label="Agent 5-Stat Radar"></svg>
         <div id="stat-bars" class="col" style="flex:1;min-width:170px;"></div>
       </div>
       <div id="alignment-panel" class="gate-grid" style="margin-top:10px;"></div>
+      <div id="sheet-assurance-summary" class="assurance-summary-row"></div>
     </div>
 
     <div class="wm-card">
@@ -1489,6 +1618,7 @@
 
     // Party Rail
     renderPartyRail(state.agents || [], a.agent_id);
+    renderProprioceptionAndDrawer(a);
 
     // Agent HUD
     document.getElementById('agent-title').textContent = a.agent_id;
@@ -1701,6 +1831,19 @@
       <circle cx="${cx}" cy="${cy + 185}" r="185" fill="url(#nebOps)"/>
     </g>`;
 
+    // Dual-Frame OFF-CLK Sanctuary <-> ON-CLK Production Glass Ring
+    const ass = state.assurance || {};
+    const ps = ass.posture_state || {};
+    const curPosture = String(ps.posture || stagedPosture || 'off_clock');
+    const taintEpoch = Number(ps.taint_wall_epoch || 0);
+    const isOffClk = curPosture === 'off_clock';
+    const glassCol = isOffClk ? 'rgba(139,216,193,0.34)' : 'rgba(232,193,90,0.40)';
+    out += `<g pointer-events="none">
+      <circle cx="${cx}" cy="${cy}" r="326" fill="none" stroke="${glassCol}" stroke-width="5" stroke-opacity="0.24"/>
+      <circle cx="${cx}" cy="${cy}" r="326" fill="none" stroke="${glassCol}" stroke-width="1.2" stroke-dasharray="${isOffClk ? '6 4' : '12 3'}"/>
+      <text x="${cx}" y="${cy - 332}" text-anchor="middle" fill="${isOffClk ? '#8bd8c1' : '#e8c15a'}" font-size="9" font-weight="700" letter-spacing="1.4">${isOffClk ? 'OFF-CLK SANCTUARY' : 'ON-CLK PRODUCTION'} · TAINT EPOCH ${taintEpoch}</text>
+    </g>`;
+
     // Concentric Astrolabe Tier Rings (T0..T4)
     const tiers = (grid.tiers && grid.tiers.length) ? grid.tiers : [
       { tier: 0, name: 'Observe', radius: 72 },
@@ -1737,27 +1880,33 @@
     }
     out += `</g>`;
 
-    // Primary Sphere Grid Prerequisite Rails
+    // Primary Sphere Grid Prerequisite Rails & Pheromone Fracture Arcs
     out += `<g pointer-events="none">`;
-    for (const n of nodes) {
+    const dagEdges = (grid.edges && grid.edges.length) ? grid.edges.filter(e => e.kind !== 'bridge') : null;
+    const edgePairs = dagEdges
+      ? dagEdges.map(e => [byId.get(e.from), byId.get(e.to)])
+      : nodes.flatMap(n => (n.edges_from || []).map(pid => [byId.get(pid), n]));
+    for (const [p, n] of edgePairs) {
+      if (!p || !n) continue;
       const col = constelColor(n.constellation);
       const nActive = stagedEquipped.has(n.id) || n.tier === 0;
       const nUn = unlocked.has(n.id);
-      for (const pid of (n.edges_from || [])) {
-        const p = byId.get(pid);
-        if (!p) continue;
-        const pUn = unlocked.has(p.id);
-        const pathD = curvedEdgePath(p, n, cx, cy);
-        const isHighlighted = hoveredNodeId === n.id || hoveredNodeId === p.id || selectedNodeId === n.id;
-        if (nActive && pUn && (stagedEquipped.has(n.id) || stagedEquipped.has(p.id))) {
-          out += `<path d="${pathD}" fill="none" stroke="${col}" stroke-opacity="0.28" stroke-width="5.5" filter="url(#glowSoft)"/>`;
-          out += `<path d="${pathD}" fill="none" stroke="${col}" stroke-width="2.1"/>`;
-          out += `<path d="${pathD}" fill="none" stroke="#fcfbf9" stroke-opacity="0.7" stroke-width="1.2" class="edge-active-flow"/>`;
-        } else if (nUn && pUn) {
-          out += `<path d="${pathD}" fill="none" stroke="${col}" stroke-opacity="${isHighlighted ? 0.85 : 0.42}" stroke-width="${isHighlighted ? 2.4 : 1.7}"/>`;
-        } else {
-          out += `<path d="${pathD}" fill="none" stroke="${isHighlighted ? (currentTheme === 'day' ? '#6d48b8' : '#6e6889') : (currentTheme === 'day' ? '#c5bcb0' : '#2b283b')}" stroke-width="${isHighlighted ? 1.8 : 1.3}"/>`;
-        }
+      const pUn = unlocked.has(p.id);
+      const pathD = curvedEdgePath(p, n, cx, cy);
+      const isHighlighted = hoveredNodeId === n.id || hoveredNodeId === p.id || selectedNodeId === n.id;
+      const nFrac = (n.assurance && n.assurance.fracture_class) || null;
+      if (nFrac === 'boundary_breach') {
+        out += `<path d="${pathD}" fill="none" stroke="#f87171" stroke-opacity="0.72" stroke-width="2.4" stroke-dasharray="5 3" filter="url(#glowSoft)"/>`;
+      } else if (nFrac === 'operational_friction') {
+        out += `<path d="${pathD}" fill="none" stroke="#e8c15a" stroke-opacity="0.58" stroke-width="2.0" stroke-dasharray="4 3"/>`;
+      } else if (nActive && pUn && (stagedEquipped.has(n.id) || stagedEquipped.has(p.id))) {
+        out += `<path d="${pathD}" fill="none" stroke="#8bd8c1" stroke-opacity="0.28" stroke-width="5.5" filter="url(#glowSoft)"/>`;
+        out += `<path d="${pathD}" fill="none" stroke="${col}" stroke-width="2.1"/>`;
+        out += `<path d="${pathD}" fill="none" stroke="#fcfbf9" stroke-opacity="0.7" stroke-width="1.2" class="edge-active-flow"/>`;
+      } else if (nUn && pUn) {
+        out += `<path d="${pathD}" fill="none" stroke="${col}" stroke-opacity="${isHighlighted ? 0.85 : 0.42}" stroke-width="${isHighlighted ? 2.4 : 1.7}"/>`;
+      } else {
+        out += `<path d="${pathD}" fill="none" stroke="${isHighlighted ? (currentTheme === 'day' ? '#6d48b8' : '#6e6889') : (currentTheme === 'day' ? '#c5bcb0' : '#2b283b')}" stroke-width="${isHighlighted ? 1.8 : 1.3}"/>`;
       }
     }
     out += `</g>`;
@@ -1820,6 +1969,32 @@
       if (isStagedEq && n.ap_cost > 0) {
         out += `<rect x="${n.x + r - 3}" y="${n.y - r - 5}" width="18" height="12" fill="#09090e" stroke="#e8c15a" stroke-width="1"/>`;
         out += `<text x="${n.x + r + 6}" y="${n.y - r + 4}" text-anchor="middle" fill="#e8c15a" font-size="8.5" font-weight="700">${n.ap_cost}</text>`;
+      }
+
+      // W2: Catuskoti K1-K4 Halo, SCITT Crystal Seal & Kintsugi Fracture Overlay
+      const nAss = n.assurance || {};
+      const cat = String(nAss.catuskoti || '');
+      const fClass = nAss.fracture_class || null;
+      const seal = nAss.scitt_seal || 'UNOBSERVED';
+      if (cat === 'K3') {
+        out += `<circle cx="${n.x}" cy="${n.y}" r="${r + 6}" fill="none" stroke="#e8c15a" stroke-width="1.6" stroke-dasharray="9 6"/>`;
+      } else if (cat === 'K4' && !isRed) {
+        out += `<circle cx="${n.x}" cy="${n.y}" r="${r + 5}" fill="none" stroke="#a78bfa" stroke-width="1" stroke-dasharray="2 3" stroke-opacity="0.55"/>`;
+      } else if (cat === 'K1') {
+        out += `<circle cx="${n.x}" cy="${n.y}" r="${r + 4.5}" fill="none" stroke="#8bd8c1" stroke-width="1.2" stroke-opacity="0.65"/>`;
+      }
+      if (fClass === 'boundary_breach') {
+        out += `<circle cx="${n.x}" cy="${n.y}" r="${r + 6}" fill="none" stroke="#f87171" stroke-width="2" filter="url(#glowSoft)"/>`;
+        out += `<path d="M ${n.x - 6} ${n.y - 8} L ${n.x + 1} ${n.y - 1} L ${n.x - 2} ${n.y + 3} L ${n.x + 6} ${n.y + 9}" fill="none" stroke="#fecaca" stroke-width="1.6"/>`;
+      } else if (fClass === 'epistemic_drift') {
+        out += `<circle cx="${n.x}" cy="${n.y}" r="${r + 5.5}" fill="none" stroke="#a78bfa" stroke-width="1.8" stroke-dasharray="3 2"/>`;
+      } else if (fClass === 'operational_friction') {
+        out += `<path d="M ${n.x - 5} ${n.y - 7} L ${n.x + 2} ${n.y} L ${n.x - 2} ${n.y + 4} L ${n.x + 4} ${n.y + 8}" fill="none" stroke="#e8c15a" stroke-width="1.35" stroke-opacity="0.9"/>`;
+      }
+      if (seal === 'SCITT_LOCKED') {
+        out += `<polygon points="${n.x - r - 2},${n.y - r + 2} ${n.x - r + 2},${n.y - r - 2} ${n.x - r + 6},${n.y - r + 2} ${n.x - r + 2},${n.y - r + 6}" fill="#8bd8c1" stroke="#09090e" stroke-width="0.9"/>`;
+      } else if (seal === 'TAINT_FRACTURE') {
+        out += `<polygon points="${n.x - r - 2},${n.y - r + 2} ${n.x - r + 2},${n.y - r - 2} ${n.x - r + 6},${n.y - r + 2} ${n.x - r + 2},${n.y - r + 6}" fill="#f87171" stroke="#09090e" stroke-width="0.9"/>`;
       }
 
       // Label with subtle dark halo for crisp readability
@@ -2027,11 +2202,36 @@
         <span class="mono dim">${node.id}</span>
       </div>
       <div class="muted" style="margin:4px 0 6px;">${node.description || 'Deterministic Landlock capability node.'}</div>
-      <div class="row" style="margin-bottom:6px;">
+      <div class="row" style="margin-bottom:6px;flex-wrap:wrap;">
         <span class="pill cyan mono">${node.landlock_physics || '--'}</span>
         <span class="pill ${isStaged ? 'sea' : (isUn ? 'lav' : 'gold')}">${isStaged ? 'STAGED ACTIVE' : (isUn ? 'UNLOCKED' : 'LOCKED')}</span>
+        ${(() => {
+          const na = node.assurance || {};
+          const sc = na.scitt_seal || 'UNOBSERVED';
+          const cls = sc === 'SCITT_LOCKED' ? 'locked' : (sc === 'TAINT_FRACTURE' ? 'fracture' : 'unobs');
+          return `<span class="scitt-pill ${cls}">${sc}</span><span class="pill lav mono">${na.catuskoti || 'K4'}</span>`;
+        })()}
       </div>
-      <div class="dim ceremony" style="font-size:10px;margin-top:4px;">Unlock Gate Requirements</div>
+      ${(() => {
+        const es = node.effect_signature || {};
+        return `<div class="muted mono" style="font-size:10px;margin:4px 0 6px;">
+          Effects: R[${(es.reads || []).join(',') || 'none'}] W[${(es.writes || []).join(',') || 'none'}] net:${es.network || 'none'} conc:${es.concurrency || 'ro'} pure:${es.pure ? 'true' : 'false'}
+        </div>`;
+      })()}
+      ${(() => {
+        const na = node.assurance || {};
+        if (!na.fracture_class) return '';
+        const fc = na.fracture_class;
+        const boxCls = fc === 'boundary_breach' ? 'class-c' : (fc === 'epistemic_drift' ? 'class-b' : '');
+        const label = fc === 'boundary_breach' ? 'Class C · Boundary Breach' : (fc === 'epistemic_drift' ? 'Class B · Epistemic Drift' : 'Class A · Operational Friction (Kintsugi)');
+        const flist = (na.fractures || []).map(f => `${f.exec_basename || f.tool_name} (β=${f.beta})`).join(', ');
+        return `<div class="frac-box ${boxCls}">
+          <div style="font-weight:700;color:var(--ink);">${label} · max β=${na.max_beta || 0} (${na.fracture_count || 0} patterns)</div>
+          ${flist ? `<div class="mono muted" style="margin-top:2px;">${flist}</div>` : ''}
+          <div style="margin-top:3px;color:var(--fg);">${na.healing_hint || ''}</div>
+        </div>`;
+      })()}
+      <div class="dim ceremony" style="font-size:10px;margin-top:6px;">Unlock Gate Requirements</div>
       <div class="gate-grid">
         ${checks.map(c => `<div class="gate-item ${c.ok ? 'pass' : 'fail'}"><span>${c.ok ? '✓' : '✗'} ${c.label}</span><span class="mono">${c.cur}</span></div>`).join('')}
       </div>
@@ -2057,6 +2257,72 @@
         setTab('vault');
       });
       acts.appendChild(ks);
+    }
+  }
+
+  /* ── W2: PROPRIOCEPTION PULSE & NAVICUST EFFECTSIGNATURE DRAWER ── */
+  function renderProprioceptionAndDrawer(agent) {
+    const prop = agent.proprioception || state.proprioception || {};
+    const arch = (agent.archetype && agent.archetype.archetype) || prop.archetype || 'Artificer';
+    const pulseText = prop.text || `[WM-PROPRIO] ${agent.agent_id} (${arch} Lv.${agent.level || 1} T${agent.sphere_tier || 0})`;
+    const ass = state.assurance || {};
+    const ps = ass.posture_state || {};
+    const pShort = String(ps.posture || agent.posture || 'off_clock').toUpperCase().replace('_CLOCK', '-CLK');
+    const epoch = Number(ps.taint_wall_epoch || 0);
+
+    const gBadge = document.getElementById('grid-arch-badge');
+    if (gBadge) gBadge.textContent = arch;
+    const gTxt = document.getElementById('grid-proprio-text');
+    if (gTxt) gTxt.textContent = pulseText;
+    const gEpoch = document.getElementById('grid-epoch-pill');
+    if (gEpoch) {
+      gEpoch.textContent = `${pShort} e=${epoch}`;
+      gEpoch.className = 'pill mono ' + (pShort === 'OFF-CLK' ? 'sea' : 'gold');
+    }
+
+    const sBadge = document.getElementById('sheet-arch-badge');
+    if (sBadge) sBadge.textContent = arch;
+    const sTxt = document.getElementById('sheet-proprio-text');
+    if (sTxt) sTxt.textContent = pulseText;
+
+    // NaviCust EffectSignature Compiler Drawer
+    const nc = agent.navicust_compiled || state.navicust_compiled || {};
+    const es = nc.effect_signature || {};
+    const conflicts = nc.conflicts || [];
+    const pfBadge = document.getElementById('nc-preflight-badge');
+    if (pfBadge) {
+      pfBadge.textContent = conflicts.length ? `BLOCKED (${conflicts.length})` : 'PASS · 0 CONFLICTS';
+      pfBadge.className = 'pill ' + (conflicts.length ? 'red' : 'sea');
+    }
+    const eg = document.getElementById('nc-effects-grid');
+    if (eg) {
+      eg.innerHTML = `
+        <div class="eff-cell"><div class="eff-label">Reads</div><div class="eff-val">${escHtml((es.reads || []).join(', ') || 'none')}</div></div>
+        <div class="eff-cell"><div class="eff-label">Writes</div><div class="eff-val">${escHtml((es.writes || []).join(', ') || 'none')}</div></div>
+        <div class="eff-cell"><div class="eff-label">Network</div><div class="eff-val">${escHtml(es.network || 'none')}</div></div>
+        <div class="eff-cell"><div class="eff-label">Concurrency</div><div class="eff-val">${escHtml(es.concurrency || 'ro')}</div></div>
+        <div class="eff-cell"><div class="eff-label">Pure</div><div class="eff-val" style="color:${es.pure ? 'var(--seafoam)' : 'var(--gold)'};">${es.pure ? 'TRUE' : 'FALSE'}</div></div>
+      `;
+    }
+    const busEl = document.getElementById('nc-bus-row');
+    if (busEl) {
+      const bus = nc.command_bus || [];
+      const passive = nc.passive_nodes || [];
+      busEl.textContent = `Command Bus (${bus.length}): ${bus.join(', ') || 'none'} | Passive T0 (${passive.length}): ${passive.join(', ') || 'none'}`;
+    }
+    const cfEl = document.getElementById('nc-conflicts-row');
+    if (cfEl) {
+      cfEl.innerHTML = conflicts.length
+        ? conflicts.map(c => `<span class="pill red mono" style="margin-right:4px;">${escHtml(c)}</span>`).join('')
+        : `<span class="dim">No pre-flight EffectSignature conflicts.</span>`;
+    }
+    const paEl = document.getElementById('nc-advances-row');
+    if (paEl) {
+      const pas = nc.program_advances || [];
+      paEl.innerHTML = pas.length
+        ? `<div class="dim" style="font-size:10px;margin-bottom:2px;">Detected Program Advances (${pas.length}):</div>` +
+          pas.map(p => `<span class="pa-chip" title="${escHtml((p.nodes || []).join(' -> '))}">⚡ ${escHtml(p.name)} (-${Number(p.ap_discount || 0)} AP)</span>`).join('')
+        : `<span class="dim" style="font-size:10px;">Program Advances: chain 3 connected equipped nodes to crystallize an ActionSkeleton.</span>`;
     }
   }
 
@@ -2157,6 +2423,23 @@
 
     const procs = (lak.top_processes || []).slice(0, 4).map(p => `${p.comm} (${Math.round((p.cpu_share||0)*100)}% ${p.guna})`).join(' · ');
     document.getElementById('lak-procs').textContent = procs ? `Top Host Procs: ${procs}` : 'Host process telemetry standby';
+
+    // W2: Sovereign Assurance summary row
+    const sumEl = document.getElementById('sheet-assurance-summary');
+    if (sumEl) {
+      const ass = state.assurance || {};
+      const prov = ass.provenance || {};
+      const psSum = ass.patterns_summary || {};
+      const cc = psSum.class_counts || {};
+      const cat = prov.catuskoti_counts || {};
+      const kr = ass.kernel_receipts || {};
+      sumEl.innerHTML = `
+        <div class="eff-cell"><div class="eff-label">Patterns</div><div class="eff-val">${psSum.total ?? 0} (${psSum.green_count ?? 0}G)</div></div>
+        <div class="eff-cell"><div class="eff-label">Provenance</div><div class="eff-val">${prov.total ?? 0} (K3:${cat.K3 ?? 0} K4:${cat.K4 ?? 0})</div></div>
+        <div class="eff-cell"><div class="eff-label">Fractures</div><div class="eff-val" style="color:${(cc.boundary_breach || 0) > 0 ? 'var(--red)' : 'var(--gold)'};">${psSum.fracture_count ?? 0} (A:${cc.operational_friction ?? 0} C:${cc.boundary_breach ?? 0})</div></div>
+        <div class="eff-cell"><div class="eff-label">SCITT / Quarantine</div><div class="eff-val">${kr.count ?? 0} / ${ass.taint_quarantine_count ?? 0}</div></div>
+      `;
+    }
   }
 
   /* ── GROUPED SCENIC AMBER TRIAGE & BAYESIAN SURPRISE WATERFALL ── */
@@ -3234,6 +3517,16 @@
       toast(String(e.message || e), true);
     }
   });
+
+  const ncDrawerBtn = document.getElementById('btn-navicust-drawer');
+  if (ncDrawerBtn) {
+    ncDrawerBtn.addEventListener('click', () => {
+      const dr = document.getElementById('navicust-drawer');
+      if (!dr) return;
+      const open = dr.classList.toggle('hidden');
+      ncDrawerBtn.classList.toggle('active', !open);
+    });
+  }
 
   // Camera Pan & Zoom Controls
   function zoomAt(factor) {
