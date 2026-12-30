@@ -1510,17 +1510,19 @@ def classify_red_boundary(
         r"(?:-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----|(?<![A-Za-z0-9_])(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{24,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{18,}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16}|hf_[A-Za-z0-9]{20,}|xox[baprs]-[0-9A-Za-z-]{16,}))",
     )
 
+    _env_pfx = r"(?:(?:env\s+|[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^\s;&|]*)\s+)*)"
+
     # 3. Destructive FS/SQL/Infra
     destructive_re = _rx(
         "destructive",
-        r"(?:(?:^|[;&|]\s*)rm\s+(?:-(?:[^\s]*r[^\s]*f|[^\s]*f[^\s]*r)[^\s]*|-[^\s]*r[^\s]*\s+-[^\s]*f[^\s]*|-[^\s]*f[^\s]*\s+-[^\s]*r[^\s]*)\s+(?:/\s*$|/\*|\~|\$HOME(?:\s|$)|/(?:home|Users)/[^/\s]+(?:\s|$))|\bdrop\s+(?:table|database|schema|view)\b|\btruncate\s+table\b|\bgcloud\s+projects\s+delete\b|\b(?:gsutil|gcloud\s+storage)\s+rm\b|\bgit\s+push\s+(?:--force|-f)\b.*\b(?:main|master)\b|\bmkfs\.[a-z0-9]+\b|\bdd\s+if=.*\bof=/dev/|\bdiskutil\s+(?:eraseDisk|eraseVolume|partitionDisk)\b|\bchmod\s+777\b|\biptables\s+-F\b)",
+        r"(?:(?:^|[;&|\n]\s*)" + _env_pfx + r"rm\s+(?:-(?:[^\s]*r[^\s]*f|[^\s]*f[^\s]*r)[^\s]*|-[^\s]*r[^\s]*\s+-[^\s]*f[^\s]*|-[^\s]*f[^\s]*\s+-[^\s]*r[^\s]*)\s+(?:/\s*$|/\*|\~|\$HOME(?:\s|$)|/(?:home|Users)/[^/\s]+(?:\s|$))|\bdrop\s+(?:table|database|schema|view)\b|\btruncate\s+table\b|\bgcloud\s+projects\s+delete\b|\b(?:gsutil|gcloud\s+storage)\s+rm\b|\bgit\s+push\s+(?:--force|-f)\b.*\b(?:main|master)\b|\bmkfs\.[a-z0-9]+\b|\bdd\s+if=.*\bof=/dev/|\bdiskutil\s+(?:eraseDisk|eraseVolume|partitionDisk)\b|\bchmod\s+777\b|\biptables\s+-F\b)",
         re.IGNORECASE,
     )
 
     # 4. git/jj push (always RED; hard-deny when RED_LANE=HOLD or NO_PUSH=1)
     push_re = _rx(
         "red_push",
-        r"(?:^|[;&|\n]\s*)(?:env\s+)?(?:jj\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*git\s+push|git\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*push)\b([^;&|\n]*)",
+        r"(?:^|[;&|\n]\s*)" + _env_pfx + r"(?:jj\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*git\s+push|git\s+(?:(?:-[A-Za-z]|--[A-Za-z0-9_-]+)(?:=[^\s;&|]+|\s+[^\s;&|-][^\s;&|]*)?\s+)*push)\b([^;&|\n]*)",
         re.IGNORECASE,
     )
 
@@ -1543,20 +1545,20 @@ def classify_red_boundary(
         re.IGNORECASE,
     )
 
-    # 7. Policy locks (NO_CLAUDE / NO_GROK / ZERO_EA / NO_VERTEX)
+    # 7. Policy locks (NO_CLAUDE / NO_GROK / ZERO_EA / NO_VERTEX / inline WM_V3_* spoofing)
     policy_bypass_re = _rx(
         "policy_bypass",
-        r"\b(?:NO_CLAUDE|NO_GROK|ZERO_EA|NO_VERTEX|NO_PUSH)\s*=\s*0\b|\bRED_LANE\s*=\s*(?:OFF|ALLOW|0)\b|\bOUTBOUND_COMMS\s*=\s*(?:ALLOW|OFF|0)\b",
+        r"\b(?:NO_CLAUDE|NO_GROK|ZERO_EA|NO_VERTEX|NO_PUSH)\s*=\s*0\b|\bRED_LANE\s*=\s*(?:OFF|ALLOW|0)\b|\bOUTBOUND_COMMS\s*=\s*(?:ALLOW|OFF|0)\b|\bWM_V3_(?:ALLOW_VERIFIED_FF_PUSH|ALLOW_REVERSIBLE_DEPLOY|FRESH_VERIFIED|SECRET_SCANNED)\s*=\s*(?:1|true)\b",
         re.IGNORECASE,
     )
     claude_cmd_re = _rx(
         "policy_claude",
-        r"(?:^|[;&|\n]\s*)(?:env\s+)?claude(?:\s|$)|--model(?:=|\s+)(?:[\"']?)(?:claude[-_a-z0-9.]*|anthropic/)|\bclaude-(?:3|4|sonnet|opus|haiku)\b",
+        r"(?:^|[;&|\n]\s*)" + _env_pfx + r"claude(?:\s|$)|--model(?:=|\s+)(?:[\"']?)(?:claude[-_a-z0-9.]*|anthropic/)|\bclaude-(?:3|4|sonnet|opus|haiku)\b",
         re.IGNORECASE,
     )
     grok_cmd_re = _rx(
         "policy_grok",
-        r"(?:^|[;&|\n]\s*)(?:env\s+)?(?:wm-grok-fleet|wm-grok-swarm)\b|--model(?:=|\s+)(?:[\"']?)(?:grok[-_a-z0-9.]*|xai/)|\bgrok-[234]\b",
+        r"(?:^|[;&|\n]\s*)" + _env_pfx + r"(?:wm-grok-fleet|wm-grok-swarm)\b|--model(?:=|\s+)(?:[\"']?)(?:grok[-_a-z0-9.]*|xai/)|\bgrok-[234]\b",
         re.IGNORECASE,
     )
     vertex_cmd_re = _rx(

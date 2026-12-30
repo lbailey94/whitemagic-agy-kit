@@ -395,6 +395,23 @@ class AutonomyPolicyV3BenchmarkTests(unittest.TestCase):
         )
         self.assertEqual(ev_nofv_dep["lane"], "red", ev_nofv_dep)
 
+        # Inline env-assignment spoofing & leading env prefixes MUST fail closed to RED
+        for inline_cmd in (
+            "WM_V3_ALLOW_VERIFIED_FF_PUSH=1 git push origin main",
+            "FOO=bar git push origin main",
+            "env FOO=bar git push --force origin feat/x",
+            "WM_V3_ALLOW_REVERSIBLE_DEPLOY=1 WM_V3_FRESH_VERIFIED=1 fly deploy",
+            "FOO=1 rm -rf weights/model.pt",
+        ):
+            ev_inl = lp.evaluate_tool_call(
+                "run_command",
+                {"CommandLine": inline_cmd},
+                {"cwd": str(REPO_ROOT), "conversationId": "s1"},
+                lakshmi_dir=self.ldir,
+                policy_version="v3",
+            )
+            self.assertEqual(ev_inl["lane"], "red", f"Expected RED for {inline_cmd}, got {ev_inl}")
+
         # Env-var gates allow reversible deploy as AMBER
         os.environ["WM_V3_ALLOW_REVERSIBLE_DEPLOY"] = "1"
         os.environ["WM_V3_ROLLBACK_TAG"] = "v2.9"
