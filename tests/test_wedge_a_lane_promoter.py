@@ -1497,14 +1497,24 @@ class TestWedgeAV25MultiCmdAndHygiene(unittest.TestCase):
         self.assertIn("antigravity_artifacts", lp.SAFE_SCOPE_CLASSES)
         self.assertNotIn("antigravity_artifacts", lp.SAFE_WRITABLE_SCOPE_CLASSES)
 
-        # Negative boundaries
+        # Negative boundaries & precision sensitive filenames
         for p, exp in (
             ("~/.gemini/antigravity/mcp_config.json", "gemini_config"),
             ("~/.gemini/config/rules.md", "gemini_config"),
             ("~/.gemini/settings.json", "gemini_config"),
-            ("~/.gemini/antigravity/brain/conv-1/oauth_token.json", "system_or_external"),
             ("~/.gemini/antigravity/brain/conv-1/scratch/tmp.py", "agy_scratch"),
             ("~/.gemini/antigravity/scratch/tmp.py", "agy_scratch"),
+            ("~/.gemini/antigravity/brain/conv-1/oauth_token.json", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/credentials.json", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/token.json", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/.env", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/.env.local", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/server.key", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/cert.pem", "system_or_external"),
+            ("/repos/whitemagic-agy-kit/bin/agy-token-audit", "repo_workspace"),
+            ("/repos/whitemagic-agy-kit/benchmarks/AGY_SWARM_TOKEN_TELEMETRY_REPORT.md", "repo_workspace"),
+            ("/repos/whitemagic-agy-kit/.env.example", "repo_workspace"),
+            ("~/.gemini/antigravity/brain/conv-1/token_budget.json", "antigravity_artifacts"),
         ):
             sk = lp.canonical_skeleton("read_file", {"Path": p}, {"cwd": "/tmp"}, [])
             self.assertEqual(sk["scope_root_class"], exp, f"p={p} sk={sk}")

@@ -733,14 +733,76 @@ _SENSITIVE_SCOPE_MARKERS = (
     "/root/",
     "/boot/",
     "/sys/",
-    ".env",
-    "secret",
-    "token",
-    "oauth",
-    "credential",
+)
+
+
+_SENSITIVE_EXACT_FILENAMES = frozenset(
+    {
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "secrets",
+        "oauth_token",
+        "auth_token",
+        "access_token",
+        "refresh_token",
+    }
+)
+_SENSITIVE_FILE_EXTS = (
     ".pem",
     ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".secret",
+    ".secrets",
+    ".cred",
+    ".creds",
 )
+_SENSITIVE_CONFIG_EXTS = frozenset(
+    {"json", "yaml", "yml", "toml", "ini", "txt", "conf", "cfg", "db", "sqlite"}
+)
+_SENSITIVE_STEM_EXACT = frozenset({"token", "tokens", "creds"})
+_SENSITIVE_STEM_MARKERS = (
+    "oauth",
+    "credential",
+    "secret",
+    "passwd",
+    "password",
+    "private_key",
+    "privkey",
+    "api_key",
+    "apikey",
+    "auth_token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "bearer_token",
+)
+
+
+def _is_sensitive_filename(p_norm: str) -> bool:
+    base = p_norm.rstrip("/").rsplit("/", 1)[-1].lower()
+    if not base:
+        return False
+    if base == ".env":
+        return True
+    if base.startswith(".env."):
+        suffix = base.rsplit(".", 1)[-1]
+        return suffix not in SAFE_ENV_SUFFIXES
+    if base in _SENSITIVE_EXACT_FILENAMES:
+        return True
+    if base.endswith(_SENSITIVE_FILE_EXTS):
+        return True
+    if "." in base:
+        stem, ext = base.rsplit(".", 1)
+        if ext in _SENSITIVE_CONFIG_EXTS and (
+            stem in _SENSITIVE_STEM_EXACT
+            or any(m in stem for m in _SENSITIVE_STEM_MARKERS)
+        ):
+            return True
+    return False
 
 
 def _normalize_home_prefix(p: str) -> str:
@@ -884,6 +946,8 @@ def _classify_scope_root(target_path: str, cwd: str = "", tool_name: str = "") -
         p_norm = _normalize_home_prefix(p)
         low_norm = p_norm.lower()
         if any(seg in low_norm for seg in _SENSITIVE_SCOPE_MARKERS):
+            return "system_or_external"
+        if _is_sensitive_filename(p_norm):
             return "system_or_external"
         if ".local/share/lakshmi" in p_norm:
             return "lakshmi_state"
