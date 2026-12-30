@@ -2482,6 +2482,47 @@ def _missing_path_hint(p_str: str, raw_path: str) -> str:
         return f"[Path Hint] File does not exist: `{raw_path}`."
 
 
+def _maybe_hybrid_b_clamp(p_str, req_s, req_e, cur_ctx, st_size):
+    """C-089 L1: Hybrid B AST-snapped UTF-8 byte-budget clamp (+ JSONL <=40L).
+    Returns (new_start, new_end) or None if disabled/unavailable/unneeded."""
+    if os.environ.get("WM_HYBRID_B_OFF") == "1" or st_size <= 0 or st_size > 1_048_576:
+        return None
+    try:
+        candidates = [
+            os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "bin"),
+            os.path.expanduser("~/.local/bin"),
+        ]
+        for cdir in candidates:
+            if os.path.isdir(cdir) and cdir not in sys.path:
+                sys.path.insert(0, cdir)
+        import wm_hybrid_b_clamp_replay as _hb  # type: ignore
+
+        with open(p_str, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        lines = text.splitlines(keepends=True)
+        if not lines:
+            return None
+        fclass = _hb.classify_file(p_str)
+        blocks = []
+        if fclass == "source_code" and p_str.endswith(".py") and len(text) <= 262_144:
+            blocks = _hb._find_python_blocks(text)
+        elif fclass in ("source_code", "doc"):
+            blocks = _hb._find_heuristic_blocks(lines)
+        res = _hb.clamp_hybrid_b(
+            lines=lines,
+            req_start=max(1, int(req_s)),
+            req_end=max(1, int(req_e)),
+            file_path=p_str,
+            ctx_tokens=int(cur_ctx or 0),
+            blocks=blocks,
+        )
+        if res.start_line >= 1 and res.end_line >= res.start_line:
+            return res.start_line, res.end_line
+    except Exception:
+        return None
+    return None
+
+
 def handle_read_file(args, payload):
     raw_path = args.get("Path") or args.get("path") or ""
     if not raw_path:
@@ -2630,6 +2671,19 @@ def handle_read_file(args, payload):
                     e_line = max_span
                     overwrite["StartLine"] = 1
                     overwrite["EndLine"] = max_span
+        # C-089 L1: Hybrid B AST-snapped UTF-8 byte-budget clamp (+ hard JSONL <=40L)
+        if not inverted and overwrite.get("EndLine") is not None:
+            _hb_s = s_int if s_int is not None else 1
+            _hb_e = _to_int(e_line) if e_line is not None else _hb_s
+            _hb_pair = _maybe_hybrid_b_clamp(p_str, _hb_s, _hb_e, cur_ctx, st.st_size)
+            if _hb_pair is not None:
+                _ns, _ne = _hb_pair
+                if _ne >= _ns:
+                    s_int, e_int = _ns, _ne
+                    s_line, e_line = _ns, _ne
+                    overwrite["StartLine"] = _ns
+                    overwrite["EndLine"] = _ne
+
         # Post-clamp range invariant: never permit StartLine < 1 or EndLine < StartLine
         if s_int is not None and s_int < 1:
             s_int = 1

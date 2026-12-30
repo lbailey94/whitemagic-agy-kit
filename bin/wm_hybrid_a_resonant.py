@@ -609,6 +609,7 @@ def render_turn0_packet(
     sessions: Sequence[RankedCandidate],
     wildcard: Optional[RankedCandidate],
     cold_fallback: bool,
+    immutable_cache_safe: bool = True,
 ) -> Tuple[str, int, int]:
     mode_tag = "cold-bm25" if cold_fallback else "int8-l3"
     lines: List[str] = [
@@ -618,16 +619,27 @@ def render_turn0_packet(
         lines.append("- **Sibling Discoveries:**")
         for i, d in enumerate(discoveries[:3], 1):
             snip = _trim_to_bytes(d.snippet, 125)
-            lines.append(f"  {i}. `[{d.status}|f={d.file_idf:.2f}|t={d.cosine:.2f}]` `{d.title}`: {snip}")
+            if immutable_cache_safe:
+                # Zero dynamic floats/timestamps so Turn-0 KV prefix cache stays warm
+                lines.append(f"  {i}. `[{d.status}]` `{d.title}`: {snip}")
+            else:
+                lines.append(f"  {i}. `[{d.status}|f={d.file_idf:.2f}|t={d.cosine:.2f}]` `{d.title}`: {snip}")
     if sessions:
         lines.append("- **Related Tracks:**")
         for i, s in enumerate(sessions[:2], 1):
             snip = _trim_to_bytes(s.snippet, 115)
-            lines.append(f"  {i}. `[f={s.file_idf:.2f}|c={s.cosine:.2f}]` `{s.track}`: {snip}")
+            if immutable_cache_safe:
+                lines.append(f"  {i}. `{s.track}`: {snip}")
+            else:
+                lines.append(f"  {i}. `[f={s.file_idf:.2f}|c={s.cosine:.2f}]` `{s.track}`: {snip}")
 
     wc_line = ""
     if wildcard is not None:
-        head = f"- **Wildcard Echo (`{int(wildcard.age_days)}d`, bisoc={wildcard.bisociation:.2f}, cos={wildcard.cosine:.2f}):** "
+        if immutable_cache_safe:
+            # Stable identifier only (no ticking age_days or float scores)
+            head = f"- **Wildcard Echo (`{wildcard.track}`):** "
+        else:
+            head = f"- **Wildcard Echo (`{int(wildcard.age_days)}d`, bisoc={wildcard.bisociation:.2f}, cos={wildcard.cosine:.2f}):** "
         rem = max(40, WILDCARD_MAX_BYTES - len(head.encode("utf-8")))
         wc_line = head + _trim_to_bytes(wildcard.snippet, rem)
         lines.append(wc_line)

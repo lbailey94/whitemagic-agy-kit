@@ -3139,6 +3139,49 @@ def _publish_receipt_with_cpr_bridge(rec_path: Path, track: str, pool_seq: int, 
         return {"published": False, "error": _cap_utf8_bytes(str(exc), 140)}
 
 
+_HYBRID_A_CACHE_STATE: dict[str, Any] = {"cache": None, "failed": False}
+
+
+def _build_hybrid_a_resonant_packet(
+    track: str,
+    query_text: str,
+    active_files: list[str] | None = None,
+) -> tuple[str | None, int, bool]:
+    """C-089 L1: Hybrid A int8-l3 <=450 tok immutable Zone-1 resonant packet + wildcard_echo.
+    Zero dynamic floats/timestamps so KV prefix cache stays warm. Fails open to None."""
+    if os.environ.get("WM_HYBRID_A_OFF") == "1":
+        return None, 0, False
+    try:
+        cache = _HYBRID_A_CACHE_STATE.get("cache")
+        if cache is None:
+            if _HYBRID_A_CACHE_STATE.get("failed"):
+                return None, 0, False
+            mod_dir = str(Path(__file__).resolve().parent)
+            if mod_dir not in sys.path:
+                sys.path.insert(0, mod_dir)
+            import wm_hybrid_a_resonant as _ha  # type: ignore
+
+            c = _ha.QuantizedVectorCache(quant="int8")
+            c.load()
+            _HYBRID_A_CACHE_STATE["cache"] = c
+            cache = c
+        import wm_hybrid_a_resonant as _ha  # type: ignore
+
+        q = _ha.QueryFingerprint(
+            track_slug=track,
+            goal_text=(query_text or "")[:1200],
+            active_files=list(active_files or [])[:16],
+        )
+        pkt = cache.rank_resonant(q)
+        md = pkt.markdown.strip()
+        if not md:
+            return None, 0, False
+        return md, int(pkt.est_tokens), bool(pkt.wildcard is not None)
+    except Exception:
+        _HYBRID_A_CACHE_STATE["failed"] = True
+        return None, 0, False
+
+
 def _build_turn0_crystal(
     track: str,
     pool_seq: int,
@@ -3157,6 +3200,7 @@ def _build_turn0_crystal(
     unlanded_work: str | None = None,
     jj_info: dict[str, Any] | None = None,
     citta_engrams: list[dict[str, str]] | None = None,
+    resonant_packet_md: str | None = None,
 ) -> str:
     """Layer A (Immutable Spine) + Layer B (Sliding Pool Delta). Zero volatile live-log tails in Turn-0!"""
     lines: list[str] = [
@@ -3224,20 +3268,26 @@ def _build_turn0_crystal(
         lines.append(next_action.strip())
         lines.append("")
 
-    if siblings:
-        lines.append("### Sibling Tracks (Read-Only Non-Collision Bus)")
-        for sb in siblings[:5]:
-            lines.append(
-                f"- `{sb['track']}`: Pool `#{sb['pool_seq']}` (`{sb['sha']}`, `{sb['timestamp_utc']}`) · "
-                f"[crystal](file://{sb['latest_crystal']})"
-            )
+    if resonant_packet_md:
+        # C-089 L1: Replace alphabetical Sibling Tracks & unranked Citta with
+        # <=450 tok immutable Zone-1 resonant packet + 1 wildcard_echo slot.
+        lines.append(resonant_packet_md.strip())
         lines.append("")
+    else:
+        if siblings:
+            lines.append("### Sibling Tracks (Read-Only Non-Collision Bus)")
+            for sb in siblings[:5]:
+                lines.append(
+                    f"- `{sb['track']}`: Pool `#{sb['pool_seq']}` (`{sb['sha']}`, `{sb['timestamp_utc']}`) · "
+                    f"[crystal](file://{sb['latest_crystal']})"
+                )
+            lines.append("")
 
-    if citta_engrams:
-        lines.append("### Citta Engram & FTS5 Recall (<=5 anchors, <=300 tok)")
-        for eg in citta_engrams[:5]:
-            lines.append(f"- {eg['text']}")
-        lines.append("")
+        if citta_engrams:
+            lines.append("### Citta Engram & FTS5 Recall (<=5 anchors, <=300 tok)")
+            for eg in citta_engrams[:5]:
+                lines.append(f"- {eg['text']}")
+            lines.append("")
 
     if history_index:
         lines.append("### Waterfall Chain Index (Last 5 Pools)")
@@ -4169,12 +4219,28 @@ def do_pour(
     sup_min_pool = pool_seq if prune_unused else max(1, pool_seq - 1)
     sup_this_pool = [s for s in superseded_ledger if s.get("superseded_at_pool", 0) >= sup_min_pool and s.get("reason") != "hkust_unused_lesson_pruned"]
 
-    # Citta Engram Turn-0 Injection (strictly below [EPOCH_SPINE] so spine SHA stays immutable!)
-    citta_engrams = _query_and_record_citta_engrams(
+    # C-089 L1: Hybrid A immutable Zone-1 resonant packet (replaces alphabetical Sibling Tracks & unranked Citta).
+    _ha_query = f"{next_for_crystal} {' '.join(sorted(invariants.keys())[:8])}"
+    _ha_files = re.findall(
+        r"(?:/[A-Za-z0-9_.\-/]+\.(?:py|rs|ts|tsx|js|sh|md|json|jsonl|toml|sql))",
+        f"{next_for_crystal}\n{raw_handoff_md[:2000]}",
+    )
+    resonant_packet_md, resonant_packet_tok, resonant_has_wildcard = _build_hybrid_a_resonant_packet(
         track=track,
-        query_text=f"{next_for_crystal} {' '.join(sorted(invariants.keys())[:8])}",
-        max_items=5,
-        max_bytes=1200,
+        query_text=_ha_query,
+        active_files=list(dict.fromkeys(_ha_files))[:16],
+    )
+
+    # Citta Engram Turn-0 Injection (kept for checkpoint extras & fail-open fallback only)
+    citta_engrams = (
+        []
+        if resonant_packet_md
+        else _query_and_record_citta_engrams(
+            track=track,
+            query_text=_ha_query,
+            max_items=5,
+            max_bytes=1200,
+        )
     )
 
     # Layer A + B: Turn-0 Crystal (zero volatile live-log tails!)
@@ -4196,6 +4262,7 @@ def do_pour(
         unlanded_work=unlanded_work,
         jj_info=jj_info,
         citta_engrams=citta_engrams,
+        resonant_packet_md=resonant_packet_md,
     )
     crystal_path = tdir / f"pool_{pool_seq:03d}_turn0_crystal.md"
     crystal_path.write_text(crystal_md, encoding="utf-8")
