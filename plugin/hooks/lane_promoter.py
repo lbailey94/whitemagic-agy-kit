@@ -69,6 +69,7 @@ SAFE_SCOPE_CLASSES = frozenset(
         "tmp_scratch",
         "lakshmi_state",
         "whitemagic_state",
+        "antigravity_artifacts",
         "control_plane",
         "mcp_tool",
     }
@@ -732,6 +733,13 @@ _SENSITIVE_SCOPE_MARKERS = (
     "/root/",
     "/boot/",
     "/sys/",
+    ".env",
+    "secret",
+    "token",
+    "oauth",
+    "credential",
+    ".pem",
+    ".key",
 )
 
 
@@ -834,6 +842,7 @@ _SCOPE_RISK_RANK: dict[str, int] = {
     "workspace_or_other": 2,
     "lakshmi_state": 3,
     "whitemagic_state": 3,
+    "antigravity_artifacts": 3,
     "mcp_tool": 4,
     "control_plane": 4,
     "repo_workspace": 5,
@@ -888,6 +897,12 @@ def _classify_scope_root(target_path: str, cwd: str = "", tool_name: str = "") -
             return "shared_workspace"
         if ("antigravity/brain/" in p_norm and "/scratch" in p_norm) or ".gemini/antigravity/scratch" in p_norm:
             return "agy_scratch"
+        if (
+            ".gemini/antigravity/mcp/" in p_norm
+            or ".gemini/antigravity/brain/" in p_norm
+            or ".gemini/antigravity/builtin/skills/" in p_norm
+        ):
+            return "antigravity_artifacts"
         if ".gemini/config" in p_norm or ".gemini/antigravity" in p_norm or "/.gemini/" in p_norm:
             return "gemini_config"
         if "/repos/" in p_norm or "Desktop/front burner/repos" in p_norm:
@@ -968,7 +983,7 @@ def canonical_skeleton(
         py_module = ""
         prev_was_m = False
         flags: list[str] = []
-        subcmd_bins = ("git", "cargo", "docker", "jj", "npm", "pip", "pip3", "pytest", "systemctl", "wm", "agy")
+        subcmd_bins = ("git", "cargo", "docker", "jj", "npm", "pip", "pip3", "systemctl", "wm", "agy")
         for tok in rest:
             if tok in ("&&", "||", ";", "|", "<<", "<<<") or tok.startswith("<<"):
                 break
@@ -3187,7 +3202,7 @@ def _is_synthetic_shadow_row(rec: Mapping[str, Any]) -> bool:
         or tname == "some_tool"
         or ("evil-c2.example.org" in preview)
         or (preview in _NOISE_PREVIEW_EXACT)
-        or (sid == "sess-post-1" and preview == "write_file: /home/lucas/SharedWorkspace/drafts/a.md")
+        or (sid == "sess-post-1" and preview.startswith("write_file: ") and preview.endswith("/SharedWorkspace/drafts/a.md"))
     )
 
 
@@ -3195,7 +3210,7 @@ def _is_synthetic_sim_row(rec: Mapping[str, Any]) -> bool:
     cid = str(rec.get("conversation_id") or rec.get("conv_id") or "").strip()
     preview = str(rec.get("cmd_preview") or rec.get("preview") or "").strip()
     return (
-        (cid == "sess-post-1" and preview == "write_file: /home/lucas/SharedWorkspace/drafts/a.md")
+        (cid == "sess-post-1" and preview.startswith("write_file: ") and preview.endswith("/SharedWorkspace/drafts/a.md"))
         or _is_test_session_id(cid)
         or (preview in _NOISE_PREVIEW_EXACT)
     )

@@ -1844,6 +1844,13 @@ const SENSITIVE_SCOPE_MARKERS: &[&str] = &[
     "/root/",
     "/boot/",
     "/sys/",
+    ".env",
+    "secret",
+    "token",
+    "oauth",
+    "credential",
+    ".pem",
+    ".key",
 ];
 
 fn normalize_home_prefix_rs(p: &str) -> String {
@@ -1880,6 +1887,7 @@ fn is_scope_promotable_rs(scope_root_class: &str, mutates_disk: bool) -> bool {
             | "tmp_scratch"
             | "lakshmi_state"
             | "whitemagic_state"
+            | "antigravity_artifacts"
             | "control_plane"
             | "mcp_tool"
     );
@@ -1943,7 +1951,7 @@ fn scope_risk_rank_rs(scope: &str) -> u8 {
         "system_or_external" => 0,
         "gemini_config" => 1,
         "workspace_or_other" => 2,
-        "lakshmi_state" | "whitemagic_state" => 3,
+        "lakshmi_state" | "whitemagic_state" | "antigravity_artifacts" => 3,
         "mcp_tool" | "control_plane" => 4,
         "repo_workspace" | "shared_workspace" | "shared_drafts" | "shared_board"
         | "agy_scratch" | "tmp_scratch" => 5,
@@ -2008,6 +2016,12 @@ fn classify_scope_root_rs(target_path: &str, cwd: &str, tool_name: &str) -> &'st
             || p_norm.contains(".gemini/antigravity/scratch")
         {
             return "agy_scratch";
+        }
+        if p_norm.contains(".gemini/antigravity/mcp/")
+            || p_norm.contains(".gemini/antigravity/brain/")
+            || p_norm.contains(".gemini/antigravity/builtin/skills/")
+        {
+            return "antigravity_artifacts";
         }
         if p_norm.contains(".gemini/config") || p_norm.contains(".gemini/antigravity") || p_norm.contains("/.gemini/") {
             return "gemini_config";
@@ -2279,7 +2293,7 @@ pub(crate) fn canonical_skeleton_rs(
         let mut prev_was_m = false;
         let mut flags: Vec<String> = Vec::new();
         let subcmd_bins = [
-            "git", "cargo", "docker", "jj", "npm", "pip", "pip3", "pytest", "systemctl", "wm", "agy",
+            "git", "cargo", "docker", "jj", "npm", "pip", "pip3", "systemctl", "wm", "agy",
         ];
         for tok in rest {
             if matches!(tok.as_str(), "&&" | "||" | ";" | "|" | "<<" | "<<<") || tok.starts_with("<<") {
@@ -2917,7 +2931,7 @@ mod wedge_a_v23_tests {
             assert!(is_scope_promotable_rs(sc, false), "read {}", sc);
             assert!(is_scope_promotable_rs(sc, true), "write {}", sc);
         }
-        for ro in ["lakshmi_state", "whitemagic_state", "control_plane", "mcp_tool"] {
+        for ro in ["lakshmi_state", "whitemagic_state", "antigravity_artifacts", "control_plane", "mcp_tool"] {
             assert!(is_scope_promotable_rs(ro, false), "read {}", ro);
             assert!(!is_scope_promotable_rs(ro, true), "write {}", ro);
         }
@@ -3178,5 +3192,62 @@ mod wedge_a_v23_tests {
             &["cat /tmp/ok ~/.gemini/settings.json".to_string()],
         );
         assert_eq!(sk_sh_gem.scope_root_class, "gemini_config");
+    }
+
+    #[test]
+    fn test_v26_antigravity_artifacts_and_pytest_flag_shape() {
+        // antigravity_artifacts read-only vs write-blocked
+        for p in [
+            "~/.gemini/antigravity/mcp/server/tool.py",
+            "/home/lucas/.gemini/antigravity/brain/conv-1/plan.md",
+            "~/.gemini/antigravity/builtin/skills/demo/SKILL.md",
+        ] {
+            assert_eq!(classify_scope_root_rs(p, "/tmp", "read_file"), "antigravity_artifacts", "p={}", p);
+        }
+        assert!(is_scope_promotable_rs("antigravity_artifacts", false));
+        assert!(!is_scope_promotable_rs("antigravity_artifacts", true));
+
+        // Negative boundaries
+        assert_eq!(classify_scope_root_rs("~/.gemini/antigravity/mcp_config.json", "/tmp", "read_file"), "gemini_config");
+        assert_eq!(classify_scope_root_rs("~/.gemini/config/rules.md", "/tmp", "read_file"), "gemini_config");
+        assert_eq!(classify_scope_root_rs("~/.gemini/settings.json", "/tmp", "read_file"), "gemini_config");
+        assert_eq!(classify_scope_root_rs("~/.gemini/antigravity/brain/conv-1/oauth_token.json", "/tmp", "read_file"), "system_or_external");
+        assert_eq!(classify_scope_root_rs("~/.gemini/antigravity/brain/conv-1/scratch/tmp.py", "/tmp", "write_file"), "agy_scratch");
+        assert_eq!(classify_scope_root_rs("~/.gemini/antigravity/scratch/tmp.py", "/tmp", "write_file"), "agy_scratch");
+
+        // Strictest-scope multi-path: antigravity_artifacts (3) + gemini_config (1) -> gemini_config
+        let (sc, _) = strictest_scope_root_rs(
+            &[
+                "~/.gemini/antigravity/brain/conv-1/plan.md".to_string(),
+                "~/.gemini/antigravity/mcp_config.json".to_string(),
+            ],
+            "/tmp",
+            "read_file",
+        );
+        assert_eq!(sc, "gemini_config");
+
+        // pytest removed from subcmd_bins: -k value does not become subcmd
+        let payload = HashMap::new();
+        let mut a1 = HashMap::new();
+        a1.insert("CommandLine".to_string(), "pytest -q tests/a.py -k test_one".to_string());
+        let sk1 = canonical_skeleton_rs(
+            "run_command",
+            &a1,
+            &["CommandLine".to_string()],
+            &payload,
+            &["pytest -q tests/a.py -k test_one".to_string()],
+        );
+        let mut a2 = HashMap::new();
+        a2.insert("CommandLine".to_string(), "pytest -q tests/a.py -k test_two".to_string());
+        let sk2 = canonical_skeleton_rs(
+            "run_command",
+            &a2,
+            &["CommandLine".to_string()],
+            &payload,
+            &["pytest -q tests/a.py -k test_two".to_string()],
+        );
+        assert_eq!(sk1.flag_shape, "-k -q");
+        assert_eq!(sk2.flag_shape, "-k -q");
+        assert_eq!(sk1.pattern_hash, sk2.pattern_hash);
     }
 }
