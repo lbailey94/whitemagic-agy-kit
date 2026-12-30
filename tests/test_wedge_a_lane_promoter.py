@@ -1542,6 +1542,77 @@ class TestWedgeAV25MultiCmdAndHygiene(unittest.TestCase):
         self.assertEqual(sk2["flag_shape"], "-k -q")
         self.assertEqual(sk1["pattern_hash"], sk2["pattern_hash"])
 
+    def test_v27_scope_precision_and_read_only_classes(self) -> None:
+        # 1. Expanded antigravity_artifacts: .gemini/config/skills/ and safe plugin docs (read-only GREEN, write AMBER)
+        for p in (
+            "~/.gemini/config/skills/sangha-whiteboard/SKILL.md",
+            "/home/lucas/.gemini/config/plugins/whitemagic-agy-kit/skills/wm-fast/SKILL.md",
+            "/home/lucas/.gemini/config/plugins/whitemagic-agy-kit/rules/AGENTS.md",
+            "~/.gemini/config/plugins/whitemagic-agy-kit/.claude-plugin/plugin.json",
+            "~/.gemini/config/plugins/whitemagic-agy-kit/plugin.json",
+        ):
+            sk_r = lp.canonical_skeleton("read_file", {"Path": p}, {"cwd": "/tmp"}, [])
+            self.assertEqual(sk_r["scope_root_class"], "antigravity_artifacts", f"p={p} sk={sk_r}")
+            self.assertTrue(lp.is_scope_promotable(sk_r["scope_root_class"], False), p)
+            sk_w = lp.canonical_skeleton("write_file", {"Path": p, "Content": "x"}, {"cwd": "/tmp"}, [])
+            self.assertEqual(sk_w["scope_root_class"], "antigravity_artifacts", f"p={p} sk={sk_w}")
+            self.assertFalse(lp.is_scope_promotable(sk_w["scope_root_class"], True), p)
+
+        # 2. New read-only classes: user_docs & local_bin (rank 3, NOT writable)
+        for sc in ("antigravity_artifacts", "user_docs", "local_bin"):
+            self.assertIn(sc, lp.SAFE_SCOPE_CLASSES)
+            self.assertNotIn(sc, lp.SAFE_WRITABLE_SCOPE_CLASSES)
+            self.assertEqual(lp._SCOPE_RISK_RANK[sc], 3)
+            self.assertTrue(lp.is_scope_promotable(sc, False), sc)
+            self.assertFalse(lp.is_scope_promotable(sc, True), sc)
+
+        for p, exp in (
+            # user_docs positive cases
+            ("/home/lucas/Desktop/docs/architecture.md", "user_docs"),
+            ("~/Desktop/WhiteMagic/notes.md", "user_docs"),
+            ("/home/lucas/Desktop/front burner/notes/roadmap.md", "user_docs"),
+            # repo_workspace MUST win over user_docs for Desktop/front burner/repos
+            ("/home/lucas/Desktop/front burner/repos/whitemagic-agy-kit/README.md", "repo_workspace"),
+            ("~/Desktop/front burner/repos/wm/src/lib.rs", "repo_workspace"),
+            # local_bin positive cases
+            ("~/.local/bin/wm-sangha-dispatch", "local_bin"),
+            ("/home/lucas/.local/bin/wm-waterfall", "local_bin"),
+            # Negative guards: gemini_config MUST still catch hooks, settings, rules.md, mcp_config.json
+            ("~/.gemini/config/settings.json", "gemini_config"),
+            ("~/.gemini/config/rules.md", "gemini_config"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/hooks/hooks.json", "gemini_config"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/hooks/pre_tool_guard.py", "gemini_config"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/skills/demo/hooks/evil.py", "gemini_config"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/skills/demo/settings.json", "gemini_config"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/rules/mcp_config.json", "gemini_config"),
+            ("~/.gemini/antigravity/mcp_config.json", "gemini_config"),
+            ("~/.gemini/settings.json", "gemini_config"),
+            # Sensitive filenames inside new scopes MUST stay system_or_external (rank 0)
+            ("~/.gemini/config/skills/demo/oauth_token.json", "system_or_external"),
+            ("~/.gemini/config/plugins/wm/skills/demo/.env", "system_or_external"),
+            ("~/Desktop/docs/credentials.json", "system_or_external"),
+            ("~/Desktop/WhiteMagic/server.key", "system_or_external"),
+            ("~/Desktop/front burner/secrets/token.json", "system_or_external"),
+            ("~/.local/bin/.env.local", "system_or_external"),
+            ("~/.local/bin/id_rsa", "system_or_external"),
+        ):
+            sk = lp.canonical_skeleton("read_file", {"Path": p}, {"cwd": "/tmp"}, [])
+            self.assertEqual(sk["scope_root_class"], exp, f"p={p} sk={sk}")
+
+        # repo_workspace remains writable
+        self.assertTrue(lp.is_scope_promotable("repo_workspace", True))
+
+        # Strictest-scope multi-path ranking: gemini_config(1) < workspace_or_other(2) < rank3 < repo_workspace(5)
+        for p_list, exp in (
+            (["/repos/a/f.py", "~/Desktop/docs/a.md"], "user_docs"),
+            (["/repos/a/f.py", "~/.local/bin/wm-waterfall"], "local_bin"),
+            (["~/.local/bin/wm-waterfall", "/opt/other/x.txt"], "workspace_or_other"),
+            (["~/Desktop/docs/a.md", "~/.gemini/config/plugins/wm/hooks/hooks.json"], "gemini_config"),
+            (["~/.gemini/config/skills/a/SKILL.md", "~/Desktop/docs/a.md", "~/.gemini/settings.json"], "gemini_config"),
+        ):
+            sc, _ = lp._strictest_scope_root(p_list, cwd="/tmp", tool_name="apply_edits")
+            self.assertEqual(sc, exp, f"paths={p_list}")
+
 
 if __name__ == "__main__":
     unittest.main()

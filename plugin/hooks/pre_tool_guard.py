@@ -5021,31 +5021,75 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
 
     def _classify_fb(p: str, c: str) -> str:
         if p:
-            low_tp = p.lower()
+            low_raw = p.lower()
+            if any(seg in low_raw for seg in ("/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/")):
+                return "system_or_external"
+            p_norm = p
+            if p_norm.startswith("~/") or p_norm.startswith("$HOME/") or p_norm.startswith("${HOME}/") or p_norm == "~":
+                home_dir = (os.environ.get("HOME") or os.path.expanduser("~") or "/home/user").rstrip("/")
+                if p_norm == "~":
+                    p_norm = home_dir
+                elif p_norm.startswith("~/"):
+                    p_norm = home_dir + p_norm[1:]
+                elif p_norm.startswith("$HOME/"):
+                    p_norm = home_dir + p_norm[5:]
+                elif p_norm.startswith("${HOME}/"):
+                    p_norm = home_dir + p_norm[7:]
+            low_tp = p_norm.lower()
             if any(seg in low_tp for seg in ("/.ssh", "/.aws", "/etc/", "/usr/", "/root/", "/boot/", "/sys/")):
                 return "system_or_external"
-            if ".local/share/lakshmi" in p:
+            if ".local/share/lakshmi" in p_norm:
                 return "lakshmi_state"
-            if "SharedWorkspace/drafts" in p:
+            if ".local/share/whitemagic" in p_norm:
+                return "whitemagic_state"
+            if "SharedWorkspace/drafts" in p_norm:
                 return "shared_drafts"
-            if "SharedWorkspace/board" in p:
+            if "SharedWorkspace/board" in p_norm:
                 return "shared_board"
-            if "SharedWorkspace" in p:
+            if "SharedWorkspace" in p_norm:
                 return "shared_workspace"
-            if ("antigravity/brain/" in p and "/scratch" in p) or ".gemini/antigravity/scratch" in p:
+            if ("antigravity/brain/" in p_norm and "/scratch" in p_norm) or ".gemini/antigravity/scratch" in p_norm:
                 return "agy_scratch"
-            if ".gemini/config" in p or ".gemini/antigravity" in p or "/.gemini/" in p:
+            _is_plugin_doc = (
+                ".gemini/config/plugins/" in p_norm
+                and "/hooks/" not in low_tp
+                and not low_tp.endswith(("/hooks.json", "/settings.json", "/mcp_config.json"))
+                and (
+                    "/skills/" in p_norm
+                    or "/rules/" in p_norm
+                    or p_norm.endswith("/.claude-plugin/plugin.json")
+                    or p_norm.endswith("/plugin.json")
+                )
+            )
+            if (
+                ".gemini/antigravity/mcp/" in p_norm
+                or ".gemini/antigravity/brain/" in p_norm
+                or ".gemini/antigravity/builtin/skills/" in p_norm
+                or ".gemini/config/skills/" in p_norm
+                or _is_plugin_doc
+            ):
+                return "antigravity_artifacts"
+            if ".gemini/config" in p_norm or ".gemini/antigravity" in p_norm or "/.gemini/" in p_norm:
                 return "gemini_config"
-            if "/repos/" in p or "Desktop/front burner/repos" in p:
+            if "/repos/" in p_norm or "Desktop/front burner/repos" in p_norm:
                 return "repo_workspace"
-            if p.startswith("/tmp") or p.startswith("/var/tmp"):
+            if (
+                "Desktop/docs/" in p_norm
+                or "Desktop/WhiteMagic" in p_norm
+                or "Desktop/front burner/" in p_norm
+            ):
+                return "user_docs"
+            if "/.local/bin/" in p_norm:
+                return "local_bin"
+            if p_norm.startswith("/tmp") or p_norm.startswith("/var/tmp"):
                 return "tmp_scratch"
-            if not os.path.isabs(p) and c:
+            if not os.path.isabs(p_norm) and c:
                 return _classify_fb(c, "")
         if tool_name in (
             "swarm",
             "invoke_subagent",
             "send_message",
+            "post_message",
             "schedule",
             "manage_task",
             "manage_subagents",
@@ -5288,7 +5332,16 @@ def _record_xp_shadow_observation(tool_name: str, args: dict, payload: dict, cmd
                 "agy_scratch",
                 "tmp_scratch",
             )
-            scope_ok = (scope_cls not in ("system_or_external", "gemini_config")) and (
+            _safe_read_scopes = _writable_scopes + (
+                "lakshmi_state",
+                "whitemagic_state",
+                "antigravity_artifacts",
+                "user_docs",
+                "local_bin",
+                "control_plane",
+                "mcp_tool",
+            )
+            scope_ok = (scope_cls in _safe_read_scopes) and (
                 (not skel["mutates_disk"]) or (scope_cls in _writable_scopes)
             )
         if (

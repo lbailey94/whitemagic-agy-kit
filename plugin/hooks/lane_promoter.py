@@ -70,6 +70,8 @@ SAFE_SCOPE_CLASSES = frozenset(
         "lakshmi_state",
         "whitemagic_state",
         "antigravity_artifacts",
+        "user_docs",
+        "local_bin",
         "control_plane",
         "mcp_tool",
     }
@@ -905,6 +907,8 @@ _SCOPE_RISK_RANK: dict[str, int] = {
     "lakshmi_state": 3,
     "whitemagic_state": 3,
     "antigravity_artifacts": 3,
+    "user_docs": 3,
+    "local_bin": 3,
     "mcp_tool": 4,
     "control_plane": 4,
     "repo_workspace": 5,
@@ -937,6 +941,26 @@ def _strictest_scope_root(paths: list[str], cwd: str = "", tool_name: str = "") 
     return best_scope, best_path
 
 
+def _is_safe_plugin_doc(p_norm: str) -> bool:
+    """Return True iff p_norm is a non-hook, non-settings skill/rule/manifest doc under .gemini/config/plugins/."""
+    if ".gemini/config/plugins/" not in p_norm:
+        return False
+    low = p_norm.lower()
+    if (
+        "/hooks/" in low
+        or low.endswith("/hooks.json")
+        or low.endswith("/settings.json")
+        or low.endswith("/mcp_config.json")
+    ):
+        return False
+    return (
+        "/skills/" in p_norm
+        or "/rules/" in p_norm
+        or p_norm.endswith("/.claude-plugin/plugin.json")
+        or p_norm.endswith("/plugin.json")
+    )
+
+
 def _classify_scope_root(target_path: str, cwd: str = "", tool_name: str = "") -> str:
     p = str(target_path or cwd or "")
     if p:
@@ -965,12 +989,22 @@ def _classify_scope_root(target_path: str, cwd: str = "", tool_name: str = "") -
             ".gemini/antigravity/mcp/" in p_norm
             or ".gemini/antigravity/brain/" in p_norm
             or ".gemini/antigravity/builtin/skills/" in p_norm
+            or ".gemini/config/skills/" in p_norm
+            or _is_safe_plugin_doc(p_norm)
         ):
             return "antigravity_artifacts"
         if ".gemini/config" in p_norm or ".gemini/antigravity" in p_norm or "/.gemini/" in p_norm:
             return "gemini_config"
         if "/repos/" in p_norm or "Desktop/front burner/repos" in p_norm:
             return "repo_workspace"
+        if (
+            "Desktop/docs/" in p_norm
+            or "Desktop/WhiteMagic" in p_norm
+            or "Desktop/front burner/" in p_norm
+        ):
+            return "user_docs"
+        if "/.local/bin/" in p_norm:
+            return "local_bin"
         if p_norm.startswith("/tmp") or p_norm.startswith("/var/tmp"):
             return "tmp_scratch"
         # Relative paths within an active repo/tmp/shared cwd inherit safe scope

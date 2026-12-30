@@ -1960,6 +1960,8 @@ fn is_scope_promotable_rs(scope_root_class: &str, mutates_disk: bool) -> bool {
             | "lakshmi_state"
             | "whitemagic_state"
             | "antigravity_artifacts"
+            | "user_docs"
+            | "local_bin"
             | "control_plane"
             | "mcp_tool"
     );
@@ -2023,7 +2025,8 @@ fn scope_risk_rank_rs(scope: &str) -> u8 {
         "system_or_external" => 0,
         "gemini_config" => 1,
         "workspace_or_other" => 2,
-        "lakshmi_state" | "whitemagic_state" | "antigravity_artifacts" => 3,
+        "lakshmi_state" | "whitemagic_state" | "antigravity_artifacts" | "user_docs"
+        | "local_bin" => 3,
         "mcp_tool" | "control_plane" => 4,
         "repo_workspace" | "shared_workspace" | "shared_drafts" | "shared_board"
         | "agy_scratch" | "tmp_scratch" => 5,
@@ -2055,6 +2058,24 @@ fn strictest_scope_root_rs(paths: &[String], cwd: &str, tool_name: &str) -> (&'s
         }
     }
     (best_scope, best_path)
+}
+
+fn is_safe_plugin_doc_rs(p_norm: &str) -> bool {
+    if !p_norm.contains(".gemini/config/plugins/") {
+        return false;
+    }
+    let low = p_norm.to_ascii_lowercase();
+    if low.contains("/hooks/")
+        || low.ends_with("/hooks.json")
+        || low.ends_with("/settings.json")
+        || low.ends_with("/mcp_config.json")
+    {
+        return false;
+    }
+    p_norm.contains("/skills/")
+        || p_norm.contains("/rules/")
+        || p_norm.ends_with("/.claude-plugin/plugin.json")
+        || p_norm.ends_with("/plugin.json")
 }
 
 fn classify_scope_root_rs(target_path: &str, cwd: &str, tool_name: &str) -> &'static str {
@@ -2095,6 +2116,8 @@ fn classify_scope_root_rs(target_path: &str, cwd: &str, tool_name: &str) -> &'st
         if p_norm.contains(".gemini/antigravity/mcp/")
             || p_norm.contains(".gemini/antigravity/brain/")
             || p_norm.contains(".gemini/antigravity/builtin/skills/")
+            || p_norm.contains(".gemini/config/skills/")
+            || is_safe_plugin_doc_rs(&p_norm)
         {
             return "antigravity_artifacts";
         }
@@ -2103,6 +2126,15 @@ fn classify_scope_root_rs(target_path: &str, cwd: &str, tool_name: &str) -> &'st
         }
         if p_norm.contains("/repos/") || p_norm.contains("Desktop/front burner/repos") {
             return "repo_workspace";
+        }
+        if p_norm.contains("Desktop/docs/")
+            || p_norm.contains("Desktop/WhiteMagic")
+            || p_norm.contains("Desktop/front burner/")
+        {
+            return "user_docs";
+        }
+        if p_norm.contains("/.local/bin/") {
+            return "local_bin";
         }
         if p_norm.starts_with("/tmp") || p_norm.starts_with("/var/tmp") {
             return "tmp_scratch";
@@ -3342,5 +3374,76 @@ mod wedge_a_v23_tests {
         assert_eq!(sk1.flag_shape, "-k -q");
         assert_eq!(sk2.flag_shape, "-k -q");
         assert_eq!(sk1.pattern_hash, sk2.pattern_hash);
+    }
+
+    #[test]
+    fn test_v27_scope_precision_and_read_only_classes() {
+        for p in [
+            "~/.gemini/config/skills/sangha-whiteboard/SKILL.md",
+            "/home/lucas/.gemini/config/plugins/whitemagic-agy-kit/skills/wm-fast/SKILL.md",
+            "/home/lucas/.gemini/config/plugins/whitemagic-agy-kit/rules/AGENTS.md",
+            "~/.gemini/config/plugins/whitemagic-agy-kit/.claude-plugin/plugin.json",
+            "~/.gemini/config/plugins/whitemagic-agy-kit/plugin.json",
+        ] {
+            assert_eq!(classify_scope_root_rs(p, "/tmp", "read_file"), "antigravity_artifacts", "p={}", p);
+        }
+
+        for sc in ["antigravity_artifacts", "user_docs", "local_bin"] {
+            assert_eq!(scope_risk_rank_rs(sc), 3, "rank {}", sc);
+            assert!(is_scope_promotable_rs(sc, false), "read {}", sc);
+            assert!(!is_scope_promotable_rs(sc, true), "write {}", sc);
+        }
+
+        for (p, exp) in [
+            ("/home/lucas/Desktop/docs/architecture.md", "user_docs"),
+            ("~/Desktop/WhiteMagic/notes.md", "user_docs"),
+            ("/home/lucas/Desktop/front burner/notes/roadmap.md", "user_docs"),
+            ("/home/lucas/Desktop/front burner/repos/whitemagic-agy-kit/README.md", "repo_workspace"),
+            ("~/Desktop/front burner/repos/wm/src/lib.rs", "repo_workspace"),
+            ("~/.local/bin/wm-sangha-dispatch", "local_bin"),
+            ("/home/lucas/.local/bin/wm-waterfall", "local_bin"),
+            ("~/.gemini/config/settings.json", "gemini_config"),
+            ("~/.gemini/config/rules.md", "gemini_config"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/hooks/hooks.json", "gemini_config"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/hooks/pre_tool_guard.py", "gemini_config"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/skills/demo/hooks/evil.py", "gemini_config"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/skills/demo/settings.json", "gemini_config"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/rules/mcp_config.json", "gemini_config"),
+            ("~/.gemini/antigravity/mcp_config.json", "gemini_config"),
+            ("~/.gemini/settings.json", "gemini_config"),
+            ("~/.gemini/config/skills/demo/oauth_token.json", "system_or_external"),
+            ("~/.gemini/config/plugins/wm/skills/demo/.env", "system_or_external"),
+            ("~/Desktop/docs/credentials.json", "system_or_external"),
+            ("~/Desktop/WhiteMagic/server.key", "system_or_external"),
+            ("~/Desktop/front burner/secrets/token.json", "system_or_external"),
+            ("~/.local/bin/.env.local", "system_or_external"),
+            ("~/.local/bin/id_rsa", "system_or_external"),
+        ] {
+            assert_eq!(classify_scope_root_rs(p, "/tmp", "read_file"), exp, "p={}", p);
+        }
+
+        assert!(is_scope_promotable_rs("repo_workspace", true));
+
+        let (sc1, _) = strictest_scope_root_rs(
+            &["/repos/a/f.py".to_string(), "~/Desktop/docs/a.md".to_string()],
+            "/tmp",
+            "apply_edits",
+        );
+        assert_eq!(sc1, "user_docs");
+        let (sc2, _) = strictest_scope_root_rs(
+            &["~/.local/bin/wm-waterfall".to_string(), "/opt/other/x.txt".to_string()],
+            "/tmp",
+            "apply_edits",
+        );
+        assert_eq!(sc2, "workspace_or_other");
+        let (sc3, _) = strictest_scope_root_rs(
+            &[
+                "~/Desktop/docs/a.md".to_string(),
+                "~/.gemini/config/plugins/wm/hooks/hooks.json".to_string(),
+            ],
+            "/tmp",
+            "apply_edits",
+        );
+        assert_eq!(sc3, "gemini_config");
     }
 }

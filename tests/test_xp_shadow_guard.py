@@ -409,6 +409,92 @@ class XpShadowGuardTests(unittest.TestCase):
                 self.assertEqual(rec["scope_root_class"], exp_scope, f"rs scope mismatch for {tname}: {rec}")
                 self.assertEqual(rec["lane"], exp_lane, f"rs lane mismatch for {tname}: {rec}")
 
+    def test_v27_rust_scope_precision_parity(self) -> None:
+        rs_bin = KIT / "tools" / "wm-squeeze" / "target" / "release" / "wm-squeeze"
+        if not rs_bin.is_file():
+            self.skipTest("wm-squeeze release binary not built yet")
+        with tempfile.TemporaryDirectory(prefix="xp-v27-rs-") as td:
+            tdir = Path(td)
+            shadow_log = tdir / "xp_shadow_observations.jsonl"
+            env = dict(os.environ)
+            env["WM_TEST_MODE"] = "1"
+            env["WM_LAKSHMI_DIR"] = str(tdir)
+            env["WM_XP_SHADOW_LOG"] = str(shadow_log)
+            env["WM_TRICAMERAL_AMBIENT_OFF"] = "1"
+            env["WM_SECRET_PREFLIGHT_OFF"] = "1"
+            env["WM_CITADEL_IOC_OFF"] = "1"
+            env["WM_AGENT_ID"] = "hydrogen-builder"
+
+            import sys as _sys
+            hook_dir_s = str(KIT / "plugin" / "hooks")
+            added_path = hook_dir_s not in _sys.path
+            if added_path:
+                _sys.path.insert(0, hook_dir_s)
+            try:
+                import lane_promoter as lp
+                lp.ensure_ledger_schema(tdir)
+                conn = lp._connect_rw(tdir / "pattern_ledger.db")
+                cases = [
+                    ("read_file", {"Path": "~/.gemini/config/skills/sangha-whiteboard/SKILL.md"}, {"cwd": "/tmp"}, [], "antigravity_artifacts", "green"),
+                    ("read_file", {"Path": "~/.gemini/config/plugins/whitemagic-agy-kit/skills/wm-fast/SKILL.md"}, {"cwd": "/tmp"}, [], "antigravity_artifacts", "green"),
+                    ("read_file", {"Path": "~/.gemini/config/plugins/whitemagic-agy-kit/rules/AGENTS.md"}, {"cwd": "/tmp"}, [], "antigravity_artifacts", "green"),
+                    ("read_file", {"Path": "~/.gemini/config/plugins/whitemagic-agy-kit/.claude-plugin/plugin.json"}, {"cwd": "/tmp"}, [], "antigravity_artifacts", "green"),
+                    ("write_file", {"Path": "~/.gemini/config/plugins/whitemagic-agy-kit/skills/wm-fast/SKILL.md", "Content": "x"}, {"cwd": "/tmp"}, [], "antigravity_artifacts", "amber"),
+                    ("read_file", {"Path": "~/.gemini/config/plugins/whitemagic-agy-kit/hooks/hooks.json"}, {"cwd": "/tmp"}, [], "gemini_config", "amber"),
+                    ("read_file", {"Path": "~/.gemini/config/settings.json"}, {"cwd": "/tmp"}, [], "gemini_config", "amber"),
+                    ("read_file", {"Path": "~/.gemini/config/rules.md"}, {"cwd": "/tmp"}, [], "gemini_config", "amber"),
+                    ("read_file", {"Path": "~/.gemini/antigravity/mcp_config.json"}, {"cwd": "/tmp"}, [], "gemini_config", "amber"),
+                    ("read_file", {"Path": "~/Desktop/docs/architecture.md"}, {"cwd": "/tmp"}, [], "user_docs", "green"),
+                    ("write_file", {"Path": "~/Desktop/docs/architecture.md", "Content": "x"}, {"cwd": "/tmp"}, [], "user_docs", "amber"),
+                    ("read_file", {"Path": "~/Desktop/WhiteMagic/notes.md"}, {"cwd": "/tmp"}, [], "user_docs", "green"),
+                    ("read_file", {"Path": "~/Desktop/front burner/notes/plan.md"}, {"cwd": "/tmp"}, [], "user_docs", "green"),
+                    ("read_file", {"Path": "~/Desktop/front burner/repos/whitemagic-agy-kit/README.md"}, {"cwd": "/tmp"}, [], "repo_workspace", "green"),
+                    ("write_file", {"Path": "~/Desktop/front burner/repos/whitemagic-agy-kit/README.md", "Content": "x"}, {"cwd": "/tmp"}, [], "repo_workspace", "green"),
+                    ("read_file", {"Path": "~/.local/bin/wm-sangha-dispatch"}, {"cwd": "/tmp"}, [], "local_bin", "green"),
+                    ("write_file", {"Path": "~/.local/bin/wm-waterfall", "Content": "x"}, {"cwd": "/tmp"}, [], "local_bin", "amber"),
+                    ("read_file", {"Path": "~/Desktop/docs/credentials.json"}, {"cwd": "/tmp"}, [], "system_or_external", "amber"),
+                    ("read_file", {"Path": "~/.local/bin/.env.local"}, {"cwd": "/tmp"}, [], "system_or_external", "amber"),
+                    ("read_file", {"Path": "~/.gemini/config/skills/demo/oauth_token.json"}, {"cwd": "/tmp"}, [], "system_or_external", "amber"),
+                ]
+                with conn:
+                    for tname, args, pay, cmds, exp_scope, _ in cases:
+                        sk = lp.canonical_skeleton(tname, args, pay, cmds)
+                        self.assertEqual(sk["scope_root_class"], exp_scope, f"py mismatch for {tname} {args}: {sk}")
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO patterns (
+                                agent_id, pattern_hash, tool_name, exec_basename,
+                                flag_shape, scope_root_class, mutates_disk, touches_network,
+                                payload_bucket, non_promotable, alpha, beta, n_clean, d_sessions,
+                                last_session_id, updated_at
+                            ) VALUES ('hydrogen-builder', ?, ?, ?, ?, ?, ?, 0, ?, 0, 25.0, 1.0, 20, 5, 's1', '2026-01-01')
+                            """,
+                            (sk["pattern_hash"], sk["tool_name"], sk["exec_basename"], sk["flag_shape"], sk["scope_root_class"], int(sk["mutates_disk"]), sk["payload_bucket"]),
+                        )
+                conn.close()
+                lp.refresh_pattern_priors_cache(tdir / "pattern_ledger.db", tdir)
+            finally:
+                if added_path and hook_dir_s in _sys.path:
+                    _sys.path.remove(hook_dir_s)
+
+            for tname, args, pay, _, _, _ in cases:
+                payload = {"conversationId": "v27-rs-1", "cwd": pay.get("cwd", ""), "toolCall": {"name": tname, "args": args}}
+                p = subprocess.run(
+                    [str(rs_bin), "--pre-tool", "--py", str(KIT / "plugin" / "hooks" / "pre_tool_guard.py")],
+                    input=json.dumps(payload),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(p.returncode, 0, p.stderr)
+
+            obs = [json.loads(line) for line in shadow_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(obs), len(cases), obs)
+            for rec, (tname, args, _, _, exp_scope, exp_lane) in zip(obs, cases):
+                self.assertEqual(rec["scope_root_class"], exp_scope, f"rs scope mismatch for {tname} {args}: {rec}")
+                self.assertEqual(rec["lane"], exp_lane, f"rs lane mismatch for {tname} {args}: {rec}")
+
     def test_post_tool_sim_xp_only_promotes_mcp_and_tmp_scratch_to_green(self) -> None:
         ptg = _load_guard()
         post_hook = KIT / "plugin" / "hooks" / "post_tool_sim.py"
