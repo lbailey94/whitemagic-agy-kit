@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 MCP_DIR = Path(__file__).resolve().parent.parent
@@ -96,7 +97,7 @@ class InteractiveLoomCardTests(unittest.TestCase):
 
     def test_loom_action_validation_and_no_shell_injection(self) -> None:
         # Reject non-allowlisted actions
-        for bad_action in ("archive", "delete", "rm", "promote;id", ""):
+        for bad_action in ("delete", "rm", "promote;id", ""):
             res = engine.loom_action("loom-20261208-adc272", bad_action, open_loops_path=self.loops_md)
             self.assertFalse(res["ok"])
             self.assertEqual(res["code"], "ERR_INVALID_LOOM_ACTION")
@@ -150,6 +151,7 @@ class InteractiveLoomCardTests(unittest.TestCase):
             ("promote", {}, ["promote", "loom-20261208-adc272"]),
             ("snooze", {"days": 5}, ["snooze", "loom-20261208-adc272", "5"]),
             ("resolve", {"ref": "sim:sim-123"}, ["resolve", "loom-20261208-adc272", "sim:sim-123"]),
+            ("archive", {}, ["archive", "loom-20261208-adc272"]),
         ):
             res = engine.loom_action(
                 "loom-20261208-adc272",
@@ -201,8 +203,10 @@ class InteractiveLoomCardTests(unittest.TestCase):
         self.assertEqual(tools["wm_xp_loom_action"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(
             tools["wm_xp_loom_action"]["inputSchema"]["properties"]["action"]["enum"],
-            ["promote", "snooze", "resolve"],
+            ["promote", "snooze", "resolve", "archive"],
         )
+        self.assertIn("include_all", tools["wm_xp_get_loom"]["inputSchema"]["properties"])
+        self.assertIn("include_stars", tools["wm_xp_get_loom"]["inputSchema"]["properties"])
 
         old_loops_env = os.environ.get("WM_OPEN_LOOPS_PATH")
         try:
@@ -264,6 +268,265 @@ class InteractiveLoomCardTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_epistemic_stamps_red_hold_and_echo_270d(self) -> None:
+        md = self.tmp_dir / "LOOPS_STAMPS.md"
+        md.write_text(
+            "# Open Loops\n"
+            "> **Pulse:** `4` open · Updated `2026-12-29T10:00:00Z`\n\n"
+            "## 1. Stalled >48h\n"
+            "- **`loom-20261229-red001`** (0.91, `strategy`, 2h) **Grant Send RED_LANE=HOLD** — External submission blocked. [grant.md](file:///tmp/grant.md)\n"
+            "## 2. Open Conclusions\n"
+            "- **`loom-20261229-con001`** (0.75, `whitemagic-gen3`, 1h) **Linked Conclusion** — Needs inspection. [rfc.md](file:///tmp/rfc.md)\n"
+            "## 3. Forgotten Diamonds\n"
+            "- **`loom-echo-20260401-abc`** (0.68, `lateral-lore`, 3d) **Recall Bridge** — Matches h3/m6 echo thread.\n"
+            "## 4. Lateral\n"
+            "- **`loom-20261201-old001`** (0.62, `ml-ple`, 20d) **Old Linked** — Stale primary artifact. [old.md](file:///tmp/old.md)\n",
+            encoding="utf-8",
+        )
+        parsed = engine.read_open_loops(
+            md,
+            aci_path=self.tmp_dir / "missing_aci.json",
+            now=datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc),
+        )
+        by_id = {it["id"]: it for it in parsed["items"]}
+
+        # RED_HOLD overrides primary stamp and exposes tooltip formula
+        red = by_id["loom-20261229-red001"]
+        self.assertTrue(red["red_hold"])
+        self.assertEqual(red["stamp"], "RED_HOLD")
+        self.assertIn("RED_HOLD", red["stamps"])
+        self.assertIn("LOCKED", red["stamps"])
+        self.assertEqual(red["stamp_schema"], "wm-epistemic/1.0")
+        self.assertIn("RED_LANE=HOLD", red["stamp_tooltip"])
+        self.assertEqual(red["formula"], red["stamp_tooltip"])
+
+        # Linked conclusion keeps backwards-compatible primary LOCKED + adds SENSITIVE in stamps
+        con = by_id["loom-20261229-con001"]
+        self.assertEqual(con["stamp"], "LOCKED")
+        self.assertIn("LOCKED", con["stamps"])
+        self.assertIn("SENSITIVE", con["stamps"])
+        self.assertIn("ring=conclusions", con["stamp_tooltip"])
+
+        # ECHO_270D unlinked item
+        echo = by_id["loom-echo-20260401-abc"]
+        self.assertTrue(echo["echo_270d"])
+        self.assertEqual(echo["stamp"], "SENSITIVE")
+        self.assertIn("ECHO_270D", echo["stamps"])
+
+        # RAZOR_EDGE (>168h with link)
+        old = by_id["loom-20261201-old001"]
+        self.assertEqual(old["stamp"], "RAZOR_EDGE")
+        self.assertIn("RAZOR_EDGE", old["stamps"])
+        self.assertIn(">168", old["stamp_tooltip"])
+
+        # RED_HOLD blocks promote, resolve, archive; allows snooze
+        for blocked_act in ("promote", "resolve", "archive"):
+            res = engine.loom_action(
+                "loom-20261229-red001",
+                blocked_act,
+                dry_run=True,
+                open_loops_path=md,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "ERR_RED_HOLD_BLOCKED")
+        snooze_ok = engine.loom_action(
+            "loom-20261229-red001",
+            "snooze",
+            days=3,
+            dry_run=True,
+            open_loops_path=md,
+        )
+        self.assertTrue(snooze_ok["ok"])
+        self.assertTrue(snooze_ok["dry_run"])
+
+        # Archive dry_run works cleanly on non-RED_HOLD item
+        arch_dry = engine.loom_action(
+            "loom-20261201-old001",
+            "archive",
+            dry_run=True,
+            open_loops_path=md,
+        )
+        self.assertTrue(arch_dry["ok"])
+        self.assertEqual(arch_dry["cmd"][-2:], ["archive", "loom-20261201-old001"])
+
+    def test_aci_state_and_stale_threshold(self) -> None:
+        aci_file = self.tmp_dir / "aci_state.json"
+        aci_file.write_text(
+            json.dumps({
+                "schema": "wm.loom.aci.v1",
+                "alpha_t": 0.065,
+                "last_eff_k": 7,
+                "last_threshold": 0.862,
+                "updates": 3,
+                "updated_at": "2026-12-29T15:21:17Z",
+            }),
+            encoding="utf-8",
+        )
+        # Fresh (<= 36h)
+        fresh = engine.read_open_loops(
+            self.loops_md,
+            aci_path=aci_file,
+            now=datetime(2026, 12, 29, 10, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(fresh["aci"]["status"], "ok")
+        self.assertAlmostEqual(fresh["aci"]["alpha_t"], 0.065)
+        self.assertEqual(fresh["aci"]["eff_k"], 7)
+        self.assertAlmostEqual(fresh["aci"]["last_threshold"], 0.862)
+        self.assertEqual(fresh["aci"]["updates"], 3)
+        self.assertEqual(fresh["aci"]["pill"], "α=0.065 k=7 τ=0.862")
+        self.assertFalse(fresh["stale"])
+        self.assertLessEqual(fresh["age_h"], 36.0)
+
+        # Stale (> 36h)
+        stale = engine.read_open_loops(
+            self.loops_md,
+            aci_path=aci_file,
+            now=datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertTrue(stale["stale"])
+        self.assertGreater(stale["age_h"], 36.0)
+
+        # Missing aci_state.json -> uninit
+        missing_aci = engine.read_open_loops(
+            self.loops_md,
+            aci_path=self.tmp_dir / "no_aci.json",
+            now=datetime(2026, 12, 29, 10, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(missing_aci["aci"]["status"], "uninit")
+
+        # Corrupt aci_state.json -> uninit (never raises)
+        corrupt_aci = self.tmp_dir / "corrupt_aci.json"
+        corrupt_aci.write_text("{not valid json", encoding="utf-8")
+        bad_aci = engine.read_open_loops(
+            self.loops_md,
+            aci_path=corrupt_aci,
+            now=datetime(2026, 12, 29, 10, 0, 0, tzinfo=timezone.utc),
+        )
+        self.assertEqual(bad_aci["aci"]["status"], "uninit")
+
+    def test_include_all_overflow_and_error_handling(self) -> None:
+        # Default include_all=False does not call runner
+        called = {"n": 0}
+
+        def _should_not_run(_cmd: list[str]) -> tuple[int, str, str]:
+            called["n"] += 1
+            return 0, "[]", ""
+
+        base = engine.read_open_loops(self.loops_md, runner=_should_not_run)
+        self.assertEqual(called["n"], 0)
+        self.assertFalse(base["include_all"])
+        self.assertEqual(base["overflow_items"], [])
+        self.assertEqual(base["all_count"], 4)
+
+        # include_all=True merges & deduplicates overflow items with stamps
+        payload = [
+            {"thread_id": "loom-20261208-adc272", "title": "Duplicate", "score": 0.89},
+            {
+                "thread_id": "loom-echo-20261229-xyz",
+                "title": "Echo Overflow",
+                "summary": "RED_LANE=HOLD draft awaiting signoff",
+                "bucket": "stalled_hook",
+                "galaxy": "strategy",
+                "score": 0.77,
+                "last_touched": "2026-12-29T08:00:00Z",
+                "sources": [{"kind": "draft", "ref": "file:///tmp/echo.md"}],
+            },
+        ]
+        seen_cmds: list[list[str]] = []
+
+        def _fake_list(cmd: list[str]) -> tuple[int, str, str]:
+            seen_cmds.append(cmd)
+            return 0, json.dumps(payload), ""
+
+        full = engine.read_open_loops(
+            self.loops_md,
+            include_all=True,
+            now=datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc),
+            runner=_fake_list,
+        )
+        self.assertTrue(full["include_all"])
+        self.assertEqual(seen_cmds[0][-3:], ["list", "--all", "--json"])
+        self.assertEqual(len(full["overflow_items"]), 1)
+        self.assertEqual(full["all_count"], 5)
+        ov = full["overflow_items"][0]
+        self.assertTrue(ov["overflow"])
+        self.assertTrue(ov["red_hold"])
+        self.assertTrue(ov["echo_270d"])
+        self.assertIn("RED_HOLD", ov["stamps"])
+        self.assertIn("ECHO_270D", ov["stamps"])
+
+        # CLI failure degrades gracefully
+        err = engine.read_open_loops(
+            self.loops_md,
+            include_all=True,
+            runner=lambda _c: (1, "", "boom"),
+        )
+        self.assertEqual(err["overflow_items"], [])
+        self.assertIn("ERR_WM_LOOM_FAILED", err["overflow_error"])
+
+        # Malformed JSON degrades gracefully
+        bad_json = engine.read_open_loops(
+            self.loops_md,
+            include_all=True,
+            runner=lambda _c: (0, "{bad", ""),
+        )
+        self.assertEqual(bad_json["overflow_items"], [])
+        self.assertIn("ERR_WM_LOOM_JSON", bad_json["overflow_error"])
+
+    def test_include_stars_privacy_and_degradation(self) -> None:
+        galaxy = self.tmp_dir / "galaxy_6d.json"
+        points = [
+            {
+                "id": i,
+                "x": float(i),
+                "y": float(i * 2),
+                "z": 10.0,
+                "tau": 1.2,
+                "sigma": 0.8,
+                "omega": 5,
+                "constellation": i % 6,
+                "sutra_glyph": "secret-glyph",
+                "preview": "TOP_SECRET_MEMORY_TEXT",
+                "source": "/home/lucas/private/note.md",
+            }
+            for i in range(400)
+        ]
+        galaxy.write_text(json.dumps(points), encoding="utf-8")
+
+        # Default off -> empty
+        off = engine.read_open_loops(self.loops_md, galaxy_path=galaxy)
+        self.assertFalse(off["include_stars"])
+        self.assertEqual(off["stars"], [])
+
+        # Opt-in -> capped at 250 normalized numeric 4-tuples, ZERO private strings
+        on = engine.read_open_loops(self.loops_md, galaxy_path=galaxy, include_stars=True)
+        self.assertTrue(on["include_stars"])
+        stars = on["stars"]
+        self.assertEqual(len(stars), 250)
+        raw_dump = json.dumps(stars)
+        self.assertNotIn("TOP_SECRET_MEMORY_TEXT", raw_dump)
+        self.assertNotIn("secret-glyph", raw_dump)
+        self.assertNotIn("private/note.md", raw_dump)
+        for pt in stars:
+            self.assertEqual(len(pt), 4)
+            nx, ny, c, s = pt
+            self.assertIsInstance(nx, float)
+            self.assertIsInstance(ny, float)
+            self.assertIsInstance(c, int)
+            self.assertIsInstance(s, float)
+            self.assertTrue(0.0 <= nx <= 1.0)
+            self.assertTrue(0.0 <= ny <= 1.0)
+
+        # Missing & corrupt degrade cleanly to []
+        missing = engine.read_open_loops(
+            self.loops_md, galaxy_path=self.tmp_dir / "missing_galaxy.json", include_stars=True
+        )
+        self.assertEqual(missing["stars"], [])
+        corrupt = self.tmp_dir / "corrupt_galaxy.json"
+        corrupt.write_text("not json", encoding="utf-8")
+        bad = engine.read_open_loops(self.loops_md, galaxy_path=corrupt, include_stars=True)
+        self.assertEqual(bad["stars"], [])
 
 
 if __name__ == "__main__":

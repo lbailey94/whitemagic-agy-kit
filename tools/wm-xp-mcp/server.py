@@ -124,10 +124,13 @@ def tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "wm_xp_get_loom",
             "title": "Get OPEN_LOOPS Loom Constellation",
-            "description": "App-only tool returning parsed OPEN_LOOPS.md constellation items and ring counts.",
+            "description": "App-only tool returning parsed OPEN_LOOPS.md constellation items, ACI state, epistemic stamps, and opt-in overflow/starfield.",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "include_all": {"type": "boolean"},
+                    "include_stars": {"type": "boolean"},
+                },
                 "additionalProperties": False,
             },
             "_meta": {"ui": {"visibility": ["app"]}},
@@ -135,12 +138,12 @@ def tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "wm_xp_loom_action",
             "title": "Execute OPEN_LOOPS Loom Action",
-            "description": "App-only tool executing validated promote, snooze, or resolve via wm-loom.",
+            "description": "App-only tool executing validated promote, snooze, resolve, or archive via wm-loom.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "thread_id": {"type": "string"},
-                    "action": {"type": "string", "enum": ["promote", "snooze", "resolve"]},
+                    "action": {"type": "string", "enum": ["promote", "snooze", "resolve", "archive"]},
                     "days": {"type": "integer", "minimum": 1, "maximum": 365},
                     "ref": {"type": "string"},
                     "dry_run": {"type": "boolean"},
@@ -193,7 +196,10 @@ def handle_tool_call(name: str, args: dict[str, Any], lakshmi_dir: Path | None =
         }
 
     if name == "wm_xp_get_loom":
-        loom = engine.read_open_loops()
+        loom = engine.read_open_loops(
+            include_all=bool(args.get("include_all", False)),
+            include_stars=bool(args.get("include_stars", False)),
+        )
         return {
             "content": [{"type": "text", "text": json.dumps(loom)}],
             "structuredContent": loom,
