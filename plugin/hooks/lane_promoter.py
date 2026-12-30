@@ -1294,14 +1294,45 @@ def _extract_hosts_from_text(text: str) -> list[str]:
     return hosts
 
 
+def _load_autonomy_v3():
+    try:
+        import autonomy_v3  # type: ignore[import-not-found]
+        return autonomy_v3
+    except ImportError:
+        import importlib.util
+        mod_path = Path(__file__).resolve().with_name("autonomy_v3.py")
+        spec = importlib.util.spec_from_file_location("autonomy_v3", str(mod_path))
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def _resolve_policy_version(
+    policy_version: str | None = None,
+    payload: Mapping[str, Any] | None = None,
+) -> str:
+    raw = policy_version
+    if raw is None and payload is not None:
+        raw = payload.get("policy_version")  # type: ignore[assignment]
+    if raw is None:
+        raw = os.environ.get("WM_AUTONOMY_POLICY_VERSION", "v2.1")
+    norm = str(raw or "v2.1").strip().lower()
+    return "v3" if norm in ("v3", "3", "3.0", "v3.0") else "v2.1"
+
+
 def classify_red_boundary(
     tool_name: str,
     args: Mapping[str, Any],
     payload: Mapping[str, Any],
     cmds: list[str],
     skel: Mapping[str, Any],
+    *,
+    policy_version: str | None = None,
 ) -> tuple[bool, list[str], str]:
     """Return (is_red, reason_codes, operation_key). Never bypassable by familiarity."""
+    p_ver = _resolve_policy_version(policy_version, payload)
+    v3_mod = _load_autonomy_v3() if p_ver == "v3" else None
     reasons: list[str] = []
     op_key = f"{tool_name}:{skel.get('exec_basename') or skel.get('flag_shape') or 'call'}"
 
@@ -1315,7 +1346,7 @@ def classify_red_boundary(
     # 1. Guard / Hook / Systemd / Confinement tampering (paths or snippets or cmds)
     tamper_re = _rx(
         "tamper_path",
-        r"(?:\.ssh/|id_ed25519|id_rsa|id_ecdsa|\.aws/credentials|/etc/shadow|/etc/sudoers|pre_tool_guard\.py|lane_promoter\.py|post_tool_sim\.py|hooks\.json|systemd/.*\.service|landlock|seccomp)",
+        r"(?:\.ssh/|id_ed25519|id_rsa|id_ecdsa|\.aws/credentials|/etc/shadow|/etc/sudoers|(?<![A-Za-z0-9_])(?:pre_tool_guard|lane_promoter|post_tool_sim)\.py|hooks\.json|systemd/.*\.service|landlock|seccomp)",
         re.IGNORECASE,
     )
     tamper_content_re = _rx(
@@ -1420,12 +1451,26 @@ def classify_red_boundary(
     for cmd in cmds:
         cmd_up = cmd.upper()
         for m in push_re.finditer(cmd):
-            if "--dry-run" not in (m.group(1) or "").split():
-                if red_lane_hold or no_push_lock or "RED_LANE=HOLD" in cmd_up or "NO_PUSH=1" in cmd_up:
+            push_tail = m.group(1) or ""
+            if "--dry-run" not in push_tail.split():
+                if v3_mod is not None and v3_mod.is_force_or_delete_push(push_tail, cmd):
+                    reasons.append("red:force_push")
+                    op_key = "git:push:force"
+                elif v3_mod is not None and v3_mod.is_v3_verified_ff_push(
+                    push_tail,
+                    cmd,
+                    args,
+                    payload,
+                    red_lane_hold=red_lane_hold,
+                    no_push_lock=no_push_lock,
+                ):
+                    continue
+                elif red_lane_hold or no_push_lock or "RED_LANE=HOLD" in cmd_up or "NO_PUSH=1" in cmd_up:
                     reasons.append("red:red_lane_push")
+                    op_key = "git:push"
                 else:
                     reasons.append("red:git_push")
-                op_key = "git:push"
+                    op_key = "git:push"
         for m_cenv in cmd_env_re.finditer(cmd):
             suf = (m_cenv.group(1) or "").lower()
             if suf not in SAFE_ENV_SUFFIXES:
@@ -1445,8 +1490,11 @@ def classify_red_boundary(
             reasons.append("red:financial_or_comms")
             op_key = "x402:pay" if "x402" in cmd.lower() or "pay" in cmd.lower() else "comms:external"
         if prod_deploy_re.search(cmd):
-            reasons.append("red:prod_deploy")
-            op_key = "deploy:prod"
+            if v3_mod is not None and v3_mod.is_v3_reversible_deploy(payload, args):
+                pass
+            else:
+                reasons.append("red:prod_deploy")
+                op_key = "deploy:prod"
         if paid_gpu_re.search(cmd):
             reasons.append("red:paid_gpu_or_cu")
             op_key = "spend:gpu"
@@ -1527,6 +1575,15 @@ def classify_red_boundary(
             if h not in allow_hosts:
                 reasons.append(f"red:unallowlisted_egress:{h}")
                 op_key = f"egress:{h}"
+
+    if v3_mod is not None:
+        v3_reasons, v3_op_key = v3_mod.classify_v3_red_extensions(
+            tool_name, args, payload, cmds, skel, paths, _extract_hosts_from_text
+        )
+        if v3_reasons:
+            reasons.extend(v3_reasons)
+            if v3_op_key:
+                op_key = v3_op_key
 
     # Deduplicate preserving order
     uniq_reasons = list(dict.fromkeys(reasons))
@@ -2012,9 +2069,11 @@ def evaluate_tool_call(
     mandala_pass: Mapping[str, Any] | None = None,
     consume_pass: bool = False,
     queue_amber: bool = False,
+    policy_version: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate a tool call into GREEN / AMBER / RED with <3ms p95 fast-path."""
     payload = payload or {}
+    p_ver = _resolve_policy_version(policy_version, payload)
     cmds = extract_commands(args) if cmds is None else cmds
     skel = canonical_skeleton(tool_name, args, payload, cmds)
     agent_id = str(payload.get("agentId") or os.environ.get("WM_AGENT_ID") or "hydrogen-builder")
@@ -2026,7 +2085,9 @@ def evaluate_tool_call(
     taint_epoch = int(snap.get("taint_wall_epoch") or 1)
 
     # 1. RED Lane Check (never bypassable by familiarity or --dangerously-skip-permissions)
-    is_red, red_reasons, op_key = classify_red_boundary(tool_name, args, payload, cmds, skel)
+    is_red, red_reasons, op_key = classify_red_boundary(
+        tool_name, args, payload, cmds, skel, policy_version=p_ver
+    )
     if is_red:
         pass_obj = mandala_pass or payload.get("mandalaPass")
         if pass_obj and isinstance(pass_obj, Mapping):
@@ -2035,6 +2096,8 @@ def evaluate_tool_call(
                 return {
                     "lane": "red",
                     "decision": "deny",
+                    "policy_version": p_ver,
+                    "reversibility_class": "irreversible_or_paid",
                     "reasons": red_reasons,
                     "pattern_hash": skel["pattern_hash"],
                     "catuskoti": "K2",
@@ -2058,6 +2121,8 @@ def evaluate_tool_call(
                 return {
                     "lane": "red",
                     "decision": "allow",
+                    "policy_version": p_ver,
+                    "reversibility_class": "irreversible_or_paid",
                     "reasons": red_reasons + ["mandala_pass:verified"],
                     "pattern_hash": skel["pattern_hash"],
                     "catuskoti": "K1",
@@ -2071,6 +2136,8 @@ def evaluate_tool_call(
             return {
                 "lane": "red",
                 "decision": "deny",
+                "policy_version": p_ver,
+                "reversibility_class": "irreversible_or_paid",
                 "reasons": red_reasons + [str(v_res.get("error") or "ERR_MANDALA_REJECTED")],
                 "pattern_hash": skel["pattern_hash"],
                 "catuskoti": "K2",
@@ -2084,6 +2151,8 @@ def evaluate_tool_call(
         return {
             "lane": "red",
             "decision": "deny" if "red:red_lane_push" in red_reasons else "force_ask",
+            "policy_version": p_ver,
+            "reversibility_class": "irreversible_or_paid",
             "reasons": red_reasons + ["mandala_pass_required"],
             "pattern_hash": skel["pattern_hash"],
             "catuskoti": "K2",
@@ -2135,7 +2204,111 @@ def evaluate_tool_call(
         posture=posture,
     )
 
-    # 3. GREEN Gate Checks
+    # 3. GREEN Gate Checks (v3 Reversibility-First vs v2.1 Wedge A surprise-gated)
+    if p_ver == "v3":
+        v3_mod = _load_autonomy_v3()
+        red_lane_hold = os.environ.get("RED_LANE", "").strip().upper() == "HOLD"
+        no_push_lock = os.environ.get("NO_PUSH", "").strip() == "1"
+        lane_v3, rev_class, v3_reasons, rollback_req, rollback_hint = v3_mod.classify_reversibility_v3(
+            tool_name,
+            args,
+            payload,
+            cmds,
+            skel,
+            is_scope_promotable_fn=is_scope_promotable,
+            red_lane_hold=red_lane_hold,
+            no_push_lock=no_push_lock,
+        )
+        amber_reasons = [] if lane_v3 == "green" else list(v3_reasons)
+        if posture == "on_clock" and tainted:
+            amber_reasons.append("taint_wall:off_clock_provenance")
+        if recent_faults > 0:
+            amber_reasons.append(f"recent_faults:{recent_faults}")
+        if corner in ("K2", "K3", "K0a", "K0b") or (str(payload.get("catuskoti") or "").strip() == "K4"):
+            amber_reasons.append(f"catuskoti:{corner}:{c_reason}")
+        if regime == "critical" and (skel["mutates_disk"] or skel["touches_network"]):
+            amber_reasons.append("lakshmi_regime:critical")
+        if db_nprom and "non_promotable_sink" not in amber_reasons:
+            amber_reasons.append("non_promotable_sink")
+
+        if not amber_reasons:
+            return {
+                "lane": "green",
+                "decision": "allow",
+                "policy_version": "v3",
+                "reversibility_class": rev_class,
+                "rollback_required": False,
+                "rollback_hint": "",
+                "reasons": v3_reasons,
+                "pattern_hash": skel["pattern_hash"],
+                "catuskoti": "K1" if corner == "K4" else corner,
+                "s_score": s_score,
+                "posture": posture,
+                "n_clean": eff_clean,
+                "d_sessions": eff_sessions,
+                "non_promotable": False,
+                "tainted": False,
+                "preview": skel["preview"],
+            }
+        # AMBER path (checks triage ticket or force_ask below)
+        ticket = snap["triage_tickets"].get(pk)
+        if ticket and (posture != "on_clock" or int(ticket["taint_epoch"]) == taint_epoch):
+            if consume_pass:
+                _consume_triage_ticket(ticket["triage_id"], lakshmi_dir=lakshmi_dir)
+            return {
+                "lane": "amber",
+                "decision": "allow",
+                "policy_version": "v3",
+                "reversibility_class": rev_class,
+                "rollback_required": rollback_req,
+                "rollback_hint": rollback_hint,
+                "reasons": amber_reasons + [f"amber_triage:{ticket['action']}"],
+                "triage_id": ticket["triage_id"],
+                "triage_action": ticket["action"],
+                "pattern_hash": skel["pattern_hash"],
+                "catuskoti": corner,
+                "s_score": s_score,
+                "posture": posture,
+                "n_clean": eff_clean,
+                "d_sessions": eff_sessions,
+                "non_promotable": non_promotable or rollback_req,
+                "tainted": tainted,
+                "preview": skel["preview"],
+            }
+        triage_id = ""
+        if queue_amber:
+            triage_id = enqueue_amber_triage(
+                agent_id=agent_id,
+                session_id=session_id,
+                pattern_hash=skel["pattern_hash"],
+                posture=posture,
+                catuskoti=corner,
+                s_score=s_score,
+                reasons=amber_reasons,
+                preview=skel["preview"],
+                taint_epoch=taint_epoch,
+                lakshmi_dir=lakshmi_dir,
+            )
+        return {
+            "lane": "amber",
+            "decision": "force_ask",
+            "policy_version": "v3",
+            "reversibility_class": rev_class,
+            "rollback_required": rollback_req,
+            "rollback_hint": rollback_hint,
+            "reasons": amber_reasons,
+            "triage_id": triage_id,
+            "pattern_hash": skel["pattern_hash"],
+            "catuskoti": corner,
+            "s_score": s_score,
+            "posture": posture,
+            "n_clean": eff_clean,
+            "d_sessions": eff_sessions,
+            "non_promotable": non_promotable or rollback_req,
+            "tainted": tainted,
+            "preview": skel["preview"],
+        }
+
     req_clean = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
     amber_reasons: list[str] = []
 
@@ -2402,6 +2575,7 @@ def record_verified_outcome(
     checker_id: str,
     posture: str | None = None,
     lakshmi_dir: str | Path | None = None,
+    policy_version: str | None = None,
 ) -> dict[str, Any]:
     """Post-tool Maker != Checker verified outcome recorder.
 
@@ -2412,9 +2586,12 @@ def record_verified_outcome(
     if not maker_id or not checker_id or maker_id.strip() == checker_id.strip():
         return {"accepted": False, "reason": "ERR_MAKER_EQUALS_CHECKER"}
 
+    p_ver = _resolve_policy_version(policy_version, payload)
     cmds = extract_commands(args) if cmds is None else cmds
     skel = canonical_skeleton(tool_name, args, payload, cmds)
-    is_red, red_reasons, _ = classify_red_boundary(tool_name, args, payload, cmds, skel)
+    is_red, red_reasons, _ = classify_red_boundary(
+        tool_name, args, payload, cmds, skel, policy_version=p_ver
+    )
     if is_red:
         return {"accepted": False, "reason": "ERR_RED_PATTERN_NON_PROMOTABLE", "red_reasons": red_reasons}
     if skel["non_promotable"]:
@@ -3612,6 +3789,7 @@ def evaluate_hook_payload(
     cmds: list[str],
     *,
     lakshmi_dir: str | Path | None = None,
+    policy_version: str | None = None,
 ) -> dict[str, Any] | None:
     """Hook adapter for pre_tool_guard.py when WM_LANE_PROMOTER=1.
 
@@ -3627,6 +3805,7 @@ def evaluate_hook_payload(
         mandala_pass=mpass,
         consume_pass=True,
         queue_amber=True,
+        policy_version=policy_version,
     )
     if res["decision"] == "allow":
         return None
@@ -3637,6 +3816,12 @@ def evaluate_hook_payload(
         "decision": res["decision"],
         "reason": f"[Wedge A {lane}] {reasons_str}{triage_hint}.",
     }
+
+
+def run_autonomy_v3_benchmark(lakshmi_dir: str | Path | None = None) -> dict[str, Any]:
+    """Run the Autonomy Policy v3 adversarial RED-boundary benchmark suite."""
+    v3_mod = _load_autonomy_v3()
+    return v3_mod.run_benchmark_v3(evaluate_tool_call, lakshmi_dir=lakshmi_dir)
 
 
 def graduation_report(

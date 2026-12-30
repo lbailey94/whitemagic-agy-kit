@@ -105,8 +105,16 @@ def main(argv: list[str] | None = None) -> int:
     p_eval.add_argument("--path", default="")
     p_eval.add_argument("--session", default="cli-session")
     p_eval.add_argument("--agent", default="hydrogen-builder")
+    p_eval.add_argument("--policy-version", choices=("v2.1", "v3"), default=None)
+    p_eval.add_argument("--v3-allow-verified-ff-push", action="store_true")
+    p_eval.add_argument("--secret-scanned", action="store_true")
+    p_eval.add_argument("--backup-tag", default="")
     p_eval.add_argument("--queue-amber", action="store_true")
     p_eval.add_argument("--json", action="store_true")
+
+    p_bench3 = sub.add_parser("benchmark-v3", help="Run Autonomy Policy v3 adversarial RED-boundary benchmark")
+    p_bench3.add_argument("--out", default="", help="Optional path to write JSON receipt")
+    p_bench3.add_argument("--json", action="store_true")
 
     p_rec = sub.add_parser("reconcile-hashes", help="Migrate legacy pattern_ledger.db hashes into unified canonical hashes")
     p_rec.add_argument("--dry-run", action="store_true")
@@ -222,15 +230,39 @@ def main(argv: list[str] | None = None) -> int:
             t_args["CommandLine"] = args.cmd
         if args.path:
             t_args["Path"] = args.path
+        ev_payload: dict[str, object] = {
+            "conversationId": args.session,
+            "agentId": args.agent,
+            "cwd": os.getcwd(),
+        }
+        if args.v3_allow_verified_ff_push:
+            ev_payload["v3_allow_verified_ff_push"] = True
+        if args.secret_scanned:
+            ev_payload["secret_scanned"] = True
+        if args.backup_tag:
+            ev_payload["backup_tag"] = args.backup_tag
         res = lp.evaluate_tool_call(
             args.tool,
             t_args,
-            {"conversationId": args.session, "agentId": args.agent, "cwd": os.getcwd()},
+            ev_payload,
             queue_amber=args.queue_amber,
             lakshmi_dir=ldir,
+            policy_version=args.policy_version,
         )
         _emit(res, args.json)
         return 0
+
+    if subcmd == "benchmark-v3":
+        import tempfile
+        if ldir:
+            res = lp.run_autonomy_v3_benchmark(lakshmi_dir=ldir)
+        else:
+            with tempfile.TemporaryDirectory(prefix="wm-v3-bench-") as tmp_dir:
+                res = lp.run_autonomy_v3_benchmark(lakshmi_dir=tmp_dir)
+        if args.out:
+            Path(args.out).write_text(json.dumps(res, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _emit(res, args.json or True)
+        return 0 if res.get("passed") else 1
 
     if subcmd == "reconcile-hashes":
         res = lp.reconcile_pattern_hashes(lakshmi_dir=ldir, dry_run=args.dry_run)

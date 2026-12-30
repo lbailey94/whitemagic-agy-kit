@@ -52,6 +52,8 @@ def _mk_env(tmp_path: Path, *, db_path: Path | None = None, wt_root: Path | None
         "WM_GANYING_DISABLE": "1",
         "WM_TMP_WORKTREE_ROOT": str(empty_wt),
         "WM_SANGHA_DB": str(db_path if db_path is not None else (tmp_path / "missing_ide_chat.db")),
+        "WM_SESSION_START_SKIP_CITTA": "1",
+        "WM_MCP_CONFIG_PATH": str(tmp_path / "missing_mcp_config.json"),
     }
     return wf_dir, env
 

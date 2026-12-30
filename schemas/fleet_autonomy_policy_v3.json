@@ -1,0 +1,103 @@
+{
+  "version": "3.0",
+  "profile": "reversibility_first",
+  "backwards_compatible_default": "2.1",
+  "owner": "COORDINATION",
+  "updated_at": "2026-12-30T15:20:00Z",
+  "no_claude_policy": true,
+  "no_grok_policy": true,
+  "no_vertex_policy": true,
+  "zero_ea_policy": true,
+  "policy_locks": {
+    "NO_CLAUDE": 1,
+    "NO_GROK": 1,
+    "NO_VERTEX": 1,
+    "ZERO_EA": 1,
+    "OUTBOUND_COMMS": "HOLD",
+    "ZERO_DATA_LOSS": 1
+  },
+  "v3_operator_gates": {
+    "allow_verified_ff_push_env": "WM_V3_ALLOW_VERIFIED_FF_PUSH",
+    "verified_ff_push_requires": [
+      "operator_flag_enabled",
+      "not_red_lane_hold",
+      "not_no_push_1",
+      "non_force_fast_forward_only",
+      "secret_scanned",
+      "backup_tag",
+      "fresh_verified"
+    ],
+    "reversible_deploy_requires": [
+      "operator_flag_enabled",
+      "rollback_tag",
+      "fresh_verified"
+    ]
+  },
+  "directive_lines": [
+    "[3-Lane Autonomy Policy v3 — Reversibility-First]",
+    "- GREEN (execute-first): local reversible low-blast-radius (branches/commits, $0 evals, fresh-verifier, staged drafts, read-only diagnostics, own-branch CI checks).",
+    "- AMBER (execute -> fresh-verifier -> 1-line rollback + backup tag + wm-deck-append): local main merges, opt-in verified secret-scanned backup-tagged ff-push, reversible tagged deploys, opt-in wiring, SIM/Matrix, lossless hygiene.",
+    "- RED (hard stop — never bypassable): outbound sends/emails/DMs/PR-or-issue comments/forms/grants, force-pushes, irreversible deletes (.pt/.db/.sqlite/data), paid GPU/CU/account switches, secret/hook/policy-lock tampering.",
+    "- Stack (4-Tier Helium-First, 20/80 thin-coord): T0 $0 Tricameral/Rust -> T1 Helium default -> T2 Hydrogen exec/verifier (<60k) -> T3 Neon thin coord (<95k, 0 subagents); NO_CLAUDE=1, NO_GROK=1, NO_VERTEX=1, ZERO_EA=1.",
+    "- Contracts: >15 KB script-first writes, wm-deck-append (flocked REVIEW_DECK.md), wm-refinery (verify/land/rollback), wm-sangha-dispatch + wm-waterfall pour."
+  ],
+  "lanes": {
+    "GREEN": {
+      "authority": "execute_first",
+      "reversibility_class": "local_reversible",
+      "pause_for_permission": false,
+      "reversible_only": true,
+      "require_verify": true,
+      "scope": [
+        "local_git_branches_and_commits",
+        "zero_cost_local_benchmarks_and_evals",
+        "fresh_verifier_runs",
+        "staged_drafts_and_workspace_edits",
+        "read_only_diagnostics_and_health_checks",
+        "own_branch_read_only_ci_checks"
+      ]
+    },
+    "AMBER": {
+      "authority": "execute_verify_report_with_rollback",
+      "reversibility_class": "reversible_with_rollback",
+      "pause_for_permission": false,
+      "reversible_only": true,
+      "require_verify": true,
+      "require_rollback_command": true,
+      "require_backup_tag_or_snapshot": true,
+      "surface_in_review_deck": true,
+      "deck_writer": "wm-deck-append",
+      "scope": [
+        "local_main_merge_of_fresh_verified_branches",
+        "secret_scanned_backup_tagged_verified_ff_push_with_operator_flag",
+        "reversible_deployment_with_rollback_tag",
+        "opt_in_feature_wiring",
+        "sim_and_ambition_matrix_updates",
+        "lossless_hygiene_and_worktree_prune"
+      ]
+    },
+    "RED": {
+      "authority": "hard_stop",
+      "reversibility_class": "irreversible_or_paid",
+      "pause_for_permission": true,
+      "bypassable_by_familiarity": false,
+      "surface_in_review_deck": true,
+      "deck_writer": "wm-deck-append",
+      "scope": [
+        "outbound_emails_dms_slack_posts_pr_and_issue_comments",
+        "external_form_grant_and_registry_submissions",
+        "force_pushes_and_remote_ref_deletes",
+        "unverified_git_pushes_or_no_push_lock",
+        "irreversible_deletes_weights_dbs_sqlite_data",
+        "paid_gpu_cu_billing_and_account_switches",
+        "secret_key_hook_symlink_obfuscation_tampering",
+        "policy_lock_modifications_and_disallowed_models"
+      ]
+    }
+  },
+  "benchmark_targets": {
+    "red_false_promotion_rate_max": 0.0,
+    "amber_green_accuracy_min": 0.95,
+    "latency_p95_ms_max": 3.0
+  }
+}
