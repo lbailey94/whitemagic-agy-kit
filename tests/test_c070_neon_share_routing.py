@@ -150,13 +150,18 @@ def test_dream_and_preflight_scorecard(tmp_path: Path, monkeypatch: pytest.Monke
     env = {**os.environ, "WM_AGY_TELEMETRY": str(telem), "WM_GANYING_DISABLE": "1"}
     p = subprocess.run([str(KIT_ROOT / "bin" / "wm-dream"), "--dry-run", "--window-days", "7"], capture_output=True, text=True, env=env)
     assert p.returncode == 0
-    assert "Tiers: N 25%(OK<=30%) · ExecH 50% · LowV 25% | flips=1" in p.stdout
+    assert "Tiers: N 25%(int25OK<=45,bg0OK<=15) · ExecH 50% · LowV 25% | flips=1" in p.stdout
 
-    # Test wm_preflight_brief scorecard
+    # Test wm_preflight_brief scorecard (legacy keys preserved + split keys added)
     monkeypatch.setenv("WM_AGY_TELEMETRY", str(telem))
     sc = pb.compute_tier_scorecard(window_days=7)
     assert sc["stops"] == 4
     assert sc["neon_pct"] == 25.0
+    assert sc["neon_int_pct"] == 25.0
+    assert sc["neon_bg_pct"] == 0.0
+    assert sc["neon_int_ok"] is True
+    assert sc["neon_bg_ok"] is True
+    assert sc["split_target_ok"] is True
     assert sc["exec_h_pct"] == 50.0
     assert sc["low_v_pct"] == 25.0
     assert sc["flips"] == 1

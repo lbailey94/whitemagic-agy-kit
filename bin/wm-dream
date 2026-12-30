@@ -180,6 +180,87 @@ def _count_hub_children(cutoff: float) -> int:
                 pass
 
 
+NEON_INTERACTIVE_TARGET_PCT = 45.0
+NEON_BG_TARGET_PCT = 15.0
+LEGACY_NEON_TOTAL_TARGET_PCT = 30.0
+
+
+def _load_neon_session_sets() -> tuple[set[str], dict[str, tuple[str, str]]]:
+    """Read-only lookup of rollover/fork child CID8s and lifecycle (track, reason) from ide_chat.db."""
+    db_path = _sangha_db_path()
+    rollover_children: set[str] = set()
+    lifecycle: dict[str, tuple[str, str]] = {}
+    if not db_path.is_file():
+        return rollover_children, lifecycle
+    import sqlite3
+
+    con = None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.05)
+        tables = {
+            str(r[0])
+            for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "waterfall_dag_edges" in tables:
+            for (c,) in con.execute(
+                "SELECT child_cid FROM waterfall_dag_edges "
+                "WHERE edge_type IN ('rollover', 'fork') AND child_cid IS NOT NULL"
+            ).fetchall():
+                c8 = str(c or "").strip()[:8]
+                if c8:
+                    rollover_children.add(c8)
+        if "session_lifecycle" in tables:
+            for cid8, track, reason in con.execute(
+                "SELECT cid8, track, reason FROM session_lifecycle"
+            ).fetchall():
+                c8 = str(cid8 or "").strip()[:8]
+                if c8:
+                    lifecycle[c8] = (str(track or ""), str(reason or ""))
+    except Exception:
+        pass
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass
+    return rollover_children, lifecycle
+
+
+def _classify_neon_stop(
+    row: dict,
+    rollover_children: set[str],
+    lifecycle: dict[str, tuple[str, str]],
+) -> str:
+    """Classify a Neon stop row as 'interactive' or 'background'."""
+    for key in ("neon_kind", "neon_class", "session_kind"):
+        val = str(row.get(key) or "").strip().lower()
+        if val in ("background", "rollover", "worker", "bg", "ops", "execution"):
+            return "background"
+        if val in ("interactive", "strategic", "coordinator", "research", "human", "int"):
+            return "interactive"
+    if row.get("is_rollover") is True or row.get("is_background") is True:
+        return "background"
+    if row.get("is_interactive") is True:
+        return "interactive"
+    row_role = str(row.get("role") or "").strip().lower()
+    if row_role in ("worker", "build", "execution", "verifier", "triage", "scout"):
+        return "background"
+    if row_role in ("coordinator", "review", "discussion", "research", "deep_research"):
+        return "interactive"
+    row_track = str(row.get("track") or "").strip().lower()
+    if row_track.startswith(("swarm_worker:", "rollover_", "auto_")):
+        return "background"
+    cid8 = str(row.get("conv_id") or "").strip()[:8]
+    if cid8:
+        if cid8 in rollover_children:
+            return "background"
+        trk, rsn = lifecycle.get(cid8, ("", ""))
+        if trk.lower().startswith(("swarm_worker:", "rollover_", "auto_")) or rsn.lower().startswith("swarm_hygiene:"):
+            return "background"
+    return "interactive"
+
+
 def _model_rates(model: str) -> tuple[float, float, float]:
     """API-equiv $/1M tokens: (uncached_in, cached_read, output)."""
     ml = str(model or "").lower()
@@ -335,7 +416,11 @@ def main():
 
     ide_rows = [r for r in stop_rows if _infer_surface(r, ide_pref, cli_pref) == "ide"]
     cli_rows = [r for r in stop_rows if _infer_surface(r, ide_pref, cli_pref) == "cli"]
-    all_neon_n = sum(1 for r in stop_rows if "neon" in str(r.get("model") or "").lower())
+    rollover_children, lifecycle = _load_neon_session_sets()
+    neon_rows = [r for r in stop_rows if "neon" in str(r.get("model") or "").lower()]
+    all_neon_n = len(neon_rows)
+    all_neon_int_n = sum(1 for r in neon_rows if _classify_neon_stop(r, rollover_children, lifecycle) == "interactive")
+    all_neon_bg_n = all_neon_n - all_neon_int_n
     all_exec_h_n = sum(
         1 for r in stop_rows
         if "hydrogen" in str(r.get("model") or "").lower()
@@ -348,10 +433,16 @@ def main():
     )
     tot_stops_n = max(len(stop_rows), 1)
     all_neon_pct = (100.0 * all_neon_n / tot_stops_n) if stop_rows else 0.0
+    all_neon_int_pct = (100.0 * all_neon_int_n / tot_stops_n) if stop_rows else 0.0
+    all_neon_bg_pct = (100.0 * all_neon_bg_n / tot_stops_n) if stop_rows else 0.0
     all_exec_h_pct = (100.0 * all_exec_h_n / tot_stops_n) if stop_rows else 0.0
     all_low_v_pct = (100.0 * all_low_v_n / tot_stops_n) if stop_rows else 0.0
     flips_n = sum(int(r.get("model_flips") or 0) for r in stop_rows)
-    neon_target_tag = "OK<=30%" if all_neon_pct <= 30.0 else "WARN>30%"
+    legacy_neon_ok = all_neon_pct <= LEGACY_NEON_TOTAL_TARGET_PCT
+    neon_int_ok = all_neon_int_pct <= NEON_INTERACTIVE_TARGET_PCT
+    neon_bg_ok = all_neon_bg_pct <= NEON_BG_TARGET_PCT
+    int_tag = "OK" if neon_int_ok else "W"
+    bg_tag = "OK" if neon_bg_ok else "W"
 
     spill_counts = Counter(str(r.get("kind") or "spill") for r in spill_rows)
     kill_counts = Counter(
@@ -390,7 +481,7 @@ def main():
                 f"  - AGY: {len(stop_rows)} stops | IDE 0 · CLI 0 | hit {hit_s} | {all_neon_pct:.0f}%N | unc {tot_unc/1e6:.2f}M"
             )
         lines.append(
-            f"  - Tiers: N {all_neon_pct:.0f}%({neon_target_tag}) · ExecH {all_exec_h_pct:.0f}% · LowV {all_low_v_pct:.0f}% | flips={flips_n}"
+            f"  - Tiers: N {all_neon_pct:.0f}%(int{all_neon_int_pct:.0f}{int_tag}<=45,bg{all_neon_bg_pct:.0f}{bg_tag}<=15) · ExecH {all_exec_h_pct:.0f}% · LowV {all_low_v_pct:.0f}% | flips={flips_n}"
         )
     if stop_rows or spill_rows or hub_children > 0:
         if kill_counts:
@@ -439,6 +530,21 @@ def main():
         "spill_pct": spill_pct,
         "hub_children": hub_children,
         "kill_reason_counts": dict(kill_counts.most_common()),
+        "neon_pct": round(all_neon_pct, 1),
+        "neon_stops": all_neon_n,
+        "neon_legacy_target_pct": LEGACY_NEON_TOTAL_TARGET_PCT,
+        "neon_legacy_ok": legacy_neon_ok,
+        "neon_interactive_stops": all_neon_int_n,
+        "neon_interactive_pct": round(all_neon_int_pct, 1),
+        "neon_interactive_target_pct": NEON_INTERACTIVE_TARGET_PCT,
+        "neon_interactive_ok": neon_int_ok,
+        "neon_bg_stops": all_neon_bg_n,
+        "neon_bg_pct": round(all_neon_bg_pct, 1),
+        "neon_bg_target_pct": NEON_BG_TARGET_PCT,
+        "neon_bg_ok": neon_bg_ok,
+        "exec_h_pct": round(all_exec_h_pct, 1),
+        "low_v_pct": round(all_low_v_pct, 1),
+        "flips": flips_n,
     }
     if eff["models"]:
         eff_parts = []
