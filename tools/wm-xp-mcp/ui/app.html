@@ -599,15 +599,99 @@
   .field-grid { display: grid; grid-template-columns: repeat(2, minmax(140px, 1fr)); gap: 8px; }
   label.field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
 
-  /* OPEN_LOOPS Loom Constellation & Interactive Cards */
+  /* OPEN_LOOPS Loom Constellation & Wedge B Desktop UX */
+  .loom-header-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .loom-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .loom-stage-wrap {
+    position: relative;
+    min-height: 310px;
+  }
   svg#loom-svg {
     width: 100%;
     height: 460px;
     display: block;
   }
-  body.mode-aux svg#loom-svg { height: 310px; }
+  body.mode-aux svg#loom-svg { height: 280px; }
+  .loom-node:focus-visible { outline: none; }
+  .loom-node:focus-visible .loom-node-ring { stroke: var(--lav-lt); stroke-width: 2.2; stroke-dasharray: 3 2; }
+  .loom-ledger {
+    width: 100%;
+    max-height: 460px;
+    overflow: auto;
+    border-top: 1px solid var(--border);
+    background: var(--meter-bg);
+  }
+  body.mode-aux .loom-ledger { max-height: 300px; }
+  .loom-ledger table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+  }
+  .loom-ledger th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    text-align: left;
+    padding: 6px 8px;
+    background: var(--surface-alt);
+    border-bottom: 1px solid var(--border-lt);
+    color: var(--muted);
+    font-family: var(--font-ceremony);
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+  .loom-ledger tr.loom-ledger-row {
+    border-bottom: 1px solid rgba(138,132,151,0.18);
+    border-left: 2px solid transparent;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .loom-ledger tr.loom-ledger-row:hover { background: var(--wm-select-sweep); }
+  .loom-ledger tr.loom-ledger-row.selected {
+    background: var(--wm-select-sweep);
+    border-left-color: var(--lav-lt);
+  }
+  .loom-ledger tr.loom-ledger-row.dimmed { opacity: 0.42; }
+  .loom-ledger tr.loom-ledger-row.red-hold { border-left-color: var(--red); }
+  .loom-ledger td {
+    padding: 6px 8px;
+    vertical-align: middle;
+    color: var(--fg);
+  }
+  .loom-banner {
+    padding: 7px 11px;
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .loom-banner.stale {
+    background: rgba(232,193,90,0.10);
+    border-left: 3px solid var(--gold);
+    color: var(--gold);
+  }
+  .loom-banner.offline {
+    background: rgba(248,113,113,0.10);
+    border-left: 3px solid var(--red);
+    color: var(--red);
+  }
   .loom-cards {
-    max-height: 420px;
+    max-height: 460px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -620,16 +704,156 @@
     background: var(--row-bg);
     padding: 9px 10px;
     cursor: pointer;
+    box-shadow: inset 0 1px 0 rgba(196,181,253,0.08);
     transition: border-color 0.14s, background 0.14s;
   }
   .loom-card:hover { background: var(--wm-select-sweep); border-color: rgba(196,181,253,0.48); }
-  .loom-card.selected { background: var(--wm-select-sweep); border-color: var(--lav-lt); }
-  .loom-card.dimmed { opacity: 0.45; }
+  .loom-card:focus-visible { outline: 1px dashed var(--lav-lt); outline-offset: -2px; }
+  .loom-card.selected {
+    background: var(--wm-select-sweep);
+    border-color: var(--lav-lt);
+    box-shadow: inset 0 1px 0 rgba(196,181,253,0.28), 0 0 0 1px rgba(167,139,250,0.16);
+  }
+  .loom-card.dimmed { opacity: 0.42; }
   .loom-card.ring-stalled { border-left-color: var(--gold); }
   .loom-card.ring-conclusions { border-left-color: var(--cyan); }
   .loom-card.ring-diamonds { border-left-color: var(--lav); }
   .loom-card.ring-lateral { border-left-color: var(--rose); }
-  .loom-title { font-weight: 600; color: var(--ink); font-size: 12px; margin: 4px 0 3px; }
+  .loom-card.is-red-hold { border-left-color: var(--red); background: linear-gradient(90deg, rgba(248,113,113,0.09), var(--row-bg) 42%); }
+  .loom-card.is-overflow { border-style: dashed; }
+  .loom-card.is-pending { opacity: 0.85; }
+  .loom-card.is-error { border-color: var(--red); }
+  .loom-title { font-weight: 600; color: var(--ink); font-size: 12px; margin: 4px 0 3px; line-height: 1.35; }
+  .loom-formula {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--dim);
+    margin: 2px 0 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .loom-stamp-row { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .pill.stamp-locked {
+    border-color: var(--seafoam);
+    background: rgba(139,216,193,0.22);
+    color: var(--ink);
+  }
+  body.theme-day .pill.stamp-locked {
+    background: #246b5c;
+    border-color: #1c574a;
+    color: #fcfbf9;
+  }
+  .pill.stamp-razor {
+    border-color: var(--gold);
+    background: transparent;
+    color: var(--gold);
+  }
+  .pill.stamp-sensitive {
+    border-color: var(--lav);
+    background: transparent;
+    color: var(--lav-lt);
+  }
+  .pill.stamp-red-hold {
+    border-color: var(--red);
+    background: rgba(248,113,113,0.18);
+    color: var(--red);
+  }
+  body.theme-day .pill.stamp-red-hold {
+    background: rgba(185,28,28,0.10);
+    color: #b91c1c;
+  }
+  .pill.stamp-echo {
+    border-color: var(--cyan);
+    background: rgba(103,232,249,0.10);
+    color: var(--cyan);
+  }
+  .pill.aci-pill {
+    border-color: rgba(167,139,250,0.45);
+    background: rgba(167,139,250,0.09);
+    color: var(--lav-lt);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 2px 7px;
+  }
+  .pill.stale-pill {
+    border-color: rgba(232,193,90,0.58);
+    background: rgba(232,193,90,0.12);
+    color: var(--gold);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 2px 7px;
+  }
+  .loom-resolve-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 6px;
+    flex-wrap: wrap;
+  }
+  .loom-ref-input {
+    width: 128px;
+    padding: 3px 6px !important;
+    font-size: 10px !important;
+  }
+  .loom-err-bar {
+    margin-top: 6px;
+    padding: 4px 7px;
+    border: 1px solid rgba(248,113,113,0.5);
+    background: rgba(248,113,113,0.10);
+    color: var(--red);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .loom-spinner {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border: 1.5px solid rgba(196,181,253,0.3);
+    border-top-color: var(--lav-lt);
+    animation: loom-spin 0.7s linear infinite;
+    vertical-align: middle;
+    margin-right: 4px;
+  }
+  @keyframes loom-spin { to { transform: rotate(360deg); } }
+  .loom-skeleton {
+    height: 76px;
+    border: 1px solid var(--border);
+    background: linear-gradient(90deg, var(--row-bg) 25%, rgba(167,139,250,0.08) 50%, var(--row-bg) 75%);
+    background-size: 200% 100%;
+    animation: loom-shimmer 1.2s ease-in-out infinite;
+  }
+  @keyframes loom-shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
+  .loom-kbd-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 5px 10px;
+    border-top: 1px solid var(--border);
+    background: rgba(12,12,20,0.45);
+    font-size: 10px;
+    color: var(--dim);
+    font-family: var(--font-mono);
+  }
+  body.theme-day .loom-kbd-bar { background: rgba(242,236,224,0.75); }
+  .loom-kbd {
+    display: inline-block;
+    border: 1px solid var(--border-lt);
+    padding: 0 4px;
+    color: var(--fg);
+    background: var(--surface);
+    font-size: 9px;
+  }
+  .btn.arm-confirm {
+    border-color: var(--red) !important;
+    background: rgba(248,113,113,0.22) !important;
+    color: var(--ink) !important;
+  }
   .loom-pulse {
     padding: 7px 10px;
     border-top: 1px solid var(--border);
@@ -641,6 +865,12 @@
     border-bottom: 1px solid rgba(41,39,54,0.55);
     font-size: 11px;
     color: var(--muted);
+  }
+  @media (max-width: 600px) {
+    #tab-loom.studio-split { grid-template-columns: 1fr; }
+    svg#loom-svg { height: 270px; }
+    .loom-cards { max-height: 360px; }
+    .loom-ref-input { width: 100%; }
   }
   input.inp, select.inp {
     background: #0c0c14;
@@ -935,32 +1165,51 @@
     </div>
   </section>
 
-  <!-- TAB 5: OPEN_LOOPS CONSTELLATION & INTERACTIVE LOOM CARD -->
+  <!-- TAB 5: OPEN_LOOPS CONSTELLATION & INTERACTIVE LOOM CARD (WEDGE B) -->
   <section id="tab-loom" class="studio-split non-inline hidden">
     <div class="wm-card" style="padding:0;">
-      <div class="between" style="padding:9px 12px;border-bottom:1px solid var(--border);">
-        <div>
+      <div class="between" style="padding:9px 12px;border-bottom:1px solid var(--border);gap:8px;">
+        <div class="loom-header-meta">
           <span class="ceremony" style="font-size:12px;color:var(--ink);">OPEN_LOOPS Constellation</span>
-          <span id="loom-updated" class="dim mono" style="margin-left:8px;">--</span>
+          <span id="loom-aci-pill" class="pill aci-pill" title="Adaptive Conformal Inference cap (aci_state.json)">ACI: uninit</span>
+          <span id="loom-stale-pill" class="pill stale-pill hidden" title="Snapshot older than 36h — click Refresh (no auto-scan)">STALE</span>
+          <span id="loom-updated" class="dim mono">--</span>
         </div>
-        <div class="row" style="gap:4px;">
-          <button class="cam-btn active" data-loom-lens="all">All</button>
-          <button class="cam-btn" data-loom-lens="engineering">Eng</button>
-          <button class="cam-btn" data-loom-lens="compass">Compass</button>
-          <button class="cam-btn" data-loom-lens="lateral">Lateral</button>
-          <button class="cam-btn" data-loom-lens="dreams">Dreams</button>
+        <div class="loom-toolbar">
+          <button class="cam-btn active" data-loom-lens="all" title="Lens 1: All">All</button>
+          <button class="cam-btn" data-loom-lens="engineering" title="Lens 2: Engineering">Eng</button>
+          <button class="cam-btn" data-loom-lens="compass" title="Lens 3: Compass">Compass</button>
+          <button class="cam-btn" data-loom-lens="lateral" title="Lens 4: Lateral">Lateral</button>
+          <button class="cam-btn" data-loom-lens="dreams" title="Lens 5: Dreams">Dreams</button>
+          <button id="btn-loom-view" class="cam-btn" title="Toggle Polar SVG / Ledger Table (v)">Ledger</button>
+          <button id="btn-loom-rewind" class="cam-btn" title="Rewind selection history (z)" disabled>Rewind</button>
+          <button id="btn-loom-stars" class="cam-btn" title="Toggle ambient coords-only galaxy_6d backdrop">Stars</button>
+          <button id="btn-loom-overflow" class="cam-btn" title="Include overflow items (wm-loom list --all)">Overflow</button>
           <button id="btn-loom-refresh" class="btn sm" title="Reload OPEN_LOOPS.md">Refresh</button>
         </div>
       </div>
-      <div class="grid-stage">
+      <div id="loom-status-banner" class="loom-banner hidden"></div>
+      <div class="grid-stage loom-stage-wrap">
         <svg id="loom-svg" viewBox="0 0 640 500" aria-label="OPEN_LOOPS Polar Constellation"></svg>
+        <div id="loom-ledger" class="loom-ledger hidden" aria-label="OPEN_LOOPS Ledger View"></div>
       </div>
       <div class="grid-legend">
         <span class="leg-item"><span class="leg-dot" style="background:var(--gold);"></span>Stalled &gt;48h</span>
         <span class="leg-item"><span class="leg-dot" style="background:var(--cyan);"></span>Conclusions</span>
         <span class="leg-item"><span class="leg-dot" style="background:var(--lav);"></span>Diamonds</span>
         <span class="leg-item"><span class="leg-dot" style="background:var(--rose);"></span>Lateral R&amp;D</span>
-        <span class="leg-item dim mono">[LOCKED] · [SENSITIVE] · [RAZOR_EDGE]</span>
+        <span class="leg-item dim mono">LOCKED · RAZOR_EDGE · SENSITIVE · RED_HOLD · ◆ ECHO_270D</span>
+      </div>
+      <div class="loom-kbd-bar" aria-label="Keyboard shortcuts">
+        <span><span class="loom-kbd">j</span>/<span class="loom-kbd">k</span> nav</span>
+        <span><span class="loom-kbd">p</span> promote</span>
+        <span><span class="loom-kbd">s</span> snooze</span>
+        <span><span class="loom-kbd">r</span> resolve</span>
+        <span><span class="loom-kbd">a</span> archive</span>
+        <span><span class="loom-kbd">v</span> polar/ledger</span>
+        <span><span class="loom-kbd">z</span> rewind</span>
+        <span><span class="loom-kbd">1</span>–<span class="loom-kbd">5</span> lenses</span>
+        <span><span class="loom-kbd">Esc</span> cancel</span>
       </div>
       <div id="loom-pulse-bar" class="loom-pulse mono">OPEN_LOOPS.md standby</div>
     </div>
@@ -971,6 +1220,7 @@
           <span class="ceremony" style="font-size:12px;color:var(--ink);">Interactive Loom Cards</span>
           <div class="row" style="gap:6px;">
             <span id="loom-ring-pill" class="pill gold">0 active</span>
+            <span id="loom-overflow-badge" class="pill lav hidden">0 overflow</span>
             <select id="loom-snooze-days" class="inp" style="padding:3px 6px;" title="Snooze duration">
               <option value="1">Snooze 1d</option>
               <option value="3">Snooze 3d</option>
@@ -1022,6 +1272,16 @@
   let loomLens = 'all';
   let selectedLoomId = null;
   let loomBusyId = null;
+  let loomViewMode = 'polar'; // 'polar' | 'ledger'
+  let loomHistory = [];
+  let loomIncludeAll = false;
+  let loomIncludeStars = false;
+  let loomLoading = false;
+  let loomArchiveArmedId = null;
+  let loomCardState = {}; // id -> { status: 'active'|'pending'|'ack'|'error', action?, errorCode?, errorMsg?, snapshot? }
+  let loomResolveRefs = {}; // id -> string
+  const LOOM_REF_RE = /^[A-Za-z0-9._:\/-]{1,120}$/;
+  const LOOM_LENS_KEYS = ['all', 'engineering', 'compass', 'lateral', 'dreams'];
 
   // NaviCust Staged Loadout State
   let stagedEquipped = new Set();
@@ -2018,7 +2278,7 @@
     }).join('');
   }
 
-  /* ── OPEN_LOOPS CONSTELLATION & INTERACTIVE LOOM CARD ── */
+  /* ── OPEN_LOOPS CONSTELLATION & INTERACTIVE LOOM CARD (WEDGE B) ── */
   function escHtml(v) {
     return String(v == null ? '' : v)
       .replace(/&/g, '&amp;')
@@ -2050,37 +2310,259 @@
     return !lenses.includes(loomLens);
   }
 
-  async function runLoomAction(threadId, action) {
-    loomBusyId = threadId;
+  function isLoomRedHold(item) {
+    if (!item) return false;
+    if (item.red_hold === true || item.stamp === 'RED_HOLD') return true;
+    const stamps = Array.isArray(item.stamps) ? item.stamps : [];
+    return stamps.includes('RED_HOLD');
+  }
+
+  function loomItemStamps(item) {
+    if (Array.isArray(item.stamps) && item.stamps.length) return item.stamps;
+    return [item.stamp || 'SENSITIVE'];
+  }
+
+  function loomStampMeta(stamp, item) {
+    const details = (item && item.stamp_details && typeof item.stamp_details === 'object') ? item.stamp_details : {};
+    const fallbackTip = (item && (item.stamp_tooltip || item.formula)) || '';
+    const tip = details[stamp] || fallbackTip || stamp;
+    switch (stamp) {
+      case 'LOCKED': return { cls: 'stamp-locked', label: 'LOCKED', tip };
+      case 'RAZOR_EDGE': return { cls: 'stamp-razor', label: 'RAZOR_EDGE', tip };
+      case 'SENSITIVE': return { cls: 'stamp-sensitive', label: 'SENSITIVE', tip };
+      case 'RED_HOLD': return { cls: 'stamp-red-hold', label: 'LOCK · RED_HOLD', tip };
+      case 'ECHO_270D': return { cls: 'stamp-echo', label: '◆ ECHO_270D', tip };
+      default: return { cls: 'stamp-sensitive', label: String(stamp), tip };
+    }
+  }
+
+  function getLoomAllItems() {
+    const loom = (state && state.loom) || { items: [], overflow_items: [] };
+    const base = Array.isArray(loom.items) ? loom.items : [];
+    if (!loomIncludeAll) return base;
+    const overflow = Array.isArray(loom.overflow_items) ? loom.overflow_items : [];
+    const seen = new Set(base.map(it => it.id));
+    const merged = base.slice();
+    for (const ov of overflow) {
+      if (ov && ov.id && !seen.has(ov.id)) {
+        seen.add(ov.id);
+        merged.push(Object.assign({ overflow: true }, ov));
+      }
+    }
+    return merged;
+  }
+
+  function getLoomVisibleItems() {
+    const all = getLoomAllItems();
+    const filtered = loomLens === 'all' ? all : all.filter(it => !isLoomDimmed(it));
+    return filtered.length ? filtered : all;
+  }
+
+  function selectLoomItem(id, pushHistory) {
+    if (!id || id === selectedLoomId) return;
+    if (pushHistory !== false && selectedLoomId) {
+      if (loomHistory[loomHistory.length - 1] !== selectedLoomId) {
+        loomHistory.push(selectedLoomId);
+        if (loomHistory.length > 40) loomHistory.shift();
+      }
+    }
+    if (loomArchiveArmedId && loomArchiveArmedId !== id) {
+      loomArchiveArmedId = null;
+    }
+    selectedLoomId = id;
+    renderLoom();
+  }
+
+  function rewindLoomSelection() {
+    while (loomHistory.length) {
+      const prev = loomHistory.pop();
+      const all = getLoomAllItems();
+      if (prev && prev !== selectedLoomId && all.some(it => it.id === prev)) {
+        selectedLoomId = prev;
+        loomArchiveArmedId = null;
+        renderLoom();
+        toast(`Rewound to ${prev}`);
+        return;
+      }
+    }
+    renderLoom();
+  }
+
+  function setLoomViewMode(mode) {
+    loomViewMode = mode === 'ledger' ? 'ledger' : 'polar';
+    const btn = document.getElementById('btn-loom-view');
+    if (btn) {
+      btn.textContent = loomViewMode === 'ledger' ? 'Polar' : 'Ledger';
+      btn.classList.toggle('active', loomViewMode === 'ledger');
+    }
+    renderLoom();
+  }
+
+  function setLoomLens(lens) {
+    loomLens = LOOM_LENS_KEYS.includes(lens) ? lens : 'all';
+    document.querySelectorAll('[data-loom-lens]').forEach(x => {
+      x.classList.toggle('active', x.getAttribute('data-loom-lens') === loomLens);
+    });
+    renderLoom();
+  }
+
+  async function refreshLoom(opts) {
+    const o = opts || {};
+    loomLoading = true;
     renderLoom();
     try {
-      const args = { thread_id: threadId, action };
-      if (action === 'snooze') {
-        const sel = document.getElementById('loom-snooze-days');
-        args.days = sel ? (parseInt(sel.value, 10) || 7) : 7;
-      } else if (action === 'resolve') {
-        args.ref = 'cockpit-ui';
+      const loom = await callServerTool('wm_xp_get_loom', {
+        include_all: Boolean(loomIncludeAll),
+        include_stars: Boolean(loomIncludeStars)
+      });
+      if (state) state.loom = loom;
+      if (!o.quiet) {
+        const count = (loom && Array.isArray(loom.items) ? loom.items.length : 0);
+        const ovCount = (loom && Array.isArray(loom.overflow_items) ? loom.overflow_items.length : 0);
+        toast(`Synced OPEN_LOOPS (${count} active${loomIncludeAll ? `, +${ovCount} overflow` : ''})`);
       }
+    } catch (e) {
+      if (!o.quiet) toast('Standalone preview mode (no MCP host)', false);
+    } finally {
+      loomLoading = false;
+      render();
+    }
+  }
+
+  async function runLoomAction(threadId, action, opts) {
+    const items = getLoomAllItems();
+    const target = items.find(it => it.id === threadId);
+    if (isLoomRedHold(target) && action !== 'snooze') {
+      loomCardState[threadId] = {
+        status: 'error',
+        action,
+        errorCode: 'ERR_RED_HOLD_BLOCKED',
+        errorMsg: 'RED_LANE=HOLD item is read-only (only Open Source / Snooze allowed).'
+      };
+      toast('ERR_RED_HOLD_BLOCKED: read-only item', true);
+      renderLoom();
+      return;
+    }
+
+    const args = { thread_id: threadId, action };
+    if (action === 'snooze') {
+      const sel = document.getElementById('loom-snooze-days');
+      args.days = sel ? (parseInt(sel.value, 10) || 7) : 7;
+    } else if (action === 'resolve') {
+      const rawRef = (opts && typeof opts.ref === 'string')
+        ? opts.ref.trim()
+        : (loomResolveRefs[threadId] != null ? String(loomResolveRefs[threadId]).trim() : 'cockpit-ui');
+      const ref = rawRef || 'cockpit-ui';
+      if (!LOOM_REF_RE.test(ref)) {
+        loomCardState[threadId] = {
+          status: 'error',
+          action,
+          errorCode: 'ERR_INVALID_LOOM_ARG',
+          errorMsg: 'Resolve ref must match LOOM_REF_RE (A-Z 0-9 . _ : / -).'
+        };
+        toast('ERR_INVALID_LOOM_ARG: invalid resolve ref', true);
+        renderLoom();
+        return;
+      }
+      args.ref = ref;
+    }
+
+    const prevSnapshot = state && state.loom ? JSON.parse(JSON.stringify(state.loom)) : null;
+    loomBusyId = threadId;
+    loomArchiveArmedId = null;
+    loomCardState[threadId] = { status: 'pending', action, snapshot: prevSnapshot };
+    renderLoom();
+    try {
       const res = await callServerTool('wm_xp_loom_action', args);
       if (!res || res.ok === false) {
-        toast((res && res.error) || `Loom ${action} failed`, true);
+        const errCode = (res && res.code) || 'ERR_WM_LOOM_FAILED';
+        const errMsg = (res && res.error) || `Loom ${action} failed`;
+        if (prevSnapshot && state) state.loom = prevSnapshot;
+        loomCardState[threadId] = { status: 'error', action, errorCode: errCode, errorMsg: errMsg };
+        toast(`${errCode}: ${errMsg}`, true);
       } else {
         if (res.loom && typeof res.loom === 'object') {
           state.loom = res.loom;
         }
+        loomCardState[threadId] = { status: 'ack', action };
         toast(`wm-loom ${action} OK: ${threadId}`);
+        // Refetch if overflow or stars are active so dual-frame stays synced
+        if (loomIncludeAll || loomIncludeStars) {
+          await refreshLoom({ quiet: true });
+        }
+        setTimeout(() => {
+          if (loomCardState[threadId] && loomCardState[threadId].status === 'ack') {
+            delete loomCardState[threadId];
+            renderLoom();
+          }
+        }, 1600);
       }
     } catch (e) {
-      toast(String(e.message || e), true);
+      if (prevSnapshot && state) state.loom = prevSnapshot;
+      loomCardState[threadId] = {
+        status: 'error',
+        action,
+        errorCode: 'ERR_TRANSPORT',
+        errorMsg: String(e.message || e)
+      };
+      toast(`ERR_TRANSPORT: ${String(e.message || e)}`, true);
     } finally {
       loomBusyId = null;
       render();
     }
   }
 
+  function renderLoomLedger(items, container) {
+    container.replaceChildren();
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.className = 'muted';
+      empty.style.padding = '16px';
+      empty.textContent = '0 active loops in OPEN_LOOPS.md';
+      container.appendChild(empty);
+      return;
+    }
+    const table = document.createElement('table');
+    table.innerHTML = '<thead><tr><th>Ring</th><th>Thread</th><th>Stamps</th><th>Domain</th><th>Age</th><th>Score</th></tr></thead>';
+    const tbody = document.createElement('tbody');
+    for (const it of items) {
+      const tr = document.createElement('tr');
+      const dimmed = isLoomDimmed(it);
+      const selected = selectedLoomId === it.id;
+      const redHold = isLoomRedHold(it);
+      tr.className = 'loom-ledger-row' + (selected ? ' selected' : '') + (dimmed ? ' dimmed' : '') + (redHold ? ' red-hold' : '');
+      tr.tabIndex = 0;
+      const ringCls = it.ring === 'stalled' ? 'gold' : (it.ring === 'conclusions' ? 'cyan' : (it.ring === 'lateral' ? 'red' : 'lav'));
+      const stampsHtml = loomItemStamps(it).map(st => {
+        const m = loomStampMeta(st, it);
+        return `<span class="pill ${m.cls}" style="font-size:9px;padding:1px 5px;" title="${escHtml(m.tip)}">${escHtml(m.label)}</span>`;
+      }).join(' ');
+      tr.innerHTML = `
+        <td><span class="pill ${ringCls}" style="font-size:9px;">${escHtml(it.ring || 'open')}</span></td>
+        <td>
+          <div style="font-weight:600;color:var(--ink);">${escHtml(it.title || it.id)}</div>
+          <div class="mono dim" style="font-size:9px;">${escHtml(it.id)}${it.overflow ? ' · overflow' : ''}</div>
+        </td>
+        <td><div class="loom-stamp-row">${stampsHtml}</div></td>
+        <td class="mono dim">${escHtml(it.domain || '-')}</td>
+        <td class="mono dim">${escHtml(it.age || '-')}</td>
+        <td class="mono" style="font-weight:700;color:var(--ink);">${Number(it.score || 0).toFixed(2)}</td>
+      `;
+      tr.addEventListener('click', () => selectLoomItem(it.id, true));
+      tr.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); selectLoomItem(it.id, true); }
+      });
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    container.appendChild(table);
+  }
+
   function renderLoom() {
     const loom = (state && state.loom) || { available: false, items: [], recently_closed: [], ring_counts: {} };
-    const items = Array.isArray(loom.items) ? loom.items : [];
+    const baseItems = Array.isArray(loom.items) ? loom.items : [];
+    const overflowItems = Array.isArray(loom.overflow_items) ? loom.overflow_items : [];
+    const items = getLoomAllItems();
     const closed = Array.isArray(loom.recently_closed) ? loom.recently_closed : [];
     if (selectedLoomId && !items.some(it => it.id === selectedLoomId)) {
       selectedLoomId = items.length ? items[0].id : null;
@@ -2088,9 +2570,63 @@
       selectedLoomId = items[0].id;
     }
 
+    // Header meta: ACI_CAP, STALE, updated
+    const aci = (loom.aci && typeof loom.aci === 'object') ? loom.aci : null;
+    const aciPill = document.getElementById('loom-aci-pill');
+    if (aciPill) {
+      if (aci && aci.pill && aci.status !== 'uninit') {
+        aciPill.textContent = String(aci.pill);
+        aciPill.title = String(aci.tooltip || 'ACI cap active');
+      } else {
+        aciPill.textContent = 'ACI: uninit';
+        aciPill.title = (aci && aci.tooltip) ? String(aci.tooltip) : 'aci_state.json missing or uninitialized';
+      }
+    }
+    const stalePill = document.getElementById('loom-stale-pill');
+    if (stalePill) {
+      const isStale = Boolean(loom.stale);
+      stalePill.classList.toggle('hidden', !isStale);
+      if (isStale) {
+        const ageTxt = typeof loom.age_h === 'number' ? `${Math.round(loom.age_h)}h` : '>36h';
+        stalePill.textContent = `STALE (${ageTxt})`;
+        stalePill.title = `OPEN_LOOPS snapshot is ${ageTxt} old (threshold ${loom.stale_threshold_h || 36}h). Click Refresh (no auto-scan).`;
+      }
+    }
+    const rewindBtn = document.getElementById('btn-loom-rewind');
+    if (rewindBtn) rewindBtn.disabled = loomHistory.length === 0;
+    const starsBtn = document.getElementById('btn-loom-stars');
+    if (starsBtn) starsBtn.classList.toggle('active', loomIncludeStars);
+    const overflowBtn = document.getElementById('btn-loom-overflow');
+    if (overflowBtn) overflowBtn.classList.toggle('active', loomIncludeAll);
+    const ovBadge = document.getElementById('loom-overflow-badge');
+    if (ovBadge) {
+      const showOv = loomIncludeAll && (overflowItems.length > 0 || loom.all_count > baseItems.length);
+      ovBadge.classList.toggle('hidden', !showOv);
+      ovBadge.textContent = `${overflowItems.length} overflow`;
+    }
+
     document.getElementById('loom-updated').textContent = loom.updated_at ? `Updated ${loom.updated_at}` : (loom.available ? 'local' : 'offline fallback');
-    document.getElementById('loom-ring-pill').textContent = `${items.length} active`;
+    document.getElementById('loom-ring-pill').textContent = `${baseItems.length} active`;
     document.getElementById('loom-closed-count').textContent = `${closed.length} closed`;
+
+    // Status banner (offline_fallback / stale / overflow_error)
+    const banner = document.getElementById('loom-status-banner');
+    if (banner) {
+      if (!loom.available && !loomLoading) {
+        banner.className = 'loom-banner offline';
+        banner.textContent = 'Offline fallback: OPEN_LOOPS.md unavailable — read-only view.';
+      } else if (loom.overflow_error) {
+        banner.className = 'loom-banner stale';
+        banner.textContent = `Overflow unavailable: ${loom.overflow_error}`;
+      } else if (loom.stale) {
+        const ageTxt = typeof loom.age_h === 'number' ? `${Math.round(loom.age_h)}h old` : '>36h old';
+        banner.className = 'loom-banner stale';
+        banner.textContent = `STALE snapshot (${ageTxt}). Click Refresh to reload (no auto-scan).`;
+      } else {
+        banner.className = 'loom-banner hidden';
+        banner.textContent = '';
+      }
+    }
 
     const pulseParts = [];
     if (loom.pulse_summary) pulseParts.push(loom.pulse_summary);
@@ -2099,156 +2635,352 @@
       ? pulseParts.join(' · ')
       : (loom.available ? 'OPEN_LOOPS.md loaded (empty)' : 'OPEN_LOOPS.md not found — graceful empty fallback');
 
-    // Constellation SVG
+    // Dual-Frame: Polar SVG vs Ledger Table
     const svg = document.getElementById('loom-svg');
-    const ns = 'http://www.w3.org/2000/svg';
-    const day = currentTheme === 'day';
-    const colors = loomRingColors();
-    const cx = 320, cy = 250;
-    const radii = { stalled: 92, conclusions: 152, diamonds: 208, lateral: 208 };
-    const ringStroke = day ? 'rgba(109,72,184,0.22)' : 'rgba(196,181,253,0.22)';
-    const spokeStroke = day ? 'rgba(109,72,184,0.10)' : 'rgba(196,181,253,0.09)';
-    const lblColor = day ? '#1e1a17' : '#f1eee7';
-    const subColor = day ? '#534c44' : '#98a6ba';
+    const ledger = document.getElementById('loom-ledger');
+    const isLedger = loomViewMode === 'ledger';
+    svg.classList.toggle('hidden', isLedger);
+    ledger.classList.toggle('hidden', !isLedger);
 
-    svg.replaceChildren();
-    const addSvg = (tag, attrs, parent) => {
-      const el = document.createElementNS(ns, tag);
-      for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
-      if (parent) parent.appendChild(el);
-      return el;
-    };
+    if (isLedger) {
+      renderLoomLedger(items, ledger);
+    } else {
+      const ns = 'http://www.w3.org/2000/svg';
+      const day = currentTheme === 'day';
+      const colors = loomRingColors();
+      const cx = 320, cy = 250;
+      const radii = { stalled: 92, conclusions: 152, diamonds: 208, lateral: 208 };
+      const ringStroke = day ? 'rgba(109,72,184,0.22)' : 'rgba(196,181,253,0.22)';
+      const spokeStroke = day ? 'rgba(109,72,184,0.10)' : 'rgba(196,181,253,0.09)';
+      const lblColor = day ? '#1e1a17' : '#f1eee7';
+      const subColor = day ? '#534c44' : '#98a6ba';
 
-    [92, 152, 208].forEach((r, idx) => {
-      addSvg('circle', {
-        cx, cy, r, fill: 'none', stroke: ringStroke,
-        'stroke-width': 1.1, 'stroke-dasharray': idx === 2 ? '4 4' : 'none'
-      }, svg);
-    });
-    for (let deg = 0; deg < 360; deg += 45) {
-      const rad = (deg * Math.PI) / 180;
-      addSvg('line', {
-        x1: (cx + Math.cos(rad) * 28).toFixed(1),
-        y1: (cy + Math.sin(rad) * 28).toFixed(1),
-        x2: (cx + Math.cos(rad) * 218).toFixed(1),
-        y2: (cy + Math.sin(rad) * 218).toFixed(1),
-        stroke: spokeStroke, 'stroke-width': 1
-      }, svg);
-    }
-    addSvg('circle', { cx, cy, r: 20, fill: day ? '#f2ede4' : '#131c29', stroke: colors.stalled, 'stroke-width': 1.3 }, svg);
-    const nowTxt = addSvg('text', { x: cx, y: cy + 3, 'text-anchor': 'middle', fill: lblColor, 'font-size': 9, 'font-family': 'monospace' }, svg);
-    nowTxt.textContent = 'LOOM';
+      svg.replaceChildren();
+      const addSvg = (tag, attrs, parent) => {
+        const el = document.createElementNS(ns, tag);
+        for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+        if (parent) parent.appendChild(el);
+        return el;
+      };
 
-    const groups = { stalled: [], conclusions: [], diamonds: [], lateral: [] };
-    items.forEach(it => (groups[it.ring] || groups.diamonds).push(it));
+      // Optional coords-only ambient galaxy_6d.json backdrop (strictly numeric [nx, ny, c, s])
+      if (loomIncludeStars && Array.isArray(loom.stars) && loom.stars.length) {
+        const starGroup = addSvg('g', { 'aria-hidden': 'true', 'pointer-events': 'none' }, svg);
+        const palette = day
+          ? ['#6d48b8', '#246b5c', '#a16207', '#0e7490', '#be123c', '#5b37a6']
+          : ['#c4b5fd', '#8bd8c1', '#e8c15a', '#67e8f9', '#fb7185', '#a78bfa'];
+        for (const pt of loom.stars) {
+          if (!Array.isArray(pt) || pt.length < 4) continue;
+          const nx = Number(pt[0]), ny = Number(pt[1]), c = Number(pt[2]), s = Number(pt[3]);
+          if (!Number.isFinite(nx) || !Number.isFinite(ny) || !Number.isFinite(s)) continue;
+          const sx = (40 + nx * 560).toFixed(1);
+          const sy = (24 + ny * 452).toFixed(1);
+          const sr = Math.max(0.8, Math.min(2.6, 0.9 + s * 0.9)).toFixed(2);
+          const fill = palette[Math.abs(Math.trunc(c || 0)) % palette.length];
+          addSvg('circle', { cx: sx, cy: sy, r: sr, fill, opacity: day ? '0.24' : '0.32' }, starGroup);
+        }
+      }
 
-    const pts = {};
-    Object.entries(groups).forEach(([ring, list]) => {
-      list.forEach((it, idx) => {
-        const ang = loomAngle(it, idx, list.length);
-        const r = radii[ring] || 208;
-        pts[it.id] = { x: cx + Math.cos(ang) * r, y: cy + Math.sin(ang) * r };
+      [92, 152, 208].forEach((r, idx) => {
+        addSvg('circle', {
+          cx, cy, r, fill: 'none', stroke: ringStroke,
+          'stroke-width': 1.1, 'stroke-dasharray': idx === 2 ? '4 4' : 'none'
+        }, svg);
       });
-    });
-
-    Object.entries(groups).forEach(([ring, list]) => {
-      for (let i = 0; i < list.length - 1; i++) {
-        const a = pts[list[i].id], b = pts[list[i + 1].id];
+      for (let deg = 0; deg < 360; deg += 45) {
+        const rad = (deg * Math.PI) / 180;
         addSvg('line', {
-          x1: a.x.toFixed(1), y1: a.y.toFixed(1), x2: b.x.toFixed(1), y2: b.y.toFixed(1),
-          stroke: colors[ring] || colors.diamonds, opacity: '0.26', 'stroke-width': 1.2
+          x1: (cx + Math.cos(rad) * 28).toFixed(1),
+          y1: (cy + Math.sin(rad) * 28).toFixed(1),
+          x2: (cx + Math.cos(rad) * 218).toFixed(1),
+          y2: (cy + Math.sin(rad) * 218).toFixed(1),
+          stroke: spokeStroke, 'stroke-width': 1
         }, svg);
       }
-    });
+      addSvg('circle', { cx, cy, r: 20, fill: day ? '#f2ede4' : '#131c29', stroke: colors.stalled, 'stroke-width': 1.3 }, svg);
+      const nowTxt = addSvg('text', { x: cx, y: cy + 3, 'text-anchor': 'middle', fill: lblColor, 'font-size': 9, 'font-family': 'monospace' }, svg);
+      nowTxt.textContent = 'LOOM';
 
-    if (!items.length) {
-      const emptyTxt = addSvg('text', { x: cx, y: cy + 44, 'text-anchor': 'middle', fill: subColor, 'font-size': 11, 'font-family': 'monospace' }, svg);
-      emptyTxt.textContent = '0 active loops in OPEN_LOOPS.md';
-    }
+      const groups = { stalled: [], conclusions: [], diamonds: [], lateral: [] };
+      items.forEach(it => (groups[it.ring] || groups.diamonds).push(it));
 
-    items.forEach(it => {
-      const p = pts[it.id];
-      const col = colors[it.ring] || colors.diamonds;
-      const dimmed = isLoomDimmed(it);
-      const selected = selectedLoomId === it.id;
-      const g = addSvg('g', { style: 'cursor:pointer', opacity: dimmed ? '0.26' : '1' }, svg);
-      g.addEventListener('click', () => { selectedLoomId = it.id; renderLoom(); });
+      const pts = {};
+      Object.entries(groups).forEach(([ring, list]) => {
+        list.forEach((it, idx) => {
+          const ang = loomAngle(it, idx, list.length);
+          const r = radii[ring] || 208;
+          pts[it.id] = { x: cx + Math.cos(ang) * r, y: cy + Math.sin(ang) * r };
+        });
+      });
 
-      const starR = 6 + Math.round((Number(it.score) || 0.5) * 6);
-      if (selected) {
-        addSvg('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: starR + 6, fill: 'none', stroke: lblColor, 'stroke-width': 1.6 }, g);
+      Object.entries(groups).forEach(([ring, list]) => {
+        for (let i = 0; i < list.length - 1; i++) {
+          const a = pts[list[i].id], b = pts[list[i + 1].id];
+          addSvg('line', {
+            x1: a.x.toFixed(1), y1: a.y.toFixed(1), x2: b.x.toFixed(1), y2: b.y.toFixed(1),
+            stroke: colors[ring] || colors.diamonds, opacity: '0.26', 'stroke-width': 1.2
+          }, svg);
+        }
+      });
+
+      if (!items.length) {
+        const emptyTxt = addSvg('text', { x: cx, y: cy + 44, 'text-anchor': 'middle', fill: subColor, 'font-size': 11, 'font-family': 'monospace' }, svg);
+        emptyTxt.textContent = '0 active loops in OPEN_LOOPS.md';
       }
-      addSvg('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: starR, fill: col, stroke: day ? '#fffdf8' : '#0c121b', 'stroke-width': 2 }, g);
 
-      if (it.stamp === 'LOCKED') {
-        addSvg('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: 2.8, fill: day ? '#fffdf8' : '#0c121b' }, g);
-      } else if (it.stamp === 'RAZOR_EDGE') {
-        addSvg('rect', {
-          x: (p.x - 2.3).toFixed(1), y: (p.y - 2.3).toFixed(1), width: 4.6, height: 4.6,
-          fill: '#ffffff', transform: `rotate(45 ${p.x.toFixed(1)} ${p.y.toFixed(1)})`
+      items.forEach(it => {
+        const p = pts[it.id];
+        const col = isLoomRedHold(it) ? (day ? '#b91c1c' : '#f87171') : (colors[it.ring] || colors.diamonds);
+        const dimmed = isLoomDimmed(it);
+        const selected = selectedLoomId === it.id;
+        const g = addSvg('g', { class: 'loom-node', tabindex: '0', role: 'button', style: 'cursor:pointer', opacity: dimmed ? '0.26' : '1' }, svg);
+        const tipTitle = addSvg('title', {}, g);
+        tipTitle.textContent = `${it.title || it.id} — ${it.stamp_tooltip || it.formula || it.stamp || ''}`;
+        g.addEventListener('click', () => selectLoomItem(it.id, true));
+        g.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); selectLoomItem(it.id, true); }
+        });
+
+        const starR = 6 + Math.round((Number(it.score) || 0.5) * 6);
+        addSvg('circle', {
+          class: 'loom-node-ring',
+          cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: starR + 6,
+          fill: 'none', stroke: selected ? lblColor : 'transparent', 'stroke-width': 1.6
         }, g);
-      }
+        addSvg('circle', {
+          cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: starR,
+          fill: col, stroke: day ? '#fffdf8' : '#0c121b', 'stroke-width': 2
+        }, g);
 
-      const shortTitle = (it.title || it.id).length > 22 ? (it.title || it.id).slice(0, 21) + '…' : (it.title || it.id);
-      const anchor = p.x < cx - 25 ? 'end' : (p.x > cx + 25 ? 'start' : 'middle');
-      const tx = p.x + (anchor === 'end' ? -13 : (anchor === 'start' ? 13 : 0));
-      const ty = p.y + (anchor === 'middle' ? -14 : 4);
-      const tEl = addSvg('text', { x: tx.toFixed(1), y: ty.toFixed(1), 'text-anchor': anchor, fill: lblColor, 'font-size': 10, 'font-weight': selected ? '700' : '500' }, g);
-      tEl.textContent = shortTitle;
-      const sEl = addSvg('text', { x: tx.toFixed(1), y: (ty + 11).toFixed(1), 'text-anchor': anchor, fill: subColor, 'font-size': 8.5, 'font-family': 'monospace' }, g);
-      sEl.textContent = `${it.domain} · ${Number(it.score || 0).toFixed(2)}`;
-    });
+        if (it.stamp === 'LOCKED') {
+          addSvg('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: 2.8, fill: day ? '#fffdf8' : '#0c121b' }, g);
+        } else if (it.stamp === 'RAZOR_EDGE') {
+          addSvg('rect', {
+            x: (p.x - 2.3).toFixed(1), y: (p.y - 2.3).toFixed(1), width: 4.6, height: 4.6,
+            fill: '#ffffff', transform: `rotate(45 ${p.x.toFixed(1)} ${p.y.toFixed(1)})`
+          }, g);
+        } else if (it.echo_270d) {
+          addSvg('rect', {
+            x: (p.x - 2.1).toFixed(1), y: (p.y - 2.1).toFixed(1), width: 4.2, height: 4.2,
+            fill: '#67e8f9', transform: `rotate(45 ${p.x.toFixed(1)} ${p.y.toFixed(1)})`
+          }, g);
+        }
+
+        const shortTitle = (it.title || it.id).length > 22 ? (it.title || it.id).slice(0, 21) + '…' : (it.title || it.id);
+        const anchor = p.x < cx - 25 ? 'end' : (p.x > cx + 25 ? 'start' : 'middle');
+        const tx = p.x + (anchor === 'end' ? -13 : (anchor === 'start' ? 13 : 0));
+        const ty = p.y + (anchor === 'middle' ? -14 : 4);
+        const tEl = addSvg('text', { x: tx.toFixed(1), y: ty.toFixed(1), 'text-anchor': anchor, fill: lblColor, 'font-size': 10, 'font-weight': selected ? '700' : '500' }, g);
+        tEl.textContent = shortTitle;
+        const sEl = addSvg('text', { x: tx.toFixed(1), y: (ty + 11).toFixed(1), 'text-anchor': anchor, fill: subColor, 'font-size': 8.5, 'font-family': 'monospace' }, g);
+        sEl.textContent = `${it.domain} · ${Number(it.score || 0).toFixed(2)}`;
+      });
+    }
 
     // Interactive Card Deck
     const cardsEl = document.getElementById('loom-cards');
-    if (!items.length) {
-      cardsEl.innerHTML = `<div class="muted">No active open loops in OPEN_LOOPS.md. Run <span class="mono">wm-loom scan</span> or click Refresh.</div>`;
+    if (loomLoading) {
+      cardsEl.innerHTML = '<div class="loom-skeleton"></div><div class="loom-skeleton"></div><div class="loom-skeleton"></div>';
+    } else if (!items.length) {
+      cardsEl.innerHTML = '';
+      const emptyBox = document.createElement('div');
+      emptyBox.className = 'col';
+      emptyBox.innerHTML = `<div class="muted">${loom.available ? 'No active open loops in OPEN_LOOPS.md.' : 'OPEN_LOOPS.md offline fallback (read-only).'}</div>`;
+      const emptyActs = document.createElement('div');
+      emptyActs.className = 'row';
+      const showOv = document.createElement('button');
+      showOv.className = 'btn sm';
+      showOv.textContent = loomIncludeAll ? 'Hide Overflow' : 'Show Overflow';
+      showOv.addEventListener('click', () => {
+        loomIncludeAll = !loomIncludeAll;
+        refreshLoom();
+      });
+      emptyActs.appendChild(showOv);
+      emptyBox.appendChild(emptyActs);
+      cardsEl.appendChild(emptyBox);
     } else {
       cardsEl.innerHTML = '';
       for (const it of items) {
         const card = document.createElement('div');
+        card.setAttribute('data-loom-id', it.id);
+        card.tabIndex = 0;
         const dimmed = isLoomDimmed(it);
         const selected = selectedLoomId === it.id;
-        card.className = `loom-card ring-${it.ring || 'diamonds'}` + (selected ? ' selected' : '') + (dimmed ? ' dimmed' : '');
-        const stampCls = it.stamp === 'LOCKED' ? 'sea' : (it.stamp === 'RAZOR_EDGE' ? 'red' : 'gold');
+        const redHold = isLoomRedHold(it);
+        const cState = loomCardState[it.id] || { status: 'active' };
+        const isPending = cState.status === 'pending' || loomBusyId === it.id;
+        const isErr = cState.status === 'error';
+        card.className = `loom-card ring-${it.ring || 'diamonds'}`
+          + (selected ? ' selected' : '')
+          + (dimmed ? ' dimmed' : '')
+          + (redHold ? ' is-red-hold' : '')
+          + (it.overflow ? ' is-overflow' : '')
+          + (isPending ? ' is-pending' : '')
+          + (isErr ? ' is-error' : '');
+
         const ringCls = it.ring === 'stalled' ? 'gold' : (it.ring === 'conclusions' ? 'cyan' : (it.ring === 'lateral' ? 'red' : 'lav'));
+        const stampsHtml = loomItemStamps(it).map(st => {
+          const m = loomStampMeta(st, it);
+          return `<span class="pill ${m.cls}" style="font-size:9px;" title="${escHtml(m.tip)}">${escHtml(m.label)}</span>`;
+        }).join('');
+        const formulaLine = it.stamp_tooltip || it.formula || '';
         card.innerHTML = `
-          <div class="between">
-            <div class="row" style="gap:5px;">
+          <div class="between" style="gap:4px;">
+            <div class="loom-stamp-row">
               <span class="pill ${ringCls}" style="font-size:9px;">${escHtml(it.ring || 'open')}</span>
-              <span class="pill ${stampCls}" style="font-size:9px;">${escHtml(it.stamp || 'SENSITIVE')}</span>
+              ${stampsHtml}
+              ${it.overflow ? '<span class="pill lav" style="font-size:9px;">overflow</span>' : ''}
               <span class="mono dim">${escHtml(it.domain)} · ${escHtml(it.age)}</span>
             </div>
             <span class="mono" style="color:var(--ink);font-weight:700;">${Number(it.score || 0).toFixed(2)}</span>
           </div>
           <div class="loom-title">${escHtml(it.title)}</div>
-          ${it.summary ? `<div class="muted" style="font-size:11px;margin-bottom:4px;">${escHtml(it.summary)}</div>` : ''}
+          ${it.summary ? `<div class="muted" style="font-size:11px;margin-bottom:3px;">${escHtml(it.summary)}</div>` : ''}
+          ${formulaLine ? `<div class="loom-formula" title="${escHtml(formulaLine)}">${escHtml(formulaLine)}</div>` : ''}
           <div class="between" style="margin-bottom:6px;">
             <span class="mono dim">${escHtml(it.id)}</span>
             <span class="mono dim">${escHtml(it.source_label || 'no primary link')}</span>
           </div>
         `;
         card.addEventListener('click', (ev) => {
-          if (ev.target.closest('button')) return;
-          selectedLoomId = it.id;
-          renderLoom();
+          if (ev.target.closest('button') || ev.target.closest('input') || ev.target.closest('select')) return;
+          selectLoomItem(it.id, true);
         });
 
         const acts = document.createElement('div');
         acts.className = 'row';
-        const isBusy = loomBusyId === it.id;
-        for (const [label, act, cls] of [['Promote', 'promote', 'run'], ['Snooze', 'snooze', 'gold'], ['Resolve', 'resolve', 'danger']]) {
-          const btn = document.createElement('button');
-          btn.className = 'btn sm ' + cls;
-          btn.textContent = isBusy ? `${label}…` : label;
-          btn.disabled = isBusy;
-          btn.addEventListener('click', (ev) => {
+        acts.style.gap = '5px';
+
+        if (redHold) {
+          // RED_HOLD Guard: ONLY Open Source (if safe link) / Snooze active; zero promote/resolve/archive/send triggers
+          if (it.source_link || it.source_label) {
+            const srcBtn = document.createElement('button');
+            srcBtn.className = 'btn sm';
+            srcBtn.textContent = 'Open Source';
+            srcBtn.title = String(it.source_link || it.source_label);
+            srcBtn.disabled = isPending;
+            srcBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              toast(`Source: ${it.source_link || it.source_label}`);
+            });
+            acts.appendChild(srcBtn);
+          }
+          const snzBtn = document.createElement('button');
+          snzBtn.className = 'btn sm gold';
+          snzBtn.innerHTML = isPending && cState.action === 'snooze' ? '<span class="loom-spinner"></span>Snooze…' : 'Snooze';
+          snzBtn.disabled = isPending || !loom.available;
+          snzBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            runLoomAction(it.id, act);
+            runLoomAction(it.id, 'snooze');
           });
-          acts.appendChild(btn);
+          acts.appendChild(snzBtn);
+          const guardNote = document.createElement('span');
+          guardNote.className = 'mono dim';
+          guardNote.style.fontSize = '10px';
+          guardNote.textContent = 'RED_LANE=HOLD read-only';
+          acts.appendChild(guardNote);
+        } else {
+          const promBtn = document.createElement('button');
+          promBtn.className = 'btn sm run';
+          promBtn.innerHTML = isPending && cState.action === 'promote' ? '<span class="loom-spinner"></span>Promote…' : 'Promote';
+          promBtn.disabled = isPending || !loom.available;
+          promBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            runLoomAction(it.id, 'promote');
+          });
+          acts.appendChild(promBtn);
+
+          const snzBtn = document.createElement('button');
+          snzBtn.className = 'btn sm gold';
+          snzBtn.innerHTML = isPending && cState.action === 'snooze' ? '<span class="loom-spinner"></span>Snooze…' : 'Snooze';
+          snzBtn.disabled = isPending || !loom.available;
+          snzBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            runLoomAction(it.id, 'snooze');
+          });
+          acts.appendChild(snzBtn);
+
+          const armed = loomArchiveArmedId === it.id;
+          const archBtn = document.createElement('button');
+          archBtn.className = 'btn sm' + (armed ? ' arm-confirm' : '');
+          archBtn.innerHTML = isPending && cState.action === 'archive'
+            ? '<span class="loom-spinner"></span>Archive…'
+            : (armed ? 'Confirm Archive?' : 'Archive');
+          archBtn.title = armed ? 'Click again or press a to archive (Esc cancels)' : 'Two-click archive (a)';
+          archBtn.disabled = isPending || !loom.available;
+          archBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            if (loomArchiveArmedId === it.id) {
+              runLoomAction(it.id, 'archive');
+            } else {
+              loomArchiveArmedId = it.id;
+              renderLoom();
+            }
+          });
+          acts.appendChild(archBtn);
+        }
+        if (cState.status === 'ack') {
+          const ack = document.createElement('span');
+          ack.className = 'pill sea';
+          ack.style.fontSize = '9px';
+          ack.textContent = `✓ ${cState.action} ack`;
+          acts.appendChild(ack);
         }
         card.appendChild(acts);
+
+        if (!redHold) {
+          const resRow = document.createElement('div');
+          resRow.className = 'loom-resolve-row';
+          const refInp = document.createElement('input');
+          refInp.type = 'text';
+          refInp.className = 'inp loom-ref-input';
+          refInp.placeholder = 'cockpit-ui';
+          refInp.setAttribute('data-loom-ref', it.id);
+          refInp.setAttribute('aria-label', `Resolve ref for ${it.id}`);
+          refInp.value = loomResolveRefs[it.id] != null ? loomResolveRefs[it.id] : 'cockpit-ui';
+          refInp.disabled = isPending || !loom.available;
+          refInp.addEventListener('input', () => { loomResolveRefs[it.id] = refInp.value; });
+          refInp.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter') {
+              ev.preventDefault();
+              runLoomAction(it.id, 'resolve', { ref: refInp.value });
+            } else if (ev.key === 'Escape') {
+              refInp.blur();
+            }
+          });
+          const resBtn = document.createElement('button');
+          resBtn.className = 'btn sm danger';
+          resBtn.innerHTML = isPending && cState.action === 'resolve' ? '<span class="loom-spinner"></span>Resolve…' : 'Resolve';
+          resBtn.disabled = isPending || !loom.available;
+          resBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            runLoomAction(it.id, 'resolve', { ref: refInp.value });
+          });
+          resRow.appendChild(refInp);
+          resRow.appendChild(resBtn);
+          card.appendChild(resRow);
+        }
+
+        if (isErr) {
+          const errBar = document.createElement('div');
+          errBar.className = 'loom-err-bar';
+          const msgSpan = document.createElement('span');
+          msgSpan.textContent = `${cState.errorCode || 'ERR_WM_LOOM_FAILED'}: ${cState.errorMsg || 'Action failed'}`;
+          errBar.appendChild(msgSpan);
+          if (cState.action && (!redHold || cState.action === 'snooze')) {
+            const retryBtn = document.createElement('button');
+            retryBtn.className = 'btn sm';
+            retryBtn.style.padding = '2px 6px';
+            retryBtn.textContent = 'Retry';
+            retryBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              runLoomAction(it.id, cState.action);
+            });
+            errBar.appendChild(retryBtn);
+          }
+          card.appendChild(errBar);
+        }
+
         cardsEl.appendChild(card);
       }
     }
@@ -2274,21 +3006,96 @@
   });
 
   document.querySelectorAll('[data-loom-lens]').forEach(b => {
-    b.addEventListener('click', () => {
-      loomLens = b.getAttribute('data-loom-lens') || 'all';
-      document.querySelectorAll('[data-loom-lens]').forEach(x => x.classList.toggle('active', x === b));
-      renderLoom();
-    });
+    b.addEventListener('click', () => setLoomLens(b.getAttribute('data-loom-lens') || 'all'));
   });
 
-  document.getElementById('btn-loom-refresh').addEventListener('click', async () => {
-    try {
-      const loom = await callServerTool('wm_xp_get_loom', {});
-      if (state) state.loom = loom;
-      render();
-      toast(`Synced OPEN_LOOPS (${(loom.items || []).length} active)`);
-    } catch (e) {
-      toast('Standalone preview mode (no MCP host)', false);
+  document.getElementById('btn-loom-view').addEventListener('click', () => {
+    setLoomViewMode(loomViewMode === 'polar' ? 'ledger' : 'polar');
+  });
+
+  document.getElementById('btn-loom-rewind').addEventListener('click', () => rewindLoomSelection());
+
+  document.getElementById('btn-loom-stars').addEventListener('click', () => {
+    loomIncludeStars = !loomIncludeStars;
+    refreshLoom();
+  });
+
+  document.getElementById('btn-loom-overflow').addEventListener('click', () => {
+    loomIncludeAll = !loomIncludeAll;
+    refreshLoom();
+  });
+
+  document.getElementById('btn-loom-refresh').addEventListener('click', () => refreshLoom());
+
+  // Global keyboard shortcuts for Wedge B Loom Card (ignored inside editable fields)
+  document.addEventListener('keydown', (ev) => {
+    if (activeTab !== 'loom') return;
+    const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'select' || tag === 'textarea' || (ev.target && ev.target.isContentEditable)) {
+      if (ev.key === 'Escape') {
+        ev.target.blur();
+        if (loomArchiveArmedId) { loomArchiveArmedId = null; renderLoom(); }
+      }
+      return;
+    }
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    const key = ev.key;
+    const visible = getLoomVisibleItems();
+    const curIdx = Math.max(0, visible.findIndex(it => it.id === selectedLoomId));
+    const current = visible[curIdx] || null;
+
+    if (key === 'j') {
+      if (visible.length) {
+        ev.preventDefault();
+        selectLoomItem(visible[(curIdx + 1) % visible.length].id, true);
+      }
+    } else if (key === 'k') {
+      if (visible.length) {
+        ev.preventDefault();
+        selectLoomItem(visible[(curIdx - 1 + visible.length) % visible.length].id, true);
+      }
+    } else if (key === 'v') {
+      ev.preventDefault();
+      setLoomViewMode(loomViewMode === 'polar' ? 'ledger' : 'polar');
+    } else if (key === 'z') {
+      ev.preventDefault();
+      rewindLoomSelection();
+    } else if (key === 'Escape') {
+      if (loomArchiveArmedId) {
+        loomArchiveArmedId = null;
+        renderLoom();
+      } else if (current && loomCardState[current.id] && loomCardState[current.id].status === 'error') {
+        delete loomCardState[current.id];
+        renderLoom();
+      }
+    } else if (key >= '1' && key <= '5') {
+      ev.preventDefault();
+      setLoomLens(LOOM_LENS_KEYS[parseInt(key, 10) - 1]);
+    } else if (current && key === 'p') {
+      ev.preventDefault();
+      runLoomAction(current.id, 'promote');
+    } else if (current && key === 's') {
+      ev.preventDefault();
+      runLoomAction(current.id, 'snooze');
+    } else if (current && key === 'a') {
+      ev.preventDefault();
+      if (isLoomRedHold(current)) {
+        toast('ERR_RED_HOLD_BLOCKED: read-only item', true);
+      } else if (loomArchiveArmedId === current.id) {
+        runLoomAction(current.id, 'archive');
+      } else {
+        loomArchiveArmedId = current.id;
+        renderLoom();
+        toast(`Press 'a' again to archive ${current.id} (Esc cancels)`);
+      }
+    } else if (current && key === 'r') {
+      ev.preventDefault();
+      if (isLoomRedHold(current)) {
+        toast('ERR_RED_HOLD_BLOCKED: read-only item', true);
+      } else {
+        const refEl = document.querySelector(`[data-loom-ref="${current.id}"]`);
+        if (refEl) { refEl.focus(); refEl.select(); }
+      }
     }
   });
 

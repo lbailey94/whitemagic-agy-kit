@@ -65,9 +65,15 @@ def default_lakshmi_dir() -> Path:
 
 DEFAULT_OPEN_LOOPS_PATH = Path("/home/lucas/SharedWorkspace/OPEN_LOOPS.md")
 DEFAULT_WM_LOOM_BIN = Path("/home/lucas/.local/bin/wm-loom")
-ALLOWED_LOOM_ACTIONS = ("promote", "snooze", "resolve")
+DEFAULT_ACI_STATE_PATH = Path("/home/lucas/.local/share/whitemagic/aci_state.json")
+DEFAULT_GALAXY_6D_PATH = Path("/home/lucas/.local/share/whitemagic/gen3/galaxy_6d.json")
+LOOM_STALE_HOURS = 36.0
+LOOM_STARS_MAX = 250
+ALLOWED_LOOM_ACTIONS = ("promote", "snooze", "resolve", "archive")
 LOOM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,79}$")
 LOOM_REF_RE = re.compile(r"^[A-Za-z0-9._:/@-]{1,120}$")
+_RED_HOLD_RE = re.compile(r"\bRED_LANE\s*=\s*HOLD\b|\bRED_HOLD\b", re.IGNORECASE)
+_ECHO_270D_RE = re.compile(r"loom-echo-|\bh3\s*/\s*m6\b|\becho[_-]?270d\b", re.IGNORECASE)
 
 _LOOM_ITEM_RE = re.compile(
     r"^- \*\*`(?P<id>[^`]+)`\*\* \((?P<score>[0-9.]+), `(?P<domain>[^`]+)`, (?P<age>[^)]+)\) "
@@ -91,6 +97,20 @@ def default_wm_loom_bin() -> Path:
     if env:
         return Path(env).expanduser()
     return DEFAULT_WM_LOOM_BIN
+
+
+def default_aci_state_path() -> Path:
+    env = os.environ.get("WM_LOOM_ACI_PATH")
+    if env:
+        return Path(env).expanduser()
+    return DEFAULT_ACI_STATE_PATH
+
+
+def default_galaxy_6d_path() -> Path:
+    env = os.environ.get("WM_LOOM_GALAXY_PATH")
+    if env:
+        return Path(env).expanduser()
+    return DEFAULT_GALAXY_6D_PATH
 
 
 def xp_required_for_level(level: int) -> int:
@@ -1024,14 +1044,223 @@ def _loom_age_hours(age_str: str) -> float:
     return n * {"h": 1.0, "d": 24.0, "m": 1.0 / 60.0}[u]
 
 
+def _parse_iso_dt(ts: str) -> datetime | None:
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _read_aci_state(aci_path: Path | None = None) -> dict[str, Any]:
+    path = aci_path or default_aci_state_path()
+    uninit: dict[str, Any] = {
+        "status": "uninit",
+        "schema": "",
+        "alpha_t": None,
+        "eff_k": None,
+        "last_eff_k": None,
+        "last_threshold": None,
+        "updates": 0,
+        "updated_at": "",
+        "pill": "ACI uninit",
+        "tooltip": f"aci_state.json unavailable ({path.name}); using default view",
+    }
+    if not path.is_file():
+        return uninit
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return uninit
+    if not isinstance(data, dict):
+        return uninit
+
+    def _opt_float(val: Any) -> float | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    def _opt_int(val: Any) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
+
+    alpha_t = _opt_float(data.get("alpha_t"))
+    eff_k = _opt_int(data.get("last_eff_k"))
+    last_threshold = _opt_float(data.get("last_threshold"))
+    updates = _opt_int(data.get("updates"))
+    updated_at = str(data.get("updated_at") or "").strip()
+    schema = str(data.get("schema") or "").strip()
+
+    parts: list[str] = []
+    if alpha_t is not None:
+        parts.append(f"α={alpha_t:.3f}")
+    if eff_k is not None:
+        parts.append(f"k={eff_k}")
+    if last_threshold is not None:
+        parts.append(f"τ={last_threshold:.3f}")
+    pill = " ".join(parts) if parts else "ACI ok"
+    tooltip = (
+        f"ACI_CAP: {pill} · updates={updates if updates is not None else 0}"
+        + (f" · updated={updated_at}" if updated_at else "")
+    )
+    return {
+        "status": "ok",
+        "schema": schema,
+        "alpha_t": alpha_t,
+        "eff_k": eff_k,
+        "last_eff_k": eff_k,
+        "last_threshold": last_threshold,
+        "updates": updates if updates is not None else 0,
+        "updated_at": updated_at,
+        "pill": pill,
+        "tooltip": tooltip,
+    }
+
+
+def _project_galaxy_stars(galaxy_path: Path | None = None, max_points: int = LOOM_STARS_MAX) -> list[list[float | int]]:
+    """Privacy-safe numeric-only 4-tuple projection [nx, ny, c, s] from galaxy_6d.json."""
+    path = galaxy_path or default_galaxy_6d_path()
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return []
+    if not isinstance(raw, list) or not raw:
+        return []
+
+    pts: list[tuple[float, float, int, float]] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            x = float(entry["x"])
+            y = float(entry["y"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        c_raw = entry.get("constellation", 0)
+        try:
+            c = int(c_raw) if not isinstance(c_raw, bool) else 0
+        except (TypeError, ValueError):
+            c = 0
+        try:
+            sigma = float(entry.get("sigma", 0.5))
+        except (TypeError, ValueError):
+            sigma = 0.5
+        try:
+            omega = float(entry.get("omega", 0.0))
+        except (TypeError, ValueError):
+            omega = 0.0
+        size = round(max(0.4, min(3.0, sigma * 1.4 + min(1.0, max(0.0, omega) / 10.0))), 3)
+        pts.append((x, y, c, size))
+
+    if not pts:
+        return []
+
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span_x = (max_x - min_x) or 1.0
+    span_y = (max_y - min_y) or 1.0
+
+    cap = max(1, min(int(max_points), LOOM_STARS_MAX))
+    if len(pts) > cap:
+        if cap == 1:
+            selected = [pts[0]]
+        else:
+            selected = [pts[(i * (len(pts) - 1)) // (cap - 1)] for i in range(cap)]
+    else:
+        selected = pts
+
+    out: list[list[float | int]] = []
+    for x, y, c, size in selected:
+        nx = 0.5 if max_x == min_x else round(max(0.0, min(1.0, (x - min_x) / span_x)), 4)
+        ny = 0.5 if max_y == min_y else round(max(0.0, min(1.0, (y - min_y) / span_y)), 4)
+        out.append([nx, ny, c, size])
+    return out
+
+
 def _loom_stamp_epistemic(has_primary_link: bool, age_h: float, ring: str) -> str:
+    """Backwards-compatible base stamp under wm-epistemic/1.0."""
     if has_primary_link and age_h <= 168.0:
         return "LOCKED"
     if has_primary_link and age_h > 168.0:
         return "RAZOR_EDGE"
-    if ring == "conclusions":
-        return "SENSITIVE"
     return "SENSITIVE"
+
+
+def _loom_epistemic_bundle(
+    has_primary_link: bool,
+    age_h: float,
+    ring: str,
+    *,
+    thread_id: str = "",
+    text: str = "",
+    source_url: str = "",
+) -> dict[str, Any]:
+    base_stamp = _loom_stamp_epistemic(has_primary_link, age_h, ring)
+    haystack = f"{thread_id} {text} {source_url}"
+    red_hold = bool(_RED_HOLD_RE.search(haystack))
+    echo_270d = bool(_ECHO_270D_RE.search(haystack))
+
+    age_disp = round(age_h, 1)
+    stamp_details: dict[str, str] = {}
+    stamps: list[str] = []
+
+    if base_stamp == "LOCKED":
+        stamps.append("LOCKED")
+        stamp_details["LOCKED"] = f"has_primary_link=True && age_h={age_disp}<=168"
+    elif base_stamp == "RAZOR_EDGE":
+        stamps.append("RAZOR_EDGE")
+        stamp_details["RAZOR_EDGE"] = f"has_primary_link=True && age_h={age_disp}>168"
+    else:
+        stamps.append("SENSITIVE")
+        stamp_details["SENSITIVE"] = (
+            "ring=conclusions" if ring == "conclusions" and has_primary_link else f"has_primary_link={has_primary_link}"
+        )
+
+    if ring == "conclusions" and "SENSITIVE" not in stamps:
+        stamps.append("SENSITIVE")
+        stamp_details["SENSITIVE"] = "ring=conclusions"
+
+    if echo_270d:
+        stamps.append("ECHO_270D")
+        stamp_details["ECHO_270D"] = "id/text/link matches loom-echo- or h3/m6"
+
+    if red_hold:
+        stamps.append("RED_HOLD")
+        stamp_details["RED_HOLD"] = "matches RED_LANE=HOLD / RED_HOLD; read-only in Wedge B"
+
+    formula = " | ".join(f"{name}: {stamp_details[name]}" for name in stamps)
+    primary_stamp = "RED_HOLD" if red_hold else base_stamp
+
+    return {
+        "stamp": primary_stamp,
+        "stamps": stamps,
+        "stamp_schema": "wm-epistemic/1.0",
+        "red_hold": red_hold,
+        "echo_270d": echo_270d,
+        "stamp_tooltip": formula,
+        "formula": formula,
+        "stamp_details": stamp_details,
+    }
 
 
 def _loom_lens_tags(domain: str, ring: str) -> list[str]:
@@ -1048,9 +1277,172 @@ def _loom_lens_tags(domain: str, ring: str) -> list[str]:
     return sorted(set(tags))
 
 
-def read_open_loops(open_loops_path: Path | None = None) -> dict[str, Any]:
-    """Parse OPEN_LOOPS.md into structured constellation/card payload with graceful fallback."""
+def _loom_bucket_to_ring(bucket: str) -> str:
+    b = str(bucket or "").lower()
+    if "stalled" in b:
+        return "stalled"
+    if "conclusion" in b:
+        return "conclusions"
+    if "lateral" in b:
+        return "lateral"
+    return "diamonds"
+
+
+def _loom_format_age(age_h: float) -> str:
+    if age_h < 1.0:
+        return f"{max(1, int(round(age_h * 60.0)))}m"
+    if age_h < 48.0:
+        return f"{int(round(age_h))}h"
+    return f"{int(round(age_h / 24.0))}d"
+
+
+def _load_overflow_items(
+    existing_ids: set[str],
+    *,
+    wm_loom_bin: Path | None = None,
+    ref_now: datetime,
+    runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    loom_bin = wm_loom_bin or default_wm_loom_bin()
+    if os.access(loom_bin, os.X_OK):
+        cmd = [str(loom_bin), "list", "--all", "--json"]
+    else:
+        cmd = [sys.executable, str(loom_bin), "list", "--all", "--json"]
+
+    if runner is not None:
+        rc, stdout, stderr = runner(cmd)
+    else:
+        if not loom_bin.is_file():
+            return [], f"ERR_WM_LOOM_NOT_FOUND: {loom_bin}"
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            rc, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [], f"ERR_WM_LOOM_EXEC: {exc}"
+
+    if rc != 0:
+        return [], f"ERR_WM_LOOM_FAILED: {(stderr or stdout or f'exit {rc}').strip()}"
+
+    try:
+        parsed = json.loads(stdout)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return [], f"ERR_WM_LOOM_JSON: {exc}"
+
+    if isinstance(parsed, dict):
+        raw_items = parsed.get("items") or parsed.get("threads") or []
+    elif isinstance(parsed, list):
+        raw_items = parsed
+    else:
+        return [], "ERR_WM_LOOM_JSON: unexpected payload type"
+
+    overflow: list[dict[str, Any]] = []
+    seen = set(existing_ids)
+    for row in raw_items:
+        if not isinstance(row, dict):
+            continue
+        tid = str(row.get("thread_id") or row.get("id") or "").strip()
+        if not tid or tid in seen:
+            continue
+        seen.add(tid)
+
+        ring = str(row.get("ring") or _loom_bucket_to_ring(str(row.get("bucket") or "")))
+        domain = str(row.get("galaxy") or row.get("domain") or "general").strip()
+        title = str(row.get("title") or tid).strip()
+        summary = str(row.get("summary") or "").strip()
+        try:
+            score = float(row.get("score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+
+        sources = row.get("sources") if isinstance(row.get("sources"), list) else []
+        source_url = str(row.get("source_url") or "")
+        source_label = str(row.get("source_label") or "")
+        source_refs: list[str] = []
+        for s in sources:
+            if isinstance(s, dict) and s.get("ref"):
+                sref = str(s["ref"])
+                source_refs.append(sref)
+                if not source_url:
+                    source_url = sref
+                    source_label = Path(sref.replace("file://", "")).name or str(s.get("kind") or "source")
+            elif isinstance(s, str) and s.strip():
+                source_refs.append(s.strip())
+                if not source_url:
+                    source_url = s.strip()
+
+        dt = _parse_iso_dt(str(row.get("last_touched") or row.get("first_seen") or ""))
+        if dt is not None:
+            age_h = max(0.0, (ref_now - dt).total_seconds() / 3600.0)
+            age_str = _loom_format_age(age_h)
+        elif row.get("age"):
+            age_str = str(row["age"])
+            age_h = _loom_age_hours(age_str)
+        else:
+            age_h = 24.0
+            age_str = "24h"
+
+        meta_text = " ".join(
+            [
+                title,
+                summary,
+                str(row.get("bucket") or ""),
+                str(row.get("status") or ""),
+                str(row.get("hologram_cluster") or ""),
+                " ".join(source_refs),
+            ]
+        )
+        ep = _loom_epistemic_bundle(
+            bool(source_url),
+            age_h,
+            ring,
+            thread_id=tid,
+            text=meta_text,
+            source_url=source_url,
+        )
+        overflow.append({
+            "id": tid,
+            "score": round(score, 3),
+            "domain": domain,
+            "age": age_str,
+            "age_hours": round(age_h, 1),
+            "ring": ring,
+            "status": str(row.get("status") or "open"),
+            "title": title,
+            "summary": summary[:220],
+            "source_label": source_label,
+            "source_url": source_url,
+            "lenses": _loom_lens_tags(domain, ring),
+            "overflow": True,
+            **ep,
+        })
+
+    return overflow, ""
+
+
+def read_open_loops(
+    open_loops_path: Path | None = None,
+    *,
+    aci_path: Path | None = None,
+    galaxy_path: Path | None = None,
+    wm_loom_bin: Path | None = None,
+    include_all: bool = False,
+    include_stars: bool = False,
+    now: datetime | None = None,
+    runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Parse OPEN_LOOPS.md + aci_state.json with wm-epistemic/1.0 stamps and opt-in overflow/stars."""
     path = open_loops_path or default_open_loops_path()
+    ref_now = (now.astimezone(timezone.utc) if now is not None and now.tzinfo is not None else (now.replace(tzinfo=timezone.utc) if now is not None else datetime.now(timezone.utc)))
+    aci = _read_aci_state(aci_path)
+    stars = _project_galaxy_stars(galaxy_path) if include_stars else []
+
     empty_counts = {
         "stalled": 0,
         "conclusions": 0,
@@ -1060,7 +1452,16 @@ def read_open_loops(open_loops_path: Path | None = None) -> dict[str, Any]:
         "recently_closed": 0,
     }
     if not path.is_file():
-        return {
+        aci_dt = _parse_iso_dt(aci.get("updated_at", ""))
+        age_h = round(max(0.0, (ref_now - aci_dt).total_seconds() / 3600.0), 1) if aci_dt else None
+        stale = bool(age_h is not None and age_h > LOOM_STALE_HOURS)
+        overflow_items: list[dict[str, Any]] = []
+        overflow_error = ""
+        if include_all:
+            overflow_items, overflow_error = _load_overflow_items(
+                set(), wm_loom_bin=wm_loom_bin, ref_now=ref_now, runner=runner
+            )
+        out: dict[str, Any] = {
             "schema": "wm-open-loops/1.0",
             "available": False,
             "source": str(path),
@@ -1070,7 +1471,19 @@ def read_open_loops(open_loops_path: Path | None = None) -> dict[str, Any]:
             "items": [],
             "recently_closed": [],
             "ring_counts": empty_counts,
+            "aci": aci,
+            "age_h": age_h,
+            "stale": stale,
+            "stale_threshold_h": LOOM_STALE_HOURS,
+            "include_all": bool(include_all),
+            "overflow_items": overflow_items,
+            "all_count": len(overflow_items),
+            "include_stars": bool(include_stars),
+            "stars": stars,
         }
+        if overflow_error:
+            out["overflow_error"] = overflow_error
+        return out
 
     try:
         text = path.read_text(encoding="utf-8")
@@ -1085,6 +1498,15 @@ def read_open_loops(open_loops_path: Path | None = None) -> dict[str, Any]:
             "items": [],
             "recently_closed": [],
             "ring_counts": empty_counts,
+            "aci": aci,
+            "age_h": None,
+            "stale": False,
+            "stale_threshold_h": LOOM_STALE_HOURS,
+            "include_all": bool(include_all),
+            "overflow_items": [],
+            "all_count": 0,
+            "include_stars": bool(include_stars),
+            "stars": stars,
             "error": str(exc),
         }
 
@@ -1146,7 +1568,15 @@ def read_open_loops(open_loops_path: Path | None = None) -> dict[str, Any]:
         summary = _LOOM_LINK_RE.sub("", rest).strip(" —-*`")
         age_h = _loom_age_hours(m.group("age"))
         ring = section or "diamonds"
-        stamp = _loom_stamp_epistemic(bool(source_url), age_h, ring)
+        title = m.group("title").strip()
+        ep = _loom_epistemic_bundle(
+            bool(source_url),
+            age_h,
+            ring,
+            thread_id=m.group("id"),
+            text=f"{title} {rest} {m.group('domain')}",
+            source_url=source_url,
+        )
 
         items.append({
             "id": m.group("id"),
@@ -1155,13 +1585,30 @@ def read_open_loops(open_loops_path: Path | None = None) -> dict[str, Any]:
             "age": m.group("age"),
             "age_hours": round(age_h, 1),
             "ring": ring,
-            "title": m.group("title").strip(),
+            "title": title,
             "summary": summary[:220],
             "source_label": source_label,
             "source_url": source_url,
-            "stamp": stamp,
             "lenses": _loom_lens_tags(m.group("domain"), ring),
+            **ep,
         })
+
+    ref_dt = _parse_iso_dt(updated_at) or _parse_iso_dt(aci.get("updated_at", ""))
+    if ref_dt is None:
+        try:
+            ref_dt = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        except OSError:
+            ref_dt = None
+    doc_age_h = round(max(0.0, (ref_now - ref_dt).total_seconds() / 3600.0), 1) if ref_dt is not None else None
+    stale = bool(doc_age_h is not None and doc_age_h > LOOM_STALE_HOURS)
+
+    overflow_items = []
+    overflow_error = ""
+    if include_all:
+        existing_ids = {it["id"] for it in items}
+        overflow_items, overflow_error = _load_overflow_items(
+            existing_ids, wm_loom_bin=wm_loom_bin, ref_now=ref_now, runner=runner
+        )
 
     ring_counts = {
         "stalled": sum(1 for it in items if it["ring"] == "stalled"),
@@ -1172,7 +1619,7 @@ def read_open_loops(open_loops_path: Path | None = None) -> dict[str, Any]:
         "recently_closed": len(closed),
     }
 
-    return {
+    result: dict[str, Any] = {
         "schema": "wm-open-loops/1.0",
         "available": True,
         "source": str(path),
@@ -1182,7 +1629,19 @@ def read_open_loops(open_loops_path: Path | None = None) -> dict[str, Any]:
         "items": items,
         "recently_closed": closed,
         "ring_counts": ring_counts,
+        "aci": aci,
+        "age_h": doc_age_h,
+        "stale": stale,
+        "stale_threshold_h": LOOM_STALE_HOURS,
+        "include_all": bool(include_all),
+        "overflow_items": overflow_items,
+        "all_count": len(items) + len(overflow_items),
+        "include_stars": bool(include_stars),
+        "stars": stars,
     }
+    if overflow_error:
+        result["overflow_error"] = overflow_error
+    return result
 
 
 def loom_action(
@@ -1196,7 +1655,7 @@ def loom_action(
     open_loops_path: Path | None = None,
     runner: Callable[[list[str]], tuple[int, str, str]] | None = None,
 ) -> dict[str, Any]:
-    """Execute a validated wm-loom one-click action (promote/snooze/resolve) with zero shell."""
+    """Execute a validated wm-loom one-click action (promote/snooze/resolve/archive) with zero shell."""
     act = str(action or "").strip().lower()
     if act not in ALLOWED_LOOM_ACTIONS:
         return {
@@ -1212,6 +1671,19 @@ def loom_action(
             "code": "ERR_INVALID_LOOM_ID",
             "error": f"ERR_INVALID_LOOM_ID: invalid thread_id {thread_id!r}",
         }
+
+    # RED_HOLD guard: allow only snooze/inspection on RED_LANE=HOLD items
+    if act != "snooze":
+        current = read_open_loops(open_loops_path)
+        for item in current.get("items") or []:
+            if item.get("id") == tid and item.get("red_hold"):
+                return {
+                    "ok": False,
+                    "code": "ERR_RED_HOLD_BLOCKED",
+                    "error": f"ERR_RED_HOLD_BLOCKED: {tid} is marked RED_LANE=HOLD; only snooze or inspection allowed",
+                    "action": act,
+                    "thread_id": tid,
+                }
 
     sub_args: list[str] = [act, tid]
     days_val: int | None = None
