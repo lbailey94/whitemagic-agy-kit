@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -332,6 +333,7 @@ def collect_live_cockpit(now: float | None = None) -> dict[str, Any]:
             "active": None,
             "workers": [],
             "spool": spool_status(),
+            "session_restore": session_restore_status(),
         }
 
     _, active_tp, active_surf = candidates[0]
@@ -443,6 +445,7 @@ def collect_live_cockpit(now: float | None = None) -> dict[str, Any]:
         "active": active_payload,
         "workers": workers,
         "spool": spool_status(),
+        "session_restore": session_restore_status(),
     }
 
 
@@ -932,3 +935,286 @@ def action_recall(body: dict[str, Any], handoff_cache_dir: Path) -> tuple[int, d
     if warn:
         payload["warning"] = warn
     return 200, payload
+
+
+def _session_restore_db_path() -> Path:
+    env_path = os.environ.get("WM_SESSION_RESTORE_DB", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return Path.home() / ".local" / "share" / "whitemagic" / "session_restore.db"
+
+
+def _open_session_restore_ro(db_path: Path) -> sqlite3.Connection:
+    resolved = db_path.resolve()
+    return sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, timeout=2.0)
+
+
+def session_restore_status() -> dict[str, Any]:
+    """Return fast (<15ms) read-only summary of session_restore.db."""
+    t0 = time.perf_counter()
+    db_path = _session_restore_db_path()
+    base: dict[str, Any] = {
+        "ok": False,
+        "sessions": 0,
+        "turns": 0,
+        "vaulted": 0,
+        "file_edges": 0,
+        "embeddings": 0,
+        "db_size_mb": 0.0,
+        "elapsed_ms": 0.0,
+    }
+    if not db_path.is_file():
+        base["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+        return base
+
+    try:
+        base["db_size_mb"] = round(db_path.stat().st_size / (1024 * 1024), 2)
+    except Exception:
+        pass
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_session_restore_ro(db_path)
+        row = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN vault_bundle_path IS NOT NULL AND vault_bundle_path != '' THEN 1 ELSE 0 END), 0) FROM sessions"
+        ).fetchone()
+        if row:
+            base["sessions"] = int(row[0] or 0)
+            base["vaulted"] = int(row[1] or 0)
+        base["turns"] = int(conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] or 0)
+        for tbl, key in (("session_file_links", "file_edges"), ("session_embeddings", "embeddings")):
+            try:
+                base[key] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0] or 0)
+            except sqlite3.OperationalError:
+                base[key] = 0
+        base["ok"] = True
+    except Exception as exc:
+        base["error"] = redact_home(str(exc))[:160]
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    base["elapsed_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    return base
+
+
+def _sanitize_fts5_query(query: str) -> str:
+    """Quote tokens safely for FTS5 MATCH so special chars (: / - quotes) never raise syntax errors."""
+    tokens = re.findall(r'"[^"]*"|[^\s]+', query.strip())
+    parts: list[str] = []
+    for tok in tokens:
+        if tok in ("AND", "OR", "NOT", "NEAR"):
+            continue
+        if tok.startswith('"') and tok.endswith('"') and len(tok) >= 2:
+            inner = tok[1:-1].replace('"', '""').strip()
+            if inner:
+                parts.append(f'"{inner}"')
+            continue
+        prefix = tok.endswith("*") and len(tok) > 1
+        core = tok[:-1] if prefix else tok
+        if not core:
+            continue
+        if re.match(r"^[A-Za-z0-9_]+$", core):
+            parts.append(f"{core}*" if prefix else core)
+        else:
+            escaped = core.replace('"', '""')
+            parts.append(f'"{escaped}"*' if prefix else f'"{escaped}"')
+    return " ".join(parts)
+
+
+def _compact_snippet(text: str, max_len: int = 160) -> str:
+    flat = " ".join((text or "").split())
+    redacted = redact_home(flat)
+    if len(redacted) <= max_len:
+        return redacted
+    return redacted[: max_len - 3].rstrip() + "..."
+
+
+def _fit_json_byte_budget(payload: dict[str, Any], max_bytes: int = 4096) -> dict[str, Any]:
+    """Ensure json.dumps(payload) encodes to <= max_bytes UTF-8 bytes."""
+    results: list[dict[str, Any]] = list(payload.get("results") or [])
+    if len(json.dumps(payload).encode("utf-8")) <= max_bytes:
+        return payload
+
+    payload["truncated"] = True
+    while results and len(json.dumps(payload).encode("utf-8")) > max_bytes:
+        results.pop()
+        payload["results"] = results
+        payload["count"] = len(results)
+
+    if len(json.dumps(payload).encode("utf-8")) > max_bytes:
+        for k in ("warning", "error"):
+            if k in payload and isinstance(payload[k], str):
+                payload[k] = payload[k][:64]
+    return payload
+
+
+def action_session_restore_search(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Read-only FTS5 + session_file_links search over session_restore.db, capped <= 4096 UTF-8 bytes."""
+    query = str(body.get("query") or "").strip()
+    file_filter = str(body.get("file") or "").strip()
+    source_filter = str(body.get("source") or "").strip()
+    if not query and not file_filter:
+        return 400, {"ok": False, "error": "Missing non-empty 'query' or 'file'"}
+
+    try:
+        limit = max(1, min(20, int(body.get("limit") or 8)))
+    except Exception:
+        limit = 8
+
+    t0 = time.perf_counter()
+    db_path = _session_restore_db_path()
+    if not db_path.is_file():
+        return 200, {
+            "ok": False,
+            "count": 0,
+            "results": [],
+            "truncated": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "error": "session_restore.db not found",
+        }
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_session_restore_ro(db_path)
+        conn.row_factory = sqlite3.Row
+
+        file_session_ids: set[str] | None = None
+        if file_filter:
+            base_name = Path(file_filter).name
+            like_pat = f"%{file_filter}"
+            try:
+                f_rows = conn.execute(
+                    "SELECT DISTINCT session_id FROM session_file_links WHERE path = ? OR basename = ? OR path LIKE ?",
+                    (file_filter, base_name, like_pat),
+                ).fetchall()
+                file_session_ids = {str(r["session_id"]) for r in f_rows}
+            except sqlite3.OperationalError:
+                file_session_ids = set()
+
+        hits_by_sid: dict[str, dict[str, Any]] = {}
+        fts_q = _sanitize_fts5_query(query) if query else ""
+
+        if fts_q:
+            # 1. sessions_fts
+            sql_s = (
+                "SELECT s.session_id, s.title, s.source_store, s.track, s.updated_at, s.turn_count, "
+                "COALESCE(s.summary, s.title, '') AS snippet_src, "
+                "bm25(sessions_fts, 0.5, 0.5, 3.0, 2.0, 1.5, 1.0) AS score "
+                "FROM sessions_fts "
+                "JOIN sessions s ON s.session_id = sessions_fts.session_id "
+                "WHERE sessions_fts MATCH ?"
+            )
+            params_s: list[Any] = [fts_q]
+            if source_filter:
+                sql_s += " AND s.source_store = ?"
+                params_s.append(source_filter)
+            sql_s += " ORDER BY score ASC LIMIT ?"
+            params_s.append(limit * 3)
+
+            for r in conn.execute(sql_s, params_s).fetchall():
+                sid = str(r["session_id"])
+                if file_session_ids is not None and sid not in file_session_ids:
+                    continue
+                hits_by_sid[sid] = {
+                    "session_id": sid,
+                    "title": redact_home(str(r["title"] or ""))[:90],
+                    "source": str(r["source_store"] or ""),
+                    "track": str(r["track"] or ""),
+                    "updated_at": int(r["updated_at"] or 0),
+                    "turns": int(r["turn_count"] or 0),
+                    "score": round(abs(float(r["score"] or 0.0)), 3),
+                    "snippet": _compact_snippet(str(r["snippet_src"] or "")),
+                }
+
+            # 2. turns_fts
+            sql_t = (
+                "SELECT t.session_id, s.title, s.source_store, s.track, s.updated_at, s.turn_count, "
+                "t.content AS snippet_src, bm25(turns_fts) AS score "
+                "FROM turns_fts "
+                "JOIN turns t ON t.id = turns_fts.rowid "
+                "JOIN sessions s ON s.session_id = t.session_id "
+                "WHERE turns_fts MATCH ?"
+            )
+            params_t: list[Any] = [fts_q]
+            if source_filter:
+                sql_t += " AND s.source_store = ?"
+                params_t.append(source_filter)
+            sql_t += " ORDER BY score ASC LIMIT ?"
+            params_t.append(limit * 4)
+
+            for r in conn.execute(sql_t, params_t).fetchall():
+                sid = str(r["session_id"])
+                if file_session_ids is not None and sid not in file_session_ids:
+                    continue
+                sc = round(abs(float(r["score"] or 0.0)), 3)
+                if sid not in hits_by_sid:
+                    hits_by_sid[sid] = {
+                        "session_id": sid,
+                        "title": redact_home(str(r["title"] or ""))[:90],
+                        "source": str(r["source_store"] or ""),
+                        "track": str(r["track"] or ""),
+                        "updated_at": int(r["updated_at"] or 0),
+                        "turns": int(r["turn_count"] or 0),
+                        "score": sc,
+                        "snippet": _compact_snippet(str(r["snippet_src"] or "")),
+                    }
+        elif file_session_ids:
+            placeholders = ",".join("?" for _ in file_session_ids)
+            sql_f = (
+                f"SELECT s.session_id, s.title, s.source_store, s.track, s.updated_at, s.turn_count, "
+                f"COALESCE(s.summary, s.title, '') AS snippet_src "
+                f"FROM sessions s WHERE s.session_id IN ({placeholders})"
+            )
+            params_f: list[Any] = list(file_session_ids)
+            if source_filter:
+                sql_f += " AND s.source_store = ?"
+                params_f.append(source_filter)
+            sql_f += " ORDER BY s.updated_at DESC LIMIT ?"
+            params_f.append(limit)
+            for r in conn.execute(sql_f, params_f).fetchall():
+                sid = str(r["session_id"])
+                hits_by_sid[sid] = {
+                    "session_id": sid,
+                    "title": redact_home(str(r["title"] or ""))[:90],
+                    "source": str(r["source_store"] or ""),
+                    "track": str(r["track"] or ""),
+                    "updated_at": int(r["updated_at"] or 0),
+                    "turns": int(r["turn_count"] or 0),
+                    "score": 1.0,
+                    "snippet": _compact_snippet(str(r["snippet_src"] or "")),
+                }
+
+        ordered = sorted(
+            hits_by_sid.values(),
+            key=lambda x: (float(x.get("score") or 0.0), int(x.get("updated_at") or 0)),
+            reverse=True,
+        )
+        truncated = len(ordered) > limit
+        results = ordered[:limit]
+        payload: dict[str, Any] = {
+            "ok": True,
+            "count": len(results),
+            "results": results,
+            "truncated": truncated,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+        return 200, _fit_json_byte_budget(payload, max_bytes=4096)
+    except Exception as exc:
+        err_payload: dict[str, Any] = {
+            "ok": False,
+            "count": 0,
+            "results": [],
+            "truncated": False,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "error": redact_home(str(exc))[:160],
+        }
+        return 200, _fit_json_byte_budget(err_payload, max_bytes=4096)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
