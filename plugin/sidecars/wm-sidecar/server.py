@@ -138,6 +138,23 @@ WEBMCP_MANIFEST = {
             "annotations": {"readOnlyHint": True, "idempotentHint": True},
         },
         {
+            "name": "wm_sidecar_session_restore_search",
+            "description": "Read-only FTS5 and file-link search across session_restore.db (<=4096 bytes).",
+            "method": "POST",
+            "path": "/api/actions/session-restore-search",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "FTS5 search query"},
+                    "file": {"type": "string", "description": "Optional file path or basename filter"},
+                    "source": {"type": "string", "description": "Optional source_store filter"},
+                    "limit": {"type": "integer", "description": "Max results (1-20)"},
+                },
+                "additionalProperties": False,
+            },
+            "annotations": {"readOnlyHint": True, "idempotentHint": True},
+        },
+        {
             "name": "wm_sidecar_flush_spool",
             "description": "Flush pending_crystals.jsonl into WhiteMagic Gen3 LMDB safely.",
             "method": "POST",
@@ -679,6 +696,15 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 
   <div class="card">
+    <h2><span>Session Restore (SQLite WAL · FTS5)</span><span id="sr-stats" style="color:var(--muted);">-</span></h2>
+    <form id="form-sr-search" class="row" style="margin-bottom:4px;" toolname="wm_sidecar_session_restore_search" tooldescription="Read-only FTS5 and file-link search across session_restore.db.">
+      <input id="sr-q" name="query" type="text" placeholder="Search archived sessions (FTS5)..." style="flex:1;margin-bottom:0;">
+      <button id="btn-sr-search" type="submit">Search</button>
+    </form>
+    <ul id="list-sr"></ul>
+  </div>
+
+  <div class="card">
     <h2><span>Uncached Burn Decomposition</span><span id="bd-total" style="color:var(--muted);">-</span></h2>
     <div id="bd-bar" class="stack-bar"></div>
     <table>
@@ -885,6 +911,10 @@ async function refresh() {
     }
     renderBreakdown(act);
     renderWorkers(live.workers || []);
+    const sr = live.session_restore || {};
+    document.getElementById("sr-stats").textContent = sr.ok
+      ? (sr.sessions + " sess · " + sr.vaulted + " vaulted · " + sr.file_edges + " edges · " + sr.embeddings + " emb (" + sr.db_size_mb + " MB)")
+      : "session_restore.db unavailable";
 
     const gr = d.grimoire || {};
     const wf = d.wm_fast || {};
@@ -1061,6 +1091,28 @@ document.getElementById("form-recall").addEventListener("submit", async (e) => {
     document.getElementById("recall-meta").textContent = "error";
   }
 });
+document.getElementById("form-sr-search").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const q = (document.getElementById("sr-q").value || "").trim();
+  if (!q) return;
+  const meta = document.getElementById("sr-stats");
+  meta.textContent = "searching...";
+  try {
+    const res = await fetch("/api/actions/session-restore-search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: q, limit: 6 }) });
+    const j = await res.json();
+    meta.textContent = (j.count || 0) + " hits · " + (j.elapsed_ms || 0) + "ms" + (j.truncated ? " (truncated)" : "");
+    setList(document.getElementById("list-sr"), j.results || [], j.error ? ("Error: " + j.error) : "No matching sessions found.", (r) => {
+      const li = document.createElement("li");
+      const code = document.createElement("code");
+      code.textContent = String(r.session_id || "?").slice(0, 8) + " [" + (r.source || "?") + "]";
+      li.appendChild(code);
+      li.appendChild(document.createTextNode(" " + (r.title || "") + (r.snippet ? (" — " + r.snippet) : "")));
+      return li;
+    });
+  } catch (err) {
+    meta.textContent = "error";
+  }
+});
 document.getElementById("form-status").addEventListener("submit", (e) => { e.preventDefault(); refresh(); });
 document.getElementById("form-verify").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1091,6 +1143,7 @@ try {
     reg("wm_sidecar_handoff", "Crystallize active session, spool to pending_crystals.jsonl, and return <=150-tok handoff prompt.", { type: "object", properties: { conv_id: { type: "string" }, cwd: { type: "string" } }, additionalProperties: false }, async (input) => (await fetch("/api/actions/handoff", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
     reg("wm_sidecar_audit_turn0", "Audit Turn-0 plugin and eager MCP tool overhead.", { type: "object", properties: { repo_dir: { type: "string" } }, additionalProperties: false }, async (input) => (await fetch("/api/actions/audit-turn0", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
     reg("wm_sidecar_recall", "Zero-LLM-token read-only WhiteMagic memory recall.", { type: "object", properties: { query: { type: "string" }, limit: { type: "integer" } }, required: ["query"], additionalProperties: false }, async (input) => (await fetch("/api/actions/recall", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
+    reg("wm_sidecar_session_restore_search", "Read-only FTS5 and file-link search across session_restore.db.", { type: "object", properties: { query: { type: "string" }, file: { type: "string" }, source: { type: "string" }, limit: { type: "integer" } }, additionalProperties: false }, async (input) => (await fetch("/api/actions/session-restore-search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
     reg("wm_sidecar_flush_spool", "Flush pending_crystals.jsonl into Gen3 LMDB safely.", { type: "object", properties: { dry_run: { type: "boolean" } }, additionalProperties: false }, async (input) => (await fetch("/api/actions/flush-spool", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
     reg("wm_sidecar_cua_status", "Read live Computer-Use screencast metadata, FPS, and Stop state.", { type: "object", properties: {}, additionalProperties: false }, async () => (await fetch("/api/cua/status", { cache: "no-store" })).json());
     reg("wm_sidecar_cua_stop", "Trigger an immediate AbortSignal halt on the active Computer-Use CDP session.", { type: "object", properties: { reason: { type: "string" } }, additionalProperties: false }, async (input) => (await fetch("/api/cua/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input || {}) })).json());
@@ -1423,6 +1476,7 @@ class SidecarHandler(BaseHTTPRequestHandler):
             "/api/actions/handoff",
             "/api/actions/audit-turn0",
             "/api/actions/recall",
+            "/api/actions/session-restore-search",
             "/api/actions/flush-spool",
             "/api/cua/stop",
             "/api/cua/reset",
@@ -1460,6 +1514,10 @@ class SidecarHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/actions/recall":
             st, payload = cockpit.action_recall(obj, _handoff_cache_dir())
+            self._send_json(st, payload)
+            return
+        if path == "/api/actions/session-restore-search":
+            st, payload = cockpit.action_session_restore_search(obj)
             self._send_json(st, payload)
             return
         if path == "/api/actions/flush-spool":
