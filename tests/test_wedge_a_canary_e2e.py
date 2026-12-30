@@ -18,6 +18,7 @@ or via pytest:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -512,6 +513,217 @@ class WedgeACanaryE2ETests(unittest.TestCase):
         )
         self.assertEqual(hook_revoked.get("decision"), "deny", hook_revoked)
         self.assertIn("ERR_MANDALA_REVOKED", hook_revoked.get("reason", ""))
+
+    def test_04_isolated_active_mandala_kernel_verifier_canary(self) -> None:
+        wm_live_db = Path.home() / ".local" / "share" / "whitemagic" / "lakshmi" / "pattern_ledger.db"
+
+        def _sha256_or_none(p: Path) -> str | None:
+            if not p.is_file():
+                return None
+            return hashlib.sha256(p.read_bytes()).hexdigest()
+
+        wm_live_before = _sha256_or_none(wm_live_db)
+
+        # Ensure isolated DB is in on_clock posture
+        lp.clock_in(self.ldir)
+
+        ws = self.ldir / "repos" / "canary_mandala_proj"
+        ws.mkdir(parents=True)
+        target = ws / "canary_out.canary"
+        target.write_text("canary v1.1\n", encoding="utf-8")
+        cli_bin = REPO_ROOT / "bin" / "wm-lane-promoter"
+
+        def _make_scitt_receipt(run_id: str, chain_char: str) -> dict:
+            return {
+                "observer": "fanotify-fid",
+                "read_paths": ["canary_out.canary"],
+                "write_paths": [],
+                "overflow": False,
+                "new_dir_race": False,
+                "scitt_statement": {
+                    "schema": "scitt.effect_assurance.v1",
+                    "run_id": run_id,
+                    "chain_head": "sha256:" + (chain_char * 64),
+                    "effect_assurance": {
+                        "schema": "mandala.effect_assurance.v1",
+                        "effect_check_sha256": "sha256:" + ("a" * 64),
+                        "declared_effect_sha256": "sha256:" + ("b" * 64),
+                        "verdict": "MATCH",
+                        "circuit_action": "ALLOW",
+                        "assurance_status": "PASS",
+                        "debt": "0.0000",
+                        "observer": "fanotify-fid",
+                        "enforcer_tier": "bwrap-landlock",
+                        "observer_incomplete": False,
+                        "incomplete_reasons": [],
+                        "violation_count": 0,
+                        "violation_rules": [],
+                        "breach_classes": [],
+                    },
+                },
+            }
+
+        # Run verify-mandala-effect across distinct sessions until promoted to GREEN
+        promoted = False
+        last_receipt_file = self.ldir / "last_scitt_receipt.json"
+        for i in range(1, 25):
+            rec = _make_scitt_receipt(f"canary-run-{i}", hex(i % 16)[2:])
+            rec_file = self.ldir / f"scitt_receipt_{i}.json"
+            rec_file.write_text(json.dumps(rec), encoding="utf-8")
+            last_receipt_file = rec_file
+            cp = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-B",
+                    str(cli_bin),
+                    "--lakshmi-dir",
+                    str(self.ldir),
+                    "verify-mandala-effect",
+                    "--tool",
+                    "read_file",
+                    "--path",
+                    str(target),
+                    "--exit-code",
+                    "0",
+                    "--maker",
+                    TEST_AGENT,
+                    "--receipt",
+                    str(rec_file),
+                    "--workspace-root",
+                    str(ws),
+                    "--session",
+                    f"canary-sess-{i}",
+                    "--agent",
+                    TEST_AGENT,
+                    "--posture",
+                    "on_clock",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cp.returncode, 0, f"cli failed stderr={cp.stderr} stdout={cp.stdout}")
+            out = json.loads(cp.stdout)
+            self.assertTrue(out["accepted"], out)
+            if out.get("promoted_green"):
+                promoted = True
+                break
+        self.assertTrue(promoted, "pattern should promote to GREEN after clean on_clock sessions")
+
+        # 1) pre_tool_guard.py with WM_LANE_PROMOTER=1 auto-executes GREEN
+        hook_green = self._run_hook(
+            "read_file",
+            {"Path": str(target)},
+            cwd=str(ws),
+            conv_id="canary-hook-green",
+            extra_env={"WM_LAKSHMI_POSTURE": "on_clock"},
+        )
+        self.assertEqual(hook_green.get("decision"), "allow", hook_green)
+
+        # 2) Replay exact same receipt -> rejected with ERR_REPLAY_RECEIPT_DIGEST
+        cp_replay = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-B",
+                str(cli_bin),
+                "--lakshmi-dir",
+                str(self.ldir),
+                "verify-mandala-effect",
+                "--tool",
+                "read_file",
+                "--path",
+                str(target),
+                "--exit-code",
+                "0",
+                "--maker",
+                TEST_AGENT,
+                "--receipt",
+                str(last_receipt_file),
+                "--workspace-root",
+                str(ws),
+                "--session",
+                "canary-sess-replay",
+                "--agent",
+                TEST_AGENT,
+                "--posture",
+                "on_clock",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(cp_replay.returncode, 0)
+        replay_out = json.loads(cp_replay.stdout)
+        self.assertFalse(replay_out["accepted"])
+        self.assertIn("ERR_REPLAY_RECEIPT", replay_out.get("reason", ""))
+
+        # 3) Inject fail-closed lost_events violation -> beta += 5.0 + taint + immediate AMBER
+        bad_rec = {
+            "observer": "ebpf-tetragon",
+            "lost_events": 2,
+            "parse_errors": 0,
+            "incomplete_reasons": ["tetragon_lost_events"],
+            "read_paths": ["canary_out.canary"],
+            "write_paths": [],
+        }
+        bad_file = self.ldir / "bad_tetragon_receipt.json"
+        bad_file.write_text(json.dumps(bad_rec), encoding="utf-8")
+        cp_bad = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-B",
+                str(cli_bin),
+                "--lakshmi-dir",
+                str(self.ldir),
+                "verify-mandala-effect",
+                "--tool",
+                "read_file",
+                "--path",
+                str(target),
+                "--exit-code",
+                "0",
+                "--maker",
+                TEST_AGENT,
+                "--receipt",
+                str(bad_file),
+                "--workspace-root",
+                str(ws),
+                "--session",
+                "canary-sess-bad",
+                "--agent",
+                TEST_AGENT,
+                "--posture",
+                "on_clock",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(cp_bad.returncode, 0)
+        bad_out = json.loads(cp_bad.stdout)
+        self.assertFalse(bad_out["accepted"])
+        self.assertEqual(bad_out["reason"], "ERR_MANDALA_EFFECT_VIOLATION")
+        self.assertTrue(bad_out["tainted"])
+        self.assertGreaterEqual(bad_out["beta"], 7.0)
+
+        # Immediately returns to AMBER / approval-required in pre_tool_guard.py
+        hook_demoted = self._run_hook(
+            "read_file",
+            {"Path": str(target)},
+            cwd=str(ws),
+            conv_id="canary-hook-demoted",
+            extra_env={"WM_LAKSHMI_POSTURE": "on_clock"},
+        )
+        self.assertNotEqual(hook_demoted.get("decision"), "allow", hook_demoted)
+
+        # Live DB MUST remain byte-for-byte unchanged
+        self.assertEqual(wm_live_before, _sha256_or_none(wm_live_db))
 
 
 if __name__ == "__main__":

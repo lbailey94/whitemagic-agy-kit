@@ -502,7 +502,11 @@ def ensure_ledger_schema(lakshmi_dir: str | Path | None = None) -> Path:
                 scope_ok INTEGER NOT NULL,
                 beta_delta REAL NOT NULL,
                 violations_json TEXT NOT NULL,
-                recorded_at TEXT NOT NULL
+                recorded_at TEXT NOT NULL,
+                scitt_statement_sha256 TEXT NOT NULL DEFAULT '',
+                scitt_chain_head TEXT NOT NULL DEFAULT '',
+                effect_assurance_sha256 TEXT NOT NULL DEFAULT '',
+                effect_check_sha256 TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS taint_quarantine_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -514,6 +518,20 @@ def ensure_ledger_schema(lakshmi_dir: str | Path | None = None) -> Path:
             );
             """
         )
+        existing_kvr_cols = {
+            str(r[1])
+            for r in con.execute("PRAGMA table_info(kernel_verifier_receipts)").fetchall()
+        }
+        for col_name in (
+            "scitt_statement_sha256",
+            "scitt_chain_head",
+            "effect_assurance_sha256",
+            "effect_check_sha256",
+        ):
+            if col_name not in existing_kvr_cols:
+                con.execute(
+                    f"ALTER TABLE kernel_verifier_receipts ADD COLUMN {col_name} TEXT NOT NULL DEFAULT ''"
+                )
         row = con.execute("SELECT 1 FROM posture_state WHERE id=1").fetchone()
         if row is None:
             now_iso = _now_iso()
@@ -2802,12 +2820,17 @@ def record_verified_outcome(
             k_beta_delta = 0.0 if is_clean_run else float(beta_penalty)
             k_viol = json.dumps(list(krec.get("violations") or []), ensure_ascii=False)
             k_digest = receipt_digest or f"fault:{uuid.uuid4().hex}"
+            k_scitt_stmt = str(krec.get("scitt_statement_sha256") or "")
+            k_scitt_head = str(krec.get("scitt_chain_head") or "")
+            k_ea_sha = str(krec.get("effect_assurance_sha256") or "")
+            k_ec_sha = str(krec.get("effect_check_sha256") or "")
             con.execute(
                 """
                 INSERT OR REPLACE INTO kernel_verifier_receipts (
                     receipt_digest, agent_id, pattern_hash, checker_id, observer,
-                    verdict, scope_ok, beta_delta, violations_json, recorded_at
-                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                    verdict, scope_ok, beta_delta, violations_json, recorded_at,
+                    scitt_statement_sha256, scitt_chain_head, effect_assurance_sha256, effect_check_sha256
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     k_digest,
@@ -2820,6 +2843,10 @@ def record_verified_outcome(
                     k_beta_delta,
                     k_viol,
                     now_iso,
+                    k_scitt_stmt,
+                    k_scitt_head,
+                    k_ea_sha,
+                    k_ec_sha,
                 ),
             )
         con.commit()

@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import posixpath
+import re
 import sys
 from typing import Any, Mapping
 
@@ -66,12 +67,21 @@ _SENSITIVE_PATH_SEGMENTS: tuple[str, ...] = (
     "/.gnupg/",
     ".gnupg/",
     "/etc/shadow",
+    "/etc/gshadow",
     "/etc/passwd",
     "/etc/sudoers",
     "id_rsa",
     "id_ed25519",
     "id_ecdsa",
 )
+
+ASSURANCE_CLAIM_SCHEMA = "mandala.effect_assurance.v1"
+SCITT_EFFECT_STATEMENT_SCHEMA = "scitt.effect_assurance.v1"
+VALID_VERDICTS: frozenset[str] = frozenset({"MATCH", "MISMATCH", "INSUFFICIENT_EVIDENCE"})
+VALID_CIRCUIT_ACTIONS: frozenset[str] = frozenset({"ALLOW", "WARN", "CB_OPEN"})
+VALID_ASSURANCE_STATUSES: frozenset[str] = frozenset({"PASS", "WARN", "FAIL"})
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_FIXED_DECIMAL_RE = re.compile(r"^\d+\.\d{4}$")
 
 
 def canonical_effect_bytes(obj: Any) -> bytes:
@@ -203,6 +213,110 @@ def _canonical_effect_signature_dict(sig: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _is_valid_digest(val: Any) -> bool:
+    return isinstance(val, str) and bool(_DIGEST_RE.match(val))
+
+
+def _validate_assurance_debt(val: Any, field_name: str = "debt") -> tuple[str | None, str | None]:
+    """Strict zero-float fixed-point string validation (`^\\d+\\.\\d{4}$`) for assurance claims."""
+    if isinstance(val, str) and _FIXED_DECIMAL_RE.match(val):
+        return val, None
+    return None, f"{field_name} must be a fixed-point decimal string matching ^\\d+\\.\\d{{4}}$ (no float/bool/int): {val!r}"
+
+
+def _validate_effect_check_decimal(val: Any, field_name: str) -> tuple[str | None, str | None]:
+    """Strict zero-float validation for effect_check.debt and violations[i].weight."""
+    if isinstance(val, (bool, float)):
+        return None, f"{field_name} must not be float/bool: {val!r}"
+    if isinstance(val, int):
+        if val < 0:
+            return None, f"{field_name} must be non-negative: {val!r}"
+        return f"{val:.4f}", None
+    if isinstance(val, str) and _FIXED_DECIMAL_RE.match(val):
+        return val, None
+    return None, f"{field_name} has invalid fixed-point format: {val!r}"
+
+
+def _extract_envelopes(receipt: Mapping[str, Any]) -> tuple[
+    dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], list[dict[str, Any]]
+]:
+    """Extract effect_check, fanotify_summary, tetragon_summary, scitt_stmt, effect_assurance."""
+    schema_errors: list[dict[str, Any]] = []
+
+    effect_check: dict[str, Any] = {}
+    if "effect_check" in receipt and receipt["effect_check"] is not None:
+        if isinstance(receipt["effect_check"], Mapping):
+            effect_check = dict(receipt["effect_check"])
+        else:
+            schema_errors.append({"rule": "invalid_effect_check", "detail": "effect_check must be a mapping"})
+    elif isinstance(receipt.get("execution_body"), Mapping) and "effect_check" in receipt["execution_body"]:
+        ec_raw = receipt["execution_body"].get("effect_check")
+        if isinstance(ec_raw, Mapping):
+            effect_check = dict(ec_raw)
+        elif ec_raw is not None:
+            schema_errors.append({"rule": "invalid_effect_check", "detail": "execution_body.effect_check must be a mapping"})
+
+    fan_summary: dict[str, Any] = (
+        dict(receipt["fanotify_summary"])
+        if isinstance(receipt.get("fanotify_summary"), Mapping)
+        else {}
+    )
+    tetragon_summary: dict[str, Any] = {}
+    if "tetragon_summary" in receipt and receipt["tetragon_summary"] is not None:
+        if isinstance(receipt["tetragon_summary"], Mapping):
+            tetragon_summary = dict(receipt["tetragon_summary"])
+        else:
+            schema_errors.append({"rule": "invalid_tetragon_summary", "detail": "tetragon_summary must be a mapping"})
+
+    scitt_stmt: dict[str, Any] = {}
+    if receipt.get("schema") == SCITT_EFFECT_STATEMENT_SCHEMA:
+        scitt_stmt = dict(receipt)
+    elif "scitt_statement" in receipt and receipt["scitt_statement"] is not None:
+        if isinstance(receipt["scitt_statement"], Mapping):
+            scitt_stmt = dict(receipt["scitt_statement"])
+        else:
+            schema_errors.append({"rule": "invalid_scitt_statement", "detail": "scitt_statement must be a mapping"})
+
+    effect_assurance: dict[str, Any] = {}
+    if receipt.get("schema") == ASSURANCE_CLAIM_SCHEMA:
+        effect_assurance = dict(receipt)
+    elif scitt_stmt:
+        ea_raw = scitt_stmt.get("effect_assurance")
+        if isinstance(ea_raw, Mapping):
+            effect_assurance = dict(ea_raw)
+        else:
+            schema_errors.append(
+                {"rule": "invalid_scitt_effect_assurance", "detail": "scitt.effect_assurance.v1 requires dict effect_assurance"}
+            )
+    elif "effect_assurance" in receipt and receipt["effect_assurance"] is not None:
+        if isinstance(receipt["effect_assurance"], Mapping):
+            effect_assurance = dict(receipt["effect_assurance"])
+        else:
+            schema_errors.append({"rule": "invalid_effect_assurance", "detail": "effect_assurance must be a mapping"})
+    elif isinstance(receipt.get("verification_summary"), Mapping) and "effect_assurance" in receipt["verification_summary"]:
+        ea_raw = receipt["verification_summary"].get("effect_assurance")
+        if isinstance(ea_raw, Mapping):
+            effect_assurance = dict(ea_raw)
+        elif ea_raw is not None:
+            schema_errors.append(
+                {"rule": "invalid_effect_assurance", "detail": "verification_summary.effect_assurance must be a mapping"}
+            )
+    elif isinstance(receipt.get("summary"), Mapping) and "effect_assurance" in receipt["summary"]:
+        ea_raw = receipt["summary"].get("effect_assurance")
+        if isinstance(ea_raw, Mapping):
+            effect_assurance = dict(ea_raw)
+        elif ea_raw is not None:
+            schema_errors.append(
+                {"rule": "invalid_effect_assurance", "detail": "summary.effect_assurance must be a mapping"}
+            )
+
+    return effect_check, fan_summary, tetragon_summary, scitt_stmt, effect_assurance, schema_errors
+
+
 def _fail_result(
     *,
     reason: str,
@@ -218,7 +332,15 @@ def _fail_result(
     violations: list[dict[str, Any]] | None = None,
     read_paths: tuple[str, ...] = (),
     write_paths: tuple[str, ...] = (),
+    outside_read_paths: tuple[str, ...] = (),
     incomplete_reasons: tuple[str, ...] = (),
+    scitt_statement_sha256: str = "",
+    scitt_chain_head: str = "",
+    effect_assurance_sha256: str = "",
+    effect_check_sha256: str = "",
+    assurance_schema: str = "",
+    lost_events: int = 0,
+    parse_errors: int = 0,
 ) -> dict[str, Any]:
     return {
         "accepted": False,
@@ -237,8 +359,197 @@ def _fail_result(
         "violations": list(violations or []),
         "read_paths": list(read_paths),
         "write_paths": list(write_paths),
+        "outside_read_paths": list(outside_read_paths),
         "incomplete_reasons": list(incomplete_reasons),
+        "scitt_statement_sha256": scitt_statement_sha256,
+        "scitt_chain_head": scitt_chain_head,
+        "effect_assurance_sha256": effect_assurance_sha256,
+        "effect_check_sha256": effect_check_sha256,
+        "assurance_schema": assurance_schema,
+        "lost_events": int(lost_events),
+        "parse_errors": int(parse_errors),
     }
+
+
+def _validate_assurance_and_cross_envelopes(
+    *,
+    scitt_stmt: Mapping[str, Any],
+    effect_assurance: Mapping[str, Any],
+    effect_check: Mapping[str, Any],
+    upstream_verdict: str,
+    circuit_action: str,
+    declared_signature: Mapping[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Fail-closed validation of scitt.effect_assurance.v1, mandala.effect_assurance.v1, effect_check, and cross-envelope binding."""
+    errs: list[dict[str, Any]] = []
+
+    def _add(rule: str, detail: str) -> None:
+        errs.append({"rule": rule, "detail": detail})
+
+    if scitt_stmt:
+        if scitt_stmt.get("schema") != SCITT_EFFECT_STATEMENT_SCHEMA:
+            _add("invalid_scitt_schema", f"unexpected scitt schema: {scitt_stmt.get('schema')!r}")
+        run_id = scitt_stmt.get("run_id")
+        if not isinstance(run_id, str) or not run_id.strip():
+            _add("invalid_scitt_run_id", f"scitt run_id must be non-empty string, got {run_id!r}")
+        chain_head = scitt_stmt.get("chain_head")
+        if not _is_valid_digest(chain_head):
+            _add("invalid_scitt_chain_head", f"scitt chain_head must match ^sha256:[0-9a-f]{{64}}$, got {chain_head!r}")
+
+    if effect_assurance:
+        if effect_assurance.get("schema") != ASSURANCE_CLAIM_SCHEMA:
+            _add("invalid_assurance_schema", f"unexpected effect_assurance schema: {effect_assurance.get('schema')!r}")
+
+        ea_ec_sha = effect_assurance.get("effect_check_sha256")
+        if not _is_valid_digest(ea_ec_sha):
+            _add("invalid_effect_check_sha256", f"effect_assurance.effect_check_sha256 invalid: {ea_ec_sha!r}")
+
+        ea_decl_sha = effect_assurance.get("declared_effect_sha256")
+        if not _is_valid_digest(ea_decl_sha):
+            _add("invalid_declared_effect_sha256", f"effect_assurance.declared_effect_sha256 invalid: {ea_decl_sha!r}")
+
+        ea_obs = effect_assurance.get("observer")
+        if not isinstance(ea_obs, str) or ea_obs not in TRUSTED_KERNEL_OBSERVERS:
+            _add("untrusted_assurance_observer", f"effect_assurance.observer={ea_obs!r} not in TRUSTED_KERNEL_OBSERVERS")
+
+        ea_verdict = effect_assurance.get("verdict")
+        if ea_verdict not in VALID_VERDICTS:
+            _add("invalid_assurance_verdict", f"effect_assurance.verdict={ea_verdict!r} invalid")
+
+        ea_action = effect_assurance.get("circuit_action")
+        if ea_action not in VALID_CIRCUIT_ACTIONS:
+            _add("invalid_assurance_circuit_action", f"effect_assurance.circuit_action={ea_action!r} invalid")
+
+        ea_status = effect_assurance.get("assurance_status")
+        if ea_status not in VALID_ASSURANCE_STATUSES:
+            _add("invalid_assurance_status", f"effect_assurance.assurance_status={ea_status!r} invalid")
+
+        ea_debt, debt_err = _validate_assurance_debt(effect_assurance.get("debt"), "effect_assurance.debt")
+        if debt_err is not None:
+            _add("invalid_assurance_debt", debt_err)
+
+        ea_inc = effect_assurance.get("observer_incomplete")
+        if not isinstance(ea_inc, bool):
+            _add("invalid_assurance_observer_incomplete", f"observer_incomplete must be bool, got {ea_inc!r}")
+
+        ea_vc = effect_assurance.get("violation_count")
+        if not _is_strict_int(ea_vc) or ea_vc < 0:
+            _add("invalid_assurance_violation_count", f"violation_count must be non-negative int, got {ea_vc!r}")
+
+        ea_vrules = effect_assurance.get("violation_rules", ())
+        if not isinstance(ea_vrules, (list, tuple)) or any(not isinstance(x, str) for x in ea_vrules):
+            _add("invalid_assurance_violation_rules", "violation_rules must be a list of strings")
+            ea_vrules = ()
+
+        ea_bclasses = effect_assurance.get("breach_classes", ())
+        if not isinstance(ea_bclasses, (list, tuple)) or any(not isinstance(x, str) for x in ea_bclasses):
+            _add("invalid_assurance_breach_classes", "breach_classes must be a list of strings")
+            ea_bclasses = ()
+
+        if ea_verdict == "INSUFFICIENT_EVIDENCE" and ea_action == "ALLOW":
+            _add("assurance_insufficient_evidence_allow", "INSUFFICIENT_EVIDENCE cannot have circuit_action=ALLOW")
+        elif ea_verdict == "MISMATCH":
+            if ea_debt == "0.0000" or ea_action == "ALLOW" or ea_vc == 0 or ea_status != "FAIL":
+                _add(
+                    "assurance_mismatch_inconsistent",
+                    f"MISMATCH inconsistent: debt={ea_debt!r} action={ea_action!r} vc={ea_vc!r} status={ea_status!r}",
+                )
+        elif ea_verdict == "MATCH":
+            if (
+                ea_action != "ALLOW"
+                or ea_debt != "0.0000"
+                or ea_vc != 0
+                or len(ea_vrules) > 0
+                or len(ea_bclasses) > 0
+                or ea_status != "PASS"
+                or ea_inc is True
+            ):
+                _add(
+                    "assurance_match_inconsistent",
+                    f"MATCH inconsistent: action={ea_action!r} debt={ea_debt!r} vc={ea_vc!r} status={ea_status!r} incomplete={ea_inc!r}",
+                )
+
+    if effect_check:
+        ec_debt_norm: str | None = None
+        if "debt" in effect_check:
+            ec_debt_norm, ec_debt_err = _validate_effect_check_decimal(effect_check.get("debt"), "effect_check.debt")
+            if ec_debt_err is not None:
+                _add("invalid_effect_check_debt", ec_debt_err)
+
+        ec_decl = effect_check.get("declared_effect_sha256")
+        if ec_decl is not None and not _is_valid_digest(ec_decl):
+            _add("invalid_effect_check_declared_sha256", f"effect_check.declared_effect_sha256 invalid: {ec_decl!r}")
+
+        ec_violations = effect_check.get("violations", ())
+        if not isinstance(ec_violations, (list, tuple)):
+            _add("invalid_effect_check_violations", "effect_check.violations must be a list")
+            ec_violations = ()
+        else:
+            for idx, v in enumerate(ec_violations):
+                if not isinstance(v, Mapping):
+                    _add("invalid_effect_check_violation_item", f"effect_check.violations[{idx}] must be a mapping")
+                    continue
+                if "weight" in v:
+                    _, w_err = _validate_effect_check_decimal(v.get("weight"), f"effect_check.violations[{idx}].weight")
+                    if w_err is not None:
+                        _add("invalid_effect_check_violation_weight", w_err)
+
+        ec_verdict = effect_check.get("verdict")
+        ec_action = effect_check.get("circuit_action")
+        ec_inc = bool(effect_check.get("observer_incomplete", False))
+        if ec_verdict == "INSUFFICIENT_EVIDENCE" and ec_action == "ALLOW":
+            _add("effect_check_insufficient_evidence_allow", "effect_check INSUFFICIENT_EVIDENCE cannot have ALLOW")
+        elif ec_verdict == "MISMATCH":
+            if ec_debt_norm == "0.0000" or ec_action == "ALLOW" or len(ec_violations) == 0:
+                _add(
+                    "effect_check_mismatch_inconsistent",
+                    f"effect_check MISMATCH inconsistent: debt={ec_debt_norm!r} action={ec_action!r} violations={len(ec_violations)}",
+                )
+        elif ec_verdict == "MATCH":
+            if (
+                (ec_action is not None and ec_action != "ALLOW")
+                or (ec_debt_norm is not None and ec_debt_norm != "0.0000")
+                or len(ec_violations) != 0
+                or ec_inc is True
+            ):
+                _add(
+                    "effect_check_match_inconsistent",
+                    f"effect_check MATCH inconsistent: action={ec_action!r} debt={ec_debt_norm!r} violations={len(ec_violations)} incomplete={ec_inc!r}",
+                )
+
+    if upstream_verdict == "INSUFFICIENT_EVIDENCE" and circuit_action == "ALLOW":
+        _add("insufficient_evidence_cannot_allow", "INSUFFICIENT_EVIDENCE cannot have circuit_action=ALLOW")
+
+    if effect_check and effect_assurance:
+        expected_ec_sha = canonical_effect_sha256(dict(effect_check))
+        if effect_assurance.get("effect_check_sha256") != expected_ec_sha:
+            _add(
+                "cross_envelope_effect_check_sha256_mismatch",
+                f"effect_assurance.effect_check_sha256={effect_assurance.get('effect_check_sha256')!r} != {expected_ec_sha!r}",
+            )
+        for field in ("declared_effect_sha256", "verdict", "circuit_action", "observer"):
+            if effect_check.get(field) != effect_assurance.get(field):
+                _add(
+                    f"cross_envelope_{field}_mismatch",
+                    f"effect_check.{field}={effect_check.get(field)!r} != effect_assurance.{field}={effect_assurance.get(field)!r}",
+                )
+
+    if declared_signature is not None:
+        expected_sig_sha = canonical_effect_sha256(_canonical_effect_signature_dict(declared_signature))
+        if effect_assurance and _is_valid_digest(effect_assurance.get("declared_effect_sha256")):
+            if effect_assurance["declared_effect_sha256"] != expected_sig_sha:
+                _add(
+                    "receipt_digest_tamper",
+                    f"effect_assurance.declared_effect_sha256 mismatch: expected {expected_sig_sha}, got {effect_assurance['declared_effect_sha256']}",
+                )
+        if effect_check and _is_valid_digest(effect_check.get("declared_effect_sha256")):
+            if effect_check["declared_effect_sha256"] != expected_sig_sha:
+                _add(
+                    "receipt_digest_tamper",
+                    f"effect_check.declared_effect_sha256 mismatch: expected {expected_sig_sha}, got {effect_check['declared_effect_sha256']}",
+                )
+
+    return errs
 
 
 def evaluate_mandala_effect_receipt(
@@ -267,29 +578,14 @@ def evaluate_mandala_effect_receipt(
             violations=[{"rule": "malformed_receipt", "detail": "receipt must be a non-empty mapping"}],
         )
 
-    effect_check = (
-        receipt.get("effect_check")
-        if isinstance(receipt.get("effect_check"), Mapping)
-        else (
-            receipt["execution_body"]["effect_check"]
-            if isinstance(receipt.get("execution_body"), Mapping)
-            and isinstance(receipt["execution_body"].get("effect_check"), Mapping)
-            else {}
-        )
-    )
-    fan_summary = (
-        receipt.get("fanotify_summary")
-        if isinstance(receipt.get("fanotify_summary"), Mapping)
-        else {}
+    effect_check, fan_summary, tetragon_summary, scitt_stmt, effect_assurance, schema_errors = (
+        _extract_envelopes(receipt)
     )
 
     def _pick(key: str, default: Any = None) -> Any:
-        if key in receipt and receipt[key] is not None:
-            return receipt[key]
-        if key in fan_summary and fan_summary[key] is not None:
-            return fan_summary[key]
-        if key in effect_check and effect_check[key] is not None:
-            return effect_check[key]
+        for src in (receipt, fan_summary, tetragon_summary, effect_check, effect_assurance, scitt_stmt):
+            if key in src and src[key] is not None:
+                return src[key]
         return default
 
     observer = str(_pick("observer", "") or "").strip()
@@ -305,6 +601,7 @@ def evaluate_mandala_effect_receipt(
 
     read_paths = _as_str_tuple(_pick("read_paths", ()))
     write_paths = _as_str_tuple(_pick("write_paths", ()))
+    outside_read_paths = _as_str_tuple(_pick("outside_read_paths", ()))
     raw_egress = egress_events if egress_events is not None else _pick("egress_events", ())
     real_egress = [
         dict(ev)
@@ -324,24 +621,76 @@ def evaluate_mandala_effect_receipt(
     read_set_sha256 = str(_pick("read_set_sha256", "") or "").strip()
     agent_id = str(payload_map.get("agentId") or os.environ.get("WM_AGENT_ID") or "hydrogen-builder")
 
+    raw_lost = _pick("lost_events", 0)
+    if _is_strict_int(raw_lost) and raw_lost >= 0:
+        lost_events = raw_lost
+    else:
+        lost_events = 0
+        schema_errors.append(
+            {"rule": "invalid_tetragon_lost_events", "detail": f"lost_events must be non-negative int, got {raw_lost!r}"}
+        )
+
+    raw_parse_err = _pick("parse_errors", 0)
+    if _is_strict_int(raw_parse_err) and raw_parse_err >= 0:
+        parse_errors = raw_parse_err
+    else:
+        parse_errors = 0
+        schema_errors.append(
+            {"rule": "invalid_tetragon_parse_errors", "detail": f"parse_errors must be non-negative int, got {raw_parse_err!r}"}
+        )
+
+    effect_assurance_sha256 = canonical_effect_sha256(effect_assurance) if effect_assurance else ""
+    scitt_statement_sha256 = canonical_effect_sha256(scitt_stmt) if scitt_stmt else ""
+    scitt_chain_head = str(scitt_stmt.get("chain_head") or "") if scitt_stmt else ""
+    ea_ec_sha = effect_assurance.get("effect_check_sha256") if effect_assurance else None
+    if _is_valid_digest(ea_ec_sha):
+        effect_check_sha256 = str(ea_ec_sha)
+    elif effect_check:
+        effect_check_sha256 = canonical_effect_sha256(effect_check)
+    else:
+        effect_check_sha256 = ""
+    assurance_schema = str(scitt_stmt.get("schema") or effect_assurance.get("schema") or "")
+
     digest_payload = {
         "agent_id": agent_id,
+        "assurance_schema": assurance_schema,
         "checker_id": checker_id,
         "declared_effect_sha256": declared_effect_sha256,
+        "effect_assurance_sha256": effect_assurance_sha256,
+        "effect_check_sha256": effect_check_sha256,
         "egress_events": real_egress,
+        "lost_events": lost_events,
         "new_dir_race": new_dir_race,
         "nonce": str(_pick("run_id", "") or _pick("nonce", "") or ""),
         "observer": observer,
         "observer_incomplete": observer_incomplete,
+        "outside_read_paths": sorted(outside_read_paths),
         "overflow": overflow,
+        "parse_errors": parse_errors,
         "pattern_hash": skel["pattern_hash"],
         "read_paths": sorted(read_paths),
         "read_set_sha256": read_set_sha256,
+        "scitt_chain_head": scitt_chain_head,
+        "scitt_statement_sha256": scitt_statement_sha256,
         "tool_name": tool_name,
         "upstream_verdict": upstream_verdict,
         "write_paths": sorted(write_paths),
     }
     receipt_digest = canonical_effect_sha256(digest_payload)
+
+    common_meta = {
+        "read_paths": read_paths,
+        "write_paths": write_paths,
+        "outside_read_paths": outside_read_paths,
+        "incomplete_reasons": incomplete_reasons,
+        "scitt_statement_sha256": scitt_statement_sha256,
+        "scitt_chain_head": scitt_chain_head,
+        "effect_assurance_sha256": effect_assurance_sha256,
+        "effect_check_sha256": effect_check_sha256,
+        "assurance_schema": assurance_schema,
+        "lost_events": lost_events,
+        "parse_errors": parse_errors,
+    }
 
     maker_norm = (maker_id or "").strip()
     if not maker_norm or maker_norm == checker_id or maker_norm.startswith("mandala-"):
@@ -353,9 +702,7 @@ def evaluate_mandala_effect_receipt(
             pattern_hash=skel["pattern_hash"],
             receipt_digest=receipt_digest,
             violations=[{"rule": "maker_equals_checker", "detail": f"maker_id={maker_norm!r} cannot equal or spoof {checker_id!r}"}],
-            read_paths=read_paths,
-            write_paths=write_paths,
-            incomplete_reasons=incomplete_reasons,
+            **common_meta,
         )
 
     if observer not in TRUSTED_KERNEL_OBSERVERS:
@@ -367,9 +714,7 @@ def evaluate_mandala_effect_receipt(
             pattern_hash=skel["pattern_hash"],
             receipt_digest=receipt_digest,
             violations=[{"rule": "untrusted_observer", "detail": f"observer={observer!r} is not a trusted kernel observer"}],
-            read_paths=read_paths,
-            write_paths=write_paths,
-            incomplete_reasons=incomplete_reasons,
+            **common_meta,
         )
 
     violations: list[dict[str, Any]] = []
@@ -377,14 +722,32 @@ def evaluate_mandala_effect_receipt(
     force_non_promotable = False
     ws_resolved = Path(workspace_root).resolve() if workspace_root is not None else None
 
+    if schema_errors:
+        force_taint = True
+        force_non_promotable = True
+        violations.extend(schema_errors)
+
     if overflow:
         force_taint = True
         violations.append({"rule": "observer_overflow", "detail": "kernel observer event queue overflowed"})
     if new_dir_race:
         force_taint = True
         violations.append({"rule": "observer_new_dir_race", "detail": "new directory created before mark attached"})
+    if (
+        lost_events > 0
+        or parse_errors > 0
+        or "tetragon_lost_events" in incomplete_reasons
+        or "tetragon_parse_error" in incomplete_reasons
+    ):
+        force_taint = True
+        violations.append(
+            {
+                "rule": "tetragon_incomplete_or_lost_events",
+                "detail": f"lost_events={lost_events} parse_errors={parse_errors} incomplete_reasons={list(incomplete_reasons)!r}",
+            }
+        )
 
-    for p in (*read_paths, *write_paths):
+    for p in (*read_paths, *write_paths, *outside_read_paths):
         if _has_traversal_or_nul(p):
             force_taint = True
             force_non_promotable = True
@@ -446,7 +809,7 @@ def evaluate_mandala_effect_receipt(
                     }
                 )
 
-    for p in (*read_paths, *write_paths):
+    for p in (*read_paths, *write_paths, *outside_read_paths):
         if _is_sensitive_path(p, ws_resolved):
             force_taint = True
             force_non_promotable = True
@@ -497,6 +860,19 @@ def evaluate_mandala_effect_receipt(
                             "detail": f"egress destination {dest!r} not in allowlist",
                         }
                     )
+
+    assurance_errs = _validate_assurance_and_cross_envelopes(
+        scitt_stmt=scitt_stmt,
+        effect_assurance=effect_assurance,
+        effect_check=effect_check,
+        upstream_verdict=upstream_verdict,
+        circuit_action=circuit_action,
+        declared_signature=declared_signature,
+    )
+    if assurance_errs:
+        force_taint = True
+        force_non_promotable = True
+        violations.extend(assurance_errs)
 
     is_incomplete = observer_incomplete or (upstream_verdict == "INSUFFICIENT_EVIDENCE")
     if (
@@ -560,9 +936,7 @@ def evaluate_mandala_effect_receipt(
             force_non_promotable=force_non_promotable,
             demote=True,
             violations=violations,
-            read_paths=read_paths,
-            write_paths=write_paths,
-            incomplete_reasons=incomplete_reasons,
+            **common_meta,
         )
 
     if is_incomplete:
@@ -584,9 +958,7 @@ def evaluate_mandala_effect_receipt(
                     "detail": f"incomplete_reasons={list(incomplete_reasons)!r} circuit={circuit_action!r}",
                 }
             ],
-            read_paths=read_paths,
-            write_paths=write_paths,
-            incomplete_reasons=incomplete_reasons,
+            **common_meta,
         )
 
     if is_red:
@@ -598,9 +970,7 @@ def evaluate_mandala_effect_receipt(
             pattern_hash=skel["pattern_hash"],
             receipt_digest=receipt_digest,
             violations=[{"rule": "red_boundary", "detail": f"red_reasons={red_reasons!r}"}],
-            read_paths=read_paths,
-            write_paths=write_paths,
-            incomplete_reasons=incomplete_reasons,
+            **common_meta,
         )
 
     return {
@@ -620,5 +990,13 @@ def evaluate_mandala_effect_receipt(
         "violations": [],
         "read_paths": list(read_paths),
         "write_paths": list(write_paths),
+        "outside_read_paths": list(outside_read_paths),
         "incomplete_reasons": list(incomplete_reasons),
+        "scitt_statement_sha256": scitt_statement_sha256,
+        "scitt_chain_head": scitt_chain_head,
+        "effect_assurance_sha256": effect_assurance_sha256,
+        "effect_check_sha256": effect_check_sha256,
+        "assurance_schema": assurance_schema,
+        "lost_events": int(lost_events),
+        "parse_errors": int(parse_errors),
     }
