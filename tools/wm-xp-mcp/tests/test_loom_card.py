@@ -528,6 +528,61 @@ class InteractiveLoomCardTests(unittest.TestCase):
         bad = engine.read_open_loops(self.loops_md, galaxy_path=corrupt, include_stars=True)
         self.assertEqual(bad["stars"], [])
 
+    def test_s2_wedge_b_ui_contract_and_guards(self) -> None:
+        html = server.load_app_html()
+        # Size budget: < 2 MiB
+        self.assertLess(len(html.encode("utf-8")), 2 * 1024 * 1024)
+
+        # Dual-frame Polar <-> Ledger toggle + Rewind + Overflow + Stars
+        for marker in (
+            "loom-ledger",
+            "btn-loom-view",
+            "btn-loom-rewind",
+            "btn-loom-stars",
+            "btn-loom-overflow",
+            "loom-aci-pill",
+            "loom-stale-pill",
+            "loom-status-banner",
+            "loom-overflow-badge",
+            "loom-kbd-bar",
+        ):
+            self.assertIn(marker, html, f"Missing S2 DOM marker: {marker}")
+
+        # Epistemic stamp classes & tooltips
+        for stamp_cls in ("stamp-locked", "stamp-razor", "stamp-sensitive", "stamp-red-hold", "stamp-echo"):
+            self.assertIn(stamp_cls, html)
+        self.assertIn("ACI: uninit", html)
+        self.assertIn("stamp_tooltip", html)
+
+        # Action lifecycle, 2-click archive, resolve ref validation, RED_HOLD guard
+        for tok in (
+            "loomCardState",
+            "loomArchiveArmedId",
+            "Confirm Archive?",
+            "ERR_RED_HOLD_BLOCKED",
+            "LOOM_REF_RE",
+            "cockpit-ui",
+            "include_all",
+            "include_stars",
+            "loomHistory",
+            "rewindLoomSelection",
+            "prefers-reduced-motion",
+            "loom-spinner",
+            "loom-skeleton",
+        ):
+            self.assertIn(tok, html, f"Missing S2 logic token: {tok}")
+
+        # Zero localStorage reliance in app.html
+        self.assertNotIn("localStorage", html)
+
+        # Zero external HTTP/HTTPS URLs (other than SVG namespace)
+        urls = re.findall(r"https?://[^\s'\"<>]+", html, flags=re.IGNORECASE)
+        self.assertEqual([u for u in urls if u != "http://www.w3.org/2000/svg"], [])
+
+        # Keyboard shortcuts wired
+        for key_case in ("key === 'j'", "key === 'k'", "key === 'p'", "key === 's'", "key === 'a'", "key === 'r'", "key === 'v'", "key === 'z'", "key === 'Escape'"):
+            self.assertIn(key_case, html, f"Missing shortcut handler: {key_case}")
+
 
 if __name__ == "__main__":
     unittest.main()
