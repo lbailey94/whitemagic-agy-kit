@@ -1480,6 +1480,68 @@ class TestWedgeAV25MultiCmdAndHygiene(unittest.TestCase):
         self.assertEqual(rep_blk["window_shadow_violations"], 1)
         self.assertFalse(rep_blk["ready_to_retire_skip_permissions"], rep_blk)
 
+    def test_v26_antigravity_artifacts_and_pytest_flag_shape(self) -> None:
+        # antigravity_artifacts read-only GREEN-promotable vs write-blocked AMBER
+        for p in (
+            "~/.gemini/antigravity/mcp/server/tool.py",
+            "/home/lucas/.gemini/antigravity/brain/conv-1/plan.md",
+            "~/.gemini/antigravity/builtin/skills/demo/SKILL.md",
+        ):
+            sk_r = lp.canonical_skeleton("read_file", {"Path": p}, {"cwd": "/tmp"}, [])
+            self.assertEqual(sk_r["scope_root_class"], "antigravity_artifacts", f"p={p} sk={sk_r}")
+            self.assertTrue(lp.is_scope_promotable(sk_r["scope_root_class"], False))
+            sk_w = lp.canonical_skeleton("write_file", {"Path": p, "Content": "x"}, {"cwd": "/tmp"}, [])
+            self.assertEqual(sk_w["scope_root_class"], "antigravity_artifacts", f"p={p} sk={sk_w}")
+            self.assertFalse(lp.is_scope_promotable(sk_w["scope_root_class"], True))
+
+        self.assertIn("antigravity_artifacts", lp.SAFE_SCOPE_CLASSES)
+        self.assertNotIn("antigravity_artifacts", lp.SAFE_WRITABLE_SCOPE_CLASSES)
+
+        # Negative boundaries & precision sensitive filenames
+        for p, exp in (
+            ("~/.gemini/antigravity/mcp_config.json", "gemini_config"),
+            ("~/.gemini/config/rules.md", "gemini_config"),
+            ("~/.gemini/settings.json", "gemini_config"),
+            ("~/.gemini/antigravity/brain/conv-1/scratch/tmp.py", "agy_scratch"),
+            ("~/.gemini/antigravity/scratch/tmp.py", "agy_scratch"),
+            ("~/.gemini/antigravity/brain/conv-1/oauth_token.json", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/credentials.json", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/token.json", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/.env", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/.env.local", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/server.key", "system_or_external"),
+            ("~/.gemini/antigravity/brain/conv-1/cert.pem", "system_or_external"),
+            ("/repos/whitemagic-agy-kit/bin/agy-token-audit", "repo_workspace"),
+            ("/repos/whitemagic-agy-kit/benchmarks/AGY_SWARM_TOKEN_TELEMETRY_REPORT.md", "repo_workspace"),
+            ("/repos/whitemagic-agy-kit/.env.example", "repo_workspace"),
+            ("~/.gemini/antigravity/brain/conv-1/token_budget.json", "antigravity_artifacts"),
+        ):
+            sk = lp.canonical_skeleton("read_file", {"Path": p}, {"cwd": "/tmp"}, [])
+            self.assertEqual(sk["scope_root_class"], exp, f"p={p} sk={sk}")
+
+        # Strictest-scope multi-path: antigravity_artifacts (3) + gemini_config (1) -> gemini_config
+        sk_multi = lp.canonical_skeleton(
+            "apply_edits",
+            {
+                "edits": [
+                    {"path": "~/.gemini/antigravity/brain/conv-1/plan.md"},
+                    {"path": "~/.gemini/antigravity/mcp_config.json"},
+                ]
+            },
+            {"cwd": "/tmp"},
+            [],
+        )
+        self.assertEqual(sk_multi["scope_root_class"], "gemini_config")
+
+        # pytest removed from subcmd_bins -> identical flag_shape & pattern_hash across -k targets
+        c1 = "pytest -q tests/a.py -k test_one"
+        c2 = "pytest -q tests/a.py -k test_two"
+        sk1 = lp.canonical_skeleton("run_command", {"CommandLine": c1}, {"cwd": "/tmp"}, [c1])
+        sk2 = lp.canonical_skeleton("run_command", {"CommandLine": c2}, {"cwd": "/tmp"}, [c2])
+        self.assertEqual(sk1["flag_shape"], "-k -q")
+        self.assertEqual(sk2["flag_shape"], "-k -q")
+        self.assertEqual(sk1["pattern_hash"], sk2["pattern_hash"])
+
 
 if __name__ == "__main__":
     unittest.main()

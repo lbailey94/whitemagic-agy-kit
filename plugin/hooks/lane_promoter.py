@@ -69,6 +69,7 @@ SAFE_SCOPE_CLASSES = frozenset(
         "tmp_scratch",
         "lakshmi_state",
         "whitemagic_state",
+        "antigravity_artifacts",
         "control_plane",
         "mcp_tool",
     }
@@ -735,6 +736,75 @@ _SENSITIVE_SCOPE_MARKERS = (
 )
 
 
+_SENSITIVE_EXACT_FILENAMES = frozenset(
+    {
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "secrets",
+        "oauth_token",
+        "auth_token",
+        "access_token",
+        "refresh_token",
+    }
+)
+_SENSITIVE_FILE_EXTS = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".jks",
+    ".secret",
+    ".secrets",
+    ".cred",
+    ".creds",
+)
+_SENSITIVE_CONFIG_EXTS = frozenset(
+    {"json", "yaml", "yml", "toml", "ini", "txt", "conf", "cfg", "db", "sqlite"}
+)
+_SENSITIVE_STEM_EXACT = frozenset({"token", "tokens", "creds"})
+_SENSITIVE_STEM_MARKERS = (
+    "oauth",
+    "credential",
+    "secret",
+    "passwd",
+    "password",
+    "private_key",
+    "privkey",
+    "api_key",
+    "apikey",
+    "auth_token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "bearer_token",
+)
+
+
+def _is_sensitive_filename(p_norm: str) -> bool:
+    base = p_norm.rstrip("/").rsplit("/", 1)[-1].lower()
+    if not base:
+        return False
+    if base == ".env":
+        return True
+    if base.startswith(".env."):
+        suffix = base.rsplit(".", 1)[-1]
+        return suffix not in SAFE_ENV_SUFFIXES
+    if base in _SENSITIVE_EXACT_FILENAMES:
+        return True
+    if base.endswith(_SENSITIVE_FILE_EXTS):
+        return True
+    if "." in base:
+        stem, ext = base.rsplit(".", 1)
+        if ext in _SENSITIVE_CONFIG_EXTS and (
+            stem in _SENSITIVE_STEM_EXACT
+            or any(m in stem for m in _SENSITIVE_STEM_MARKERS)
+        ):
+            return True
+    return False
+
+
 def _normalize_home_prefix(p: str) -> str:
     if p.startswith("~/") or p.startswith("$HOME/") or p.startswith("${HOME}/") or p == "~":
         home_dir = os.environ.get("HOME") or os.path.expanduser("~")
@@ -834,6 +904,7 @@ _SCOPE_RISK_RANK: dict[str, int] = {
     "workspace_or_other": 2,
     "lakshmi_state": 3,
     "whitemagic_state": 3,
+    "antigravity_artifacts": 3,
     "mcp_tool": 4,
     "control_plane": 4,
     "repo_workspace": 5,
@@ -876,6 +947,8 @@ def _classify_scope_root(target_path: str, cwd: str = "", tool_name: str = "") -
         low_norm = p_norm.lower()
         if any(seg in low_norm for seg in _SENSITIVE_SCOPE_MARKERS):
             return "system_or_external"
+        if _is_sensitive_filename(p_norm):
+            return "system_or_external"
         if ".local/share/lakshmi" in p_norm:
             return "lakshmi_state"
         if ".local/share/whitemagic" in p_norm:
@@ -888,6 +961,12 @@ def _classify_scope_root(target_path: str, cwd: str = "", tool_name: str = "") -
             return "shared_workspace"
         if ("antigravity/brain/" in p_norm and "/scratch" in p_norm) or ".gemini/antigravity/scratch" in p_norm:
             return "agy_scratch"
+        if (
+            ".gemini/antigravity/mcp/" in p_norm
+            or ".gemini/antigravity/brain/" in p_norm
+            or ".gemini/antigravity/builtin/skills/" in p_norm
+        ):
+            return "antigravity_artifacts"
         if ".gemini/config" in p_norm or ".gemini/antigravity" in p_norm or "/.gemini/" in p_norm:
             return "gemini_config"
         if "/repos/" in p_norm or "Desktop/front burner/repos" in p_norm:
@@ -968,7 +1047,7 @@ def canonical_skeleton(
         py_module = ""
         prev_was_m = False
         flags: list[str] = []
-        subcmd_bins = ("git", "cargo", "docker", "jj", "npm", "pip", "pip3", "pytest", "systemctl", "wm", "agy")
+        subcmd_bins = ("git", "cargo", "docker", "jj", "npm", "pip", "pip3", "systemctl", "wm", "agy")
         for tok in rest:
             if tok in ("&&", "||", ";", "|", "<<", "<<<") or tok.startswith("<<"):
                 break
@@ -3187,7 +3266,7 @@ def _is_synthetic_shadow_row(rec: Mapping[str, Any]) -> bool:
         or tname == "some_tool"
         or ("evil-c2.example.org" in preview)
         or (preview in _NOISE_PREVIEW_EXACT)
-        or (sid == "sess-post-1" and preview == "write_file: /home/lucas/SharedWorkspace/drafts/a.md")
+        or (sid == "sess-post-1" and preview.startswith("write_file: ") and preview.endswith("/SharedWorkspace/drafts/a.md"))
     )
 
 
@@ -3195,7 +3274,7 @@ def _is_synthetic_sim_row(rec: Mapping[str, Any]) -> bool:
     cid = str(rec.get("conversation_id") or rec.get("conv_id") or "").strip()
     preview = str(rec.get("cmd_preview") or rec.get("preview") or "").strip()
     return (
-        (cid == "sess-post-1" and preview == "write_file: /home/lucas/SharedWorkspace/drafts/a.md")
+        (cid == "sess-post-1" and preview.startswith("write_file: ") and preview.endswith("/SharedWorkspace/drafts/a.md"))
         or _is_test_session_id(cid)
         or (preview in _NOISE_PREVIEW_EXACT)
     )
