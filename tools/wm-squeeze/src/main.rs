@@ -6647,7 +6647,6 @@ fn main() {
         } else {
             PIPE_DEFAULT_MAX_BYTES
         };
-        let (out, spilled) = squeeze(&raw, kind, max_bytes);
         let pipe_label = flags
             .cmd_label
             .as_deref()
@@ -6659,6 +6658,22 @@ fn main() {
                     .map(|s| normalize_cmd_head(&s))
             })
             .unwrap_or_else(|| format!("pipe:{}", kind_tag(kind)));
+        let pipe_ckey = if raw.len() >= 128 {
+            Some(fnv1a_hex(&format!("pipe|{}|{}|{}|{}", kind_tag(kind), max_bytes, raw.len(), raw)))
+        } else {
+            None
+        };
+        if let Some(ref k) = pipe_ckey {
+            if let Some((_code, orig_bytes, body)) = read_cached(k) {
+                log_stats(&pipe_label, orig_bytes, body.len(), false, true);
+                println!("{}", body);
+                return;
+            }
+        }
+        let (out, spilled) = squeeze(&raw, kind, max_bytes);
+        if let Some(ref k) = pipe_ckey {
+            write_cached(k, 0, raw.len(), &out);
+        }
         log_stats(&pipe_label, raw.len(), out.len(), spilled, false);
         println!("{}", out);
         return;
