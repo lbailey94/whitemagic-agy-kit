@@ -185,11 +185,15 @@ def handle_tool_call(name: str, args: dict[str, Any], lakshmi_dir: Path | None =
         active = snap["active_agent"]
         ap = active["ap"]
         loom_items = len((snap.get("loom") or {}).get("items") or [])
-        summary = (
-            f"{active['agent_id']} Lv.{active['level']} T{active['sphere_tier']} | "
-            f"AP {ap['used_session']}/{ap['effective_max']} ({ap['host_regime']}) | "
-            f"Queue: {len(snap['novelty_queue'])} | Loops: {loom_items}"
-        )
+        prop = snap.get("proprioception") or {}
+        if prop.get("text"):
+            summary = str(prop["text"])
+        else:
+            summary = (
+                f"{active['agent_id']} Lv.{active['level']} T{active['sphere_tier']} | "
+                f"AP {ap['used_session']}/{ap['effective_max']} ({ap['host_regime']}) | "
+                f"Queue: {len(snap['novelty_queue'])} | Loops: {loom_items}"
+            )
         return {
             "content": [{"type": "text", "text": summary}],
             "structuredContent": snap,

@@ -256,23 +256,682 @@ def ensure_lakshmi_dbs(lakshmi_dir: Path | None = None) -> Path:
     return base
 
 
-def load_sphere_grid(lakshmi_dir: Path | None = None) -> dict[str, Any]:
+ARCHETYPE_PROFILES: dict[str, dict[str, Any]] = {
+    "Artificer": {
+        "archetype": "Artificer",
+        "title": "Code & Build Craftsperson",
+        "affinity": "code_build",
+        "ap_base_hint": 24,
+        "off_clock_mult": 1.25,
+        "primary_stats": ["reversibility", "boundary_respect", "context_efficiency"],
+        "constitutional_cap": "Cannot self-mint XP (Maker != Checker); never equips qa.cpr_sign on own commits.",
+    },
+    "Sentinel": {
+        "archetype": "Sentinel",
+        "title": "Verification & QA Warden",
+        "affinity": "verify_qa",
+        "ap_base_hint": 12,
+        "off_clock_mult": 1.0,
+        "primary_stats": ["calibration", "surprise_escalation_f1"],
+        "constitutional_cap": "Strictly Read-Only Landlock on source repos; holds independent CPR-minting authority.",
+    },
+    "Navigator": {
+        "archetype": "Navigator",
+        "title": "Thin-Coord Swarm Strategist",
+        "affinity": "memory_arch",
+        "ap_base_hint": 16,
+        "off_clock_mult": 1.0,
+        "primary_stats": ["calibration", "context_efficiency", "dharma_score"],
+        "constitutional_cap": "fork_depth <= 3 attenuation; warns before <95k context rollover cliff.",
+    },
+    "Scout": {
+        "archetype": "Scout",
+        "title": "Memory & Archaeology Explorer",
+        "affinity": "memory_arch",
+        "ap_base_hint": 14,
+        "off_clock_mult": 1.25,
+        "primary_stats": ["surprise_escalation_f1", "context_efficiency"],
+        "constitutional_cap": "Zero direct write actuators on production repos; outputs drafts/receipts only.",
+    },
+}
+
+DEFAULT_NODE_EFFECT_SIGNATURES: dict[str, dict[str, Any]] = {
+    "obs.fs_read": {"reads": ["workspace"], "writes": [], "network": "none", "concurrency": "ro", "pure": True},
+    "obs.search": {"reads": ["workspace"], "writes": [], "network": "none", "concurrency": "ro", "pure": True},
+    "mem.recall": {"reads": ["memory_store"], "writes": [], "network": "none", "concurrency": "ro", "pure": True},
+    "qa.read_audit": {"reads": ["workspace", "git_ro"], "writes": [], "network": "none", "concurrency": "ro", "pure": True},
+    "ops.telemetry_read": {"reads": ["lakshmi_ro"], "writes": [], "network": "none", "concurrency": "ro", "pure": True},
+    "draft.cow_write": {"reads": ["workspace"], "writes": ["cow_overlay"], "network": "none", "concurrency": "isolated", "pure": False},
+    "draft.worktree": {"reads": ["workspace"], "writes": ["git_worktree"], "network": "none", "concurrency": "isolated", "pure": False},
+    "mem.crystal_write": {"reads": ["memory_store"], "writes": ["memory_draft"], "network": "none", "concurrency": "isolated", "pure": False},
+    "qa.diff_check": {"reads": ["workspace", "git_ro"], "writes": [], "network": "none", "concurrency": "ro", "pure": True},
+    "ops.local_branch": {"reads": ["workspace"], "writes": ["local_git_branch"], "network": "none", "concurrency": "isolated", "pure": False},
+    "exec.landlock_test": {"reads": ["workspace"], "writes": ["sandbox_tmp"], "network": "none", "concurrency": "sandboxed", "pure": False},
+    "exec.lint_build": {"reads": ["workspace"], "writes": ["sandbox_build"], "network": "none", "concurrency": "sandboxed", "pure": False},
+    "mem.graph_compact": {"reads": ["memory_store"], "writes": ["memory_wal"], "network": "none", "concurrency": "serial", "pure": False},
+    "qa.cpr_sign": {"reads": ["evidence_ro"], "writes": ["cpr_ledger"], "network": "none", "concurrency": "serial", "pure": False},
+    "ops.service_probe": {"reads": ["loopback_ro"], "writes": [], "network": "loopback", "concurrency": "ro", "pure": True},
+    "ext.docs_fetch": {"reads": ["airlock_proxy"], "writes": [], "network": "allowlist_ro", "concurrency": "ro", "pure": False},
+    "ext.vps_ro": {"reads": ["vps_ssh_ro"], "writes": [], "network": "allowlist_ro", "concurrency": "ro", "pure": False},
+    "ext.gh_read": {"reads": ["api_ro"], "writes": [], "network": "allowlist_ro", "concurrency": "ro", "pure": False},
+    "red.deploy_guard": {"reads": ["workspace", "host_policy"], "writes": ["host_policy"], "network": "allowlist_rw", "concurrency": "exclusive", "pure": False},
+    "red.git_push": {"reads": ["git_repo"], "writes": ["remote_git"], "network": "allowlist_rw", "concurrency": "exclusive", "pure": False},
+    "red.comms_send": {"reads": ["draft_outbox"], "writes": ["external_comms"], "network": "allowlist_rw", "concurrency": "exclusive", "pure": False},
+}
+
+_NET_RANK = {"none": 0, "loopback": 1, "allowlist_ro": 2, "allowlist_rw": 3}
+_CONC_RANK = {"ro": 0, "isolated": 1, "sandboxed": 2, "serial": 3, "exclusive": 4}
+
+
+def get_archetype_profile(agent_id: str) -> dict[str, Any]:
+    aid = (agent_id or "").lower()
+    if any(tok in aid for tok in ("verifier", "sentinel", "audit", "qa")):
+        key = "Sentinel"
+    elif any(tok in aid for tok in ("coordinator", "navigator", "neon", "swarm")):
+        key = "Navigator"
+    elif any(tok in aid for tok in ("scout", "helium", "tricameral", "explorer")):
+        key = "Scout"
+    else:
+        key = "Artificer"
+    return dict(ARCHETYPE_PROFILES[key])
+
+
+def _table_exists(con: sqlite3.Connection, table_name: str) -> bool:
+    row = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _table_columns(con: sqlite3.Connection, table_name: str) -> set[str]:
+    return {str(r[1]) for r in con.execute(f"PRAGMA table_info({table_name})").fetchall()}
+
+
+def _tool_to_sphere_node(tool_name: str, exec_basename: str = "") -> str:
+    s = f"{tool_name} {exec_basename}".lower()
+    if any(k in s for k in ("apply_edits", "edit_file", "write_file", "patch")):
+        return "draft.cow_write"
+    if any(k in s for k in ("cua", "service_probe", "http", "localhost", "127.0.0.1")):
+        return "ops.service_probe"
+    if any(k in s for k in ("manage_task", "worktree", "git")):
+        return "ops.local_branch"
+    if any(k in s for k in ("memory", "session_continuity", "recall", "wm3")):
+        return "mem.recall"
+    if any(k in s for k in ("read_file", "view_file", "cat")):
+        return "obs.fs_read"
+    if any(k in s for k in ("search", "grep", "batch_search")):
+        return "obs.search"
+    if any(k in s for k in ("swarm", "dispatch", "colab")):
+        return "exec.landlock_test"
+    if any(k in s for k in ("pytest", "test", "cargo", "npm", "build", "lint")):
+        return "exec.lint_build"
+    if any(k in s for k in ("diff", "check", "verify")):
+        return "qa.diff_check"
+    if any(k in s for k in ("cpr", "scitt")):
+        return "qa.cpr_sign"
+    if any(k in s for k in ("vps", "ssh")):
+        return "ext.vps_ro"
+    if any(k in s for k in ("github", "ext_gh", "ext.gh", "gh ")):
+        return "ext.gh_read"
+    return "obs.fs_read"
+
+
+def _classify_fracture(
+    row: dict[str, Any],
+    prov: dict[str, Any] | None,
+    *,
+    taint_wall_epoch: int,
+    has_mismatch_receipt: bool,
+    in_quarantine_log: bool,
+) -> tuple[str, str]:
+    non_promotable = bool(row.get("non_promotable"))
+    beta = float(row.get("beta") or 0.0)
+    last_cat = str((prov or {}).get("last_catuskoti") or "")
+    q_epoch = int((prov or {}).get("quarantined_epoch") or 0)
+    if has_mismatch_receipt or in_quarantine_log or (non_promotable and beta >= 5.0):
+        return (
+            "boundary_breach",
+            "Class C hard floor: 7d freeze + Maker!=Checker postmortem + explicit operator seal required.",
+        )
+    if last_cat == "K3" or (q_epoch > 0 and taint_wall_epoch > 0 and q_epoch >= taint_wall_epoch):
+        return (
+            "epistemic_drift",
+            "Class B re-proof: re-verify 3 clean runs under on_clock observation and resolve K3 contradiction.",
+        )
+    return (
+        "operational_friction",
+        "Class A Kintsugi healing: clean-run decay accelerated 3x by a fresh-verifier-passing regression test.",
+    )
+
+
+def read_assurance_telemetry(
+    lakshmi_dir: Path | None = None,
+    fracture_limit: int = 25,
+) -> dict[str, Any]:
+    """Read-only Sovereign Assurance projection from pattern_ledger.db."""
+    base = lakshmi_dir or default_lakshmi_dir()
+    pat_db = base / "pattern_ledger.db"
+    out: dict[str, Any] = {
+        "available": False,
+        "posture_state": {
+            "posture": "off_clock",
+            "taint_wall_epoch": 0,
+            "quarantined_count": 0,
+            "last_transition_at": "",
+        },
+        "provenance": {
+            "total": 0,
+            "tainted_count": 0,
+            "on_clock_clean": 0,
+            "off_clock_clean": 0,
+            "catuskoti_counts": {"K1": 0, "K2": 0, "K3": 0, "K4": 0},
+        },
+        "patterns_summary": {
+            "total": 0,
+            "green_count": 0,
+            "amber_count": 0,
+            "fracture_count": 0,
+            "class_counts": {"operational_friction": 0, "epistemic_drift": 0, "boundary_breach": 0},
+        },
+        "fractures": [],
+        "kernel_receipts": {"count": 0, "latest": []},
+        "taint_quarantine_count": 0,
+        "replay_ledger_count": 0,
+        "amber_triage_count": 0,
+    }
+    if not pat_db.is_file():
+        return out
+
+    con = sqlite3.connect(f"file:{pat_db}?mode=ro", uri=True, timeout=0.1)
+    con.row_factory = sqlite3.Row
+    try:
+        out["available"] = True
+        if _table_exists(con, "posture_state"):
+            prow = con.execute("SELECT * FROM posture_state ORDER BY id ASC LIMIT 1").fetchone()
+            if prow is not None:
+                pd = dict(prow)
+                out["posture_state"] = {
+                    "posture": str(pd.get("posture") or "off_clock"),
+                    "taint_wall_epoch": int(pd.get("taint_wall_epoch") or 0),
+                    "quarantined_count": int(pd.get("quarantined_count") or 0),
+                    "last_transition_at": str(pd.get("last_transition_at") or ""),
+                }
+        taint_epoch = int(out["posture_state"]["taint_wall_epoch"])
+
+        prov_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        if _table_exists(con, "pattern_provenance"):
+            cat_counts = {"K1": 0, "K2": 0, "K3": 0, "K4": 0}
+            total_prov = 0
+            tainted_cnt = 0
+            on_clean = 0
+            off_clean = 0
+            for r in con.execute("SELECT * FROM pattern_provenance"):
+                d = dict(r)
+                total_prov += 1
+                if int(d.get("tainted") or 0):
+                    tainted_cnt += 1
+                on_clean += int(d.get("on_clock_n_clean") or 0)
+                off_clean += int(d.get("off_clock_n_clean") or 0)
+                kc = str(d.get("last_catuskoti") or "K4").upper()
+                if kc in cat_counts:
+                    cat_counts[kc] += 1
+                prov_by_key[(str(d.get("agent_id") or ""), str(d.get("pattern_hash") or ""))] = d
+            out["provenance"] = {
+                "total": total_prov,
+                "tainted_count": tainted_cnt,
+                "on_clock_clean": on_clean,
+                "off_clock_clean": off_clean,
+                "catuskoti_counts": cat_counts,
+            }
+
+        mismatch_keys: set[tuple[str, str]] = set()
+        if _table_exists(con, "kernel_verifier_receipts"):
+            rc_count = int(con.execute("SELECT COUNT(*) FROM kernel_verifier_receipts").fetchone()[0])
+            latest_rows = [
+                dict(r)
+                for r in con.execute(
+                    "SELECT * FROM kernel_verifier_receipts ORDER BY recorded_at DESC LIMIT 5"
+                ).fetchall()
+            ]
+            out["kernel_receipts"] = {"count": rc_count, "latest": latest_rows}
+            for r in con.execute(
+                "SELECT agent_id, pattern_hash, verdict, scope_ok FROM kernel_verifier_receipts"
+            ):
+                if str(r["verdict"]).upper() == "MISMATCH" or int(r["scope_ok"] or 0) == 0:
+                    mismatch_keys.add((str(r["agent_id"] or ""), str(r["pattern_hash"] or "")))
+
+        quarantine_keys: set[tuple[str, str]] = set()
+        if _table_exists(con, "taint_quarantine_log"):
+            out["taint_quarantine_count"] = int(
+                con.execute("SELECT COUNT(*) FROM taint_quarantine_log").fetchone()[0]
+            )
+            for r in con.execute("SELECT agent_id, pattern_hash FROM taint_quarantine_log"):
+                quarantine_keys.add((str(r["agent_id"] or ""), str(r["pattern_hash"] or "")))
+
+        if _table_exists(con, "mandala_replay_ledger"):
+            out["replay_ledger_count"] = int(
+                con.execute("SELECT COUNT(*) FROM mandala_replay_ledger").fetchone()[0]
+            )
+
+        if _table_exists(con, "amber_triage_queue"):
+            out["amber_triage_count"] = int(
+                con.execute("SELECT COUNT(*) FROM amber_triage_queue").fetchone()[0]
+            )
+
+        if _table_exists(con, "patterns"):
+            total_pat = int(con.execute("SELECT COUNT(*) FROM patterns").fetchone()[0])
+            green_cnt = int(con.execute("SELECT COUNT(*) FROM patterns WHERE last_lane='green'").fetchone()[0])
+            amber_cnt = int(con.execute("SELECT COUNT(*) FROM patterns WHERE last_lane!='green'").fetchone()[0])
+            f_rows = [
+                dict(r)
+                for r in con.execute(
+                    "SELECT * FROM patterns WHERE beta > 2.0 ORDER BY beta DESC, updated_at DESC"
+                ).fetchall()
+            ]
+            class_counts = {"operational_friction": 0, "epistemic_drift": 0, "boundary_breach": 0}
+            fractures: list[dict[str, Any]] = []
+            for r in f_rows:
+                key = (str(r.get("agent_id") or ""), str(r.get("pattern_hash") or ""))
+                prov = prov_by_key.get(key)
+                fclass, hint = _classify_fracture(
+                    r,
+                    prov,
+                    taint_wall_epoch=taint_epoch,
+                    has_mismatch_receipt=(key in mismatch_keys),
+                    in_quarantine_log=(key in quarantine_keys),
+                )
+                class_counts[fclass] += 1
+                if len(fractures) < max(1, int(fracture_limit)):
+                    fractures.append(
+                        {
+                            "agent_id": r.get("agent_id") or "",
+                            "pattern_hash": r.get("pattern_hash") or "",
+                            "tool_name": r.get("tool_name") or "",
+                            "exec_basename": r.get("exec_basename") or "",
+                            "flag_shape": r.get("flag_shape") or "",
+                            "last_lane": r.get("last_lane") or "amber",
+                            "alpha": round(float(r.get("alpha") or 1.0), 2),
+                            "beta": round(float(r.get("beta") or 2.0), 2),
+                            "n_clean": int(r.get("n_clean") or 0),
+                            "d_sessions": int(r.get("d_sessions") or 0),
+                            "non_promotable": bool(r.get("non_promotable")),
+                            "sphere_node": _tool_to_sphere_node(
+                                str(r.get("tool_name") or ""),
+                                str(r.get("exec_basename") or ""),
+                            ),
+                            "catuskoti": str((prov or {}).get("last_catuskoti") or "K4"),
+                            "tainted": bool((prov or {}).get("tainted")),
+                            "fracture_class": fclass,
+                            "healing_hint": hint,
+                        }
+                    )
+            out["patterns_summary"] = {
+                "total": total_pat,
+                "green_count": green_cnt,
+                "amber_count": amber_cnt,
+                "fracture_count": len(f_rows),
+                "class_counts": class_counts,
+            }
+            out["fractures"] = fractures
+        return out
+    except sqlite3.Error:
+        return out
+    finally:
+        con.close()
+
+
+def _enrich_sphere_grid(grid: dict[str, Any], assurance: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Deterministically enrich Sphere Grid DAG edges, effect templates, and assurance overlays in-memory."""
+    enriched = dict(grid)
+    raw_nodes = grid.get("nodes") or []
+    nodes: list[dict[str, Any]] = [dict(n) for n in raw_nodes]
+    node_ids = {str(n.get("id") or "") for n in nodes}
+
+    # Build explicit radial DAG edges when missing/empty
+    existing_edges = list(grid.get("edges") or [])
+    if not existing_edges:
+        built_edges: list[dict[str, Any]] = []
+        seen_e: set[tuple[str, str]] = set()
+        for n in nodes:
+            nid = str(n.get("id") or "")
+            domain = str(n.get("domain") or n.get("constellation") or "code_build")
+            for src in n.get("edges_from") or []:
+                s = str(src)
+                if s in node_ids and (s, nid) not in seen_e:
+                    seen_e.add((s, nid))
+                    built_edges.append({"from": s, "to": nid, "kind": "radial_dag", "domain": domain})
+        for b in grid.get("bridge_edges") or []:
+            s = str(b.get("from") or "")
+            t = str(b.get("to") or "")
+            if s in node_ids and t in node_ids and (s, t) not in seen_e:
+                seen_e.add((s, t))
+                built_edges.append({"from": s, "to": t, "kind": "bridge"})
+        enriched["edges"] = built_edges
+    else:
+        enriched["edges"] = existing_edges
+
+    # Index fractures by sphere node
+    fractures_by_node: dict[str, list[dict[str, Any]]] = {}
+    pat_to_node: dict[str, str] = {}
+    for f in (assurance or {}).get("fractures") or []:
+        nid = str(f.get("sphere_node") or "")
+        ph = str(f.get("pattern_hash") or "")
+        if nid and ph:
+            pat_to_node[ph] = nid
+        if nid:
+            fractures_by_node.setdefault(nid, []).append(f)
+
+    latest_receipts = ((assurance or {}).get("kernel_receipts") or {}).get("latest") or []
+    verified_nodes: set[str] = set()
+    mismatch_nodes: set[str] = set()
+    for rc in latest_receipts:
+        verdict = str(rc.get("verdict") or "").upper()
+        ph = str(rc.get("pattern_hash") or "")
+        node_guess = pat_to_node.get(ph) or _tool_to_sphere_node(ph, str(rc.get("observer") or ""))
+        if verdict == "MATCH" and int(rc.get("scope_ok") or 0):
+            verified_nodes.add(node_guess)
+        elif verdict == "MISMATCH":
+            mismatch_nodes.add(node_guess)
+
+    class_rank = {"operational_friction": 1, "epistemic_drift": 2, "boundary_breach": 3}
+    cat_rank = {"K1": 1, "K2": 2, "K4": 3, "K3": 4}
+
+    for n in nodes:
+        nid = str(n.get("id") or "")
+        domain = str(n.get("domain") or n.get("constellation") or "code_build")
+        n["domain"] = domain
+        if not isinstance(n.get("effect_signature"), dict):
+            tmpl = DEFAULT_NODE_EFFECT_SIGNATURES.get(nid)
+            if tmpl is not None:
+                n["effect_signature"] = {
+                    "reads": list(tmpl["reads"]),
+                    "writes": list(tmpl["writes"]),
+                    "network": tmpl["network"],
+                    "concurrency": tmpl["concurrency"],
+                    "pure": bool(tmpl["pure"]),
+                }
+            else:
+                tier = int(n.get("tier") or 0)
+                n["effect_signature"] = {
+                    "reads": ["workspace"],
+                    "writes": [] if tier == 0 else [f"{domain}_scope"],
+                    "network": "none" if tier <= 2 else ("allowlist_ro" if tier == 3 else "allowlist_rw"),
+                    "concurrency": "ro" if tier == 0 else ("sandboxed" if tier <= 2 else "exclusive"),
+                    "pure": tier == 0,
+                }
+
+        nf = fractures_by_node.get(nid) or []
+        max_beta = max((float(x.get("beta") or 0.0) for x in nf), default=0.0)
+        worst_class = None
+        healing_hint = ""
+        worst_cat = "K1" if int(n.get("tier") or 0) == 0 else "K4"
+        if nf:
+            worst = max(nf, key=lambda x: (class_rank.get(str(x.get("fracture_class") or ""), 0), float(x.get("beta") or 0.0)))
+            worst_class = str(worst.get("fracture_class") or "operational_friction")
+            healing_hint = str(worst.get("healing_hint") or "")
+            worst_cat = max((str(x.get("catuskoti") or "K4") for x in nf), key=lambda k: cat_rank.get(k, 0))
+        if nid in mismatch_nodes or worst_class == "boundary_breach":
+            scitt_seal = "TAINT_FRACTURE"
+        elif nf:
+            scitt_seal = "TAINT_FRACTURE" if max_beta >= 10.0 else "UNOBSERVED"
+        elif nid in verified_nodes or (int(n.get("tier") or 0) == 0 and assurance and assurance.get("available")):
+            scitt_seal = "SCITT_LOCKED"
+        else:
+            scitt_seal = "UNOBSERVED"
+
+        n["assurance"] = {
+            "scitt_seal": scitt_seal,
+            "catuskoti": worst_cat,
+            "max_beta": round(max_beta, 2),
+            "fracture_count": len(nf),
+            "fracture_class": worst_class,
+            "healing_hint": healing_hint,
+            "fractures": [
+                {
+                    "tool_name": x.get("tool_name"),
+                    "exec_basename": x.get("exec_basename"),
+                    "beta": x.get("beta"),
+                    "fracture_class": x.get("fracture_class"),
+                    "healing_hint": x.get("healing_hint"),
+                }
+                for x in nf[:3]
+            ],
+        }
+
+    enriched["nodes"] = nodes
+    enriched["schema"] = enriched.get("schema") or "lakshmi-sphere-grid/2.0"
+    return enriched
+
+
+def compile_navicust_effects(
+    agent_sheet: dict[str, Any],
+    sphere_grid: dict[str, Any],
+    posture: str | None = None,
+    assurance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compile equipped Sphere Grid nodes into a unified EffectSignature + conflicts + Program Advances."""
+    nodes_by_id = {str(n.get("id") or ""): n for n in (sphere_grid.get("nodes") or [])}
+    eff_posture = posture or str(agent_sheet.get("posture") or "on_clock")
+    unlocked = set(agent_sheet.get("unlocked_nodes") or [])
+    equipped = list(agent_sheet.get("equipped_ap_nodes") or [])
+    active_ids = list(dict.fromkeys([nid for nid in equipped if nid in nodes_by_id]))
+    # Include innate T0 unlocked nodes for effect/Program Advance awareness
+    innate_t0 = [
+        nid for nid in unlocked
+        if nid in nodes_by_id and int(nodes_by_id[nid].get("tier") or 0) == 0 and nid not in active_ids
+    ]
+    command_bus = active_ids + innate_t0
+
+    reads: list[str] = []
+    writes: list[str] = []
+    max_net = "none"
+    max_conc = "ro"
+    pure = True
+    ap_sum = 0
+    conflicts: list[str] = []
+    conflict_details: list[dict[str, str]] = []
+
+    def _add_conflict(code: str, detail: str) -> None:
+        if code not in conflicts:
+            conflicts.append(code)
+        conflict_details.append({"code": code, "detail": detail})
+
+    for nid in active_ids:
+        n = nodes_by_id[nid]
+        ap_sum += int(n.get("ap_cost") or 0)
+        tier = int(n.get("tier") or 0)
+        if eff_posture == "off_clock" and tier >= 3:
+            _add_conflict("ERR_POSTURE_CONFLICT", f"{nid} (T{tier}) forbidden in off_clock posture")
+        n_ass = n.get("assurance") or {}
+        if n_ass.get("fracture_class") == "boundary_breach":
+            _add_conflict("ERR_TAINT_FROZEN", f"{nid} has Class C boundary_breach fracture")
+        es = n.get("effect_signature") or {}
+        for r in es.get("reads") or []:
+            if r not in reads:
+                reads.append(r)
+        for w in es.get("writes") or []:
+            if w not in writes:
+                writes.append(w)
+        net = str(es.get("network") or "none")
+        if _NET_RANK.get(net, 0) > _NET_RANK.get(max_net, 0):
+            max_net = net
+        conc = str(es.get("concurrency") or "ro")
+        if _CONC_RANK.get(conc, 0) > _CONC_RANK.get(max_conc, 0):
+            max_conc = conc
+        if not bool(es.get("pure", True)):
+            pure = False
+
+    for nid in innate_t0:
+        es = nodes_by_id[nid].get("effect_signature") or {}
+        for r in es.get("reads") or []:
+            if r not in reads:
+                reads.append(r)
+
+    ap_info = agent_sheet.get("ap") or {}
+    ap_base = int(ap_info.get("base_max") or 10)
+    lak_mult = float(ap_info.get("lakshmi_multiplier") or 1.0)
+    post_mult = float(POSTURE_MULTIPLIER.get(eff_posture, 1.0))
+    eff_max = int(math.floor(ap_base * lak_mult * post_mult))
+    if ap_sum > eff_max:
+        _add_conflict("ERR_AP_OVERFLOW", f"AP required {ap_sum} > effective max {eff_max}")
+
+    frozen_until = (agent_sheet.get("streak") or {}).get("promotion_frozen_until")
+    if _is_karma_frozen(frozen_until) and any(int(nodes_by_id[nid].get("tier") or 0) >= 3 for nid in active_ids):
+        _add_conflict("ERR_TAINT_FROZEN", f"Promotion/T3 frozen until {frozen_until}")
+
+    # Also check global assurance taint quarantine on equipped nodes
+    if assurance and isinstance(assurance.get("fractures"), list):
+        eq_set = set(active_ids)
+        for f in assurance["fractures"]:
+            if f.get("fracture_class") == "boundary_breach" and f.get("sphere_node") in eq_set:
+                _add_conflict("ERR_TAINT_FROZEN", f"{f.get('sphere_node')} quarantined by Class C breach")
+
+    # Detect Program Advances: connected chains of >= 3 nodes in command_bus along DAG edges
+    bus_set = set(command_bus)
+    adj: dict[str, list[str]] = {nid: [] for nid in bus_set}
+    for e in sphere_grid.get("edges") or []:
+        s, t = str(e.get("from") or ""), str(e.get("to") or "")
+        if s in bus_set and t in bus_set and t not in adj[s]:
+            adj[s].append(t)
+    if not any(adj.values()):
+        for nid in bus_set:
+            for s in nodes_by_id[nid].get("edges_from") or []:
+                if s in bus_set and nid not in adj[s]:
+                    adj[s].append(nid)
+
+    program_advances: list[dict[str, Any]] = []
+    seen_chains: set[tuple[str, ...]] = set()
+    for start in sorted(bus_set):
+        for mid in adj.get(start) or []:
+            for end in adj.get(mid) or []:
+                chain = (start, mid, end)
+                if len(set(chain)) == 3 and chain not in seen_chains:
+                    seen_chains.add(chain)
+                    pa_ap = sum(int(nodes_by_id[x].get("ap_cost") or 0) for x in chain)
+                    program_advances.append(
+                        {
+                            "id": f"pa.{start.split('.')[-1]}_{mid.split('.')[-1]}_{end.split('.')[-1]}",
+                            "name": f"{nodes_by_id[start].get('label', start)} -> {nodes_by_id[mid].get('label', mid)} -> {nodes_by_id[end].get('label', end)}",
+                            "nodes": list(chain),
+                            "ap_cost": pa_ap,
+                            "ap_discount": max(0, 1 if pa_ap >= 2 else 0),
+                            "pure": all(bool((nodes_by_id[x].get("effect_signature") or {}).get("pure", True)) for x in chain),
+                        }
+                    )
+
+    return {
+        "effect_signature": {
+            "reads": reads,
+            "writes": writes,
+            "network": max_net,
+            "concurrency": max_conc,
+            "pure": pure,
+        },
+        "command_bus": active_ids,
+        "passive_nodes": innate_t0,
+        "posture": eff_posture,
+        "ap_required": ap_sum,
+        "ap_effective_max": eff_max,
+        "conflicts": conflicts,
+        "conflict_details": conflict_details,
+        "program_advances": program_advances[:8],
+    }
+
+
+def build_proprioception_pulse(snapshot: dict[str, Any], agent_id: str) -> dict[str, Any]:
+    """Build structured + <=120-token Proprioceptive Pulse for an agent."""
+    agents = snapshot.get("agents") or []
+    agent = next((a for a in agents if a.get("agent_id") == agent_id), None) or snapshot.get("active_agent") or {}
+    aid = str(agent.get("agent_id") or agent_id)
+    arch = get_archetype_profile(aid)
+    ap = agent.get("ap") or {}
+    assurance = snapshot.get("assurance") or {}
+    ps = assurance.get("posture_state") or {}
+    prov = assurance.get("provenance") or {}
+    ps_sum = assurance.get("patterns_summary") or {}
+    cc = ps_sum.get("class_counts") or {}
+    cat = prov.get("catuskoti_counts") or {}
+    kr = assurance.get("kernel_receipts") or {}
+    fractures = assurance.get("fractures") or []
+
+    posture = str(ps.get("posture") or agent.get("posture") or "off_clock").upper().replace("_CLOCK", "-CLK")
+    epoch = int(ps.get("taint_wall_epoch") or 0)
+    used_ap = int(ap.get("used_session") or 0)
+    eff_ap = int(ap.get("effective_max") or 0)
+    lak_mult = float(ap.get("lakshmi_multiplier") or 1.0)
+    regime = str(ap.get("host_regime") or "optimal")
+    green_n = int(ps_sum.get("green_count") or 0)
+    frac_n = int(ps_sum.get("fracture_count") or 0)
+    cls_a = int(cc.get("operational_friction") or 0)
+    cls_b = int(cc.get("epistemic_drift") or 0)
+    cls_c = int(cc.get("boundary_breach") or 0)
+    top_f = [
+        f"{(f.get('exec_basename') or f.get('tool_name') or '?').split('_')[-1]}(β={float(f.get('beta') or 0):.1f})"
+        for f in fractures[:2]
+    ]
+    top_f_str = ", ".join(top_f) if top_f else "none"
+    if cls_c > 0:
+        guidance = "Class-C breach active: stop risky writes; request Maker!=Checker review."
+    elif cls_a > 0:
+        guidance = "prefer smaller hunks on fractured tools; T0 Rust tools cost 0 AP."
+    else:
+        guidance = "clear runway; T0 read/recall tools cost 0 AP."
+
+    text = (
+        f"[WM-PROPRIO] {aid} ({arch['archetype']} Lv.{agent.get('level', 1)} T{agent.get('sphere_tier', 0)}) "
+        f"| AP {used_ap}/{eff_ap} ({lak_mult:.1f}x {regime}) | {posture} e={epoch}\n"
+        f"Green:{green_n} Frac:{frac_n}(A:{cls_a} B:{cls_b} C:{cls_c} top:{top_f_str}) "
+        f"| K4:{cat.get('K4', 0)} K3:{cat.get('K3', 0)} SCITT:{kr.get('count', 0)} | {guidance}"
+    )
+    return {
+        "agent_id": aid,
+        "archetype": arch["archetype"],
+        "archetype_profile": arch,
+        "level": int(agent.get("level") or 1),
+        "sphere_tier": int(agent.get("sphere_tier") or 0),
+        "ap_used": used_ap,
+        "ap_effective_max": eff_ap,
+        "lakshmi_multiplier": lak_mult,
+        "host_regime": regime,
+        "posture": posture,
+        "taint_wall_epoch": epoch,
+        "green_count": green_n,
+        "fracture_count": frac_n,
+        "class_a_count": cls_a,
+        "class_b_count": cls_b,
+        "class_c_count": cls_c,
+        "top_fractures": top_f,
+        "catuskoti_counts": dict(cat),
+        "scitt_receipts": int(kr.get("count") or 0),
+        "guidance": guidance,
+        "text": text,
+        "token_estimate": max(1, len(text.split()) + len(text) // 16),
+    }
+
+
+def load_sphere_grid(
+    lakshmi_dir: Path | None = None,
+    assurance: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     base = lakshmi_dir or default_lakshmi_dir()
     grid_file = base / "sphere_grid_v1.json"
     if grid_file.is_file():
-        return json.loads(grid_file.read_text(encoding="utf-8"))
-    return {
-        "schema": "lakshmi-sphere-grid/1.0",
-        "version": "1.0.0",
-        "center_node": "obs.fs_read",
-        "constellations": [],
-        "nodes": [
-            {"id": "obs.fs_read", "label": "Workspace Read", "constellation": "code_build", "tier": 0, "ap_cost": 0, "edges_from": []},
-            {"id": "draft.cow_write", "label": "CoW Write", "constellation": "code_build", "tier": 1, "ap_cost": 1, "edges_from": ["obs.fs_read"]},
-            {"id": "exec.landlock_test", "label": "Landlock Test", "constellation": "code_build", "tier": 2, "ap_cost": 2, "edges_from": ["draft.cow_write"]},
-            {"id": "ext.gh_read", "label": "Vetted API Read", "constellation": "external_ops", "tier": 3, "ap_cost": 5, "edges_from": ["exec.landlock_test"]},
-        ],
-    }
+        raw = json.loads(grid_file.read_text(encoding="utf-8"))
+    else:
+        raw = {
+            "schema": "lakshmi-sphere-grid/1.0",
+            "version": "1.0.0",
+            "center_node": "obs.fs_read",
+            "constellations": [],
+            "nodes": [
+                {"id": "obs.fs_read", "label": "Workspace Read", "constellation": "code_build", "tier": 0, "ap_cost": 0, "edges_from": []},
+                {"id": "draft.cow_write", "label": "CoW Write", "constellation": "code_build", "tier": 1, "ap_cost": 1, "edges_from": ["obs.fs_read"]},
+                {"id": "exec.landlock_test", "label": "Landlock Test", "constellation": "code_build", "tier": 2, "ap_cost": 2, "edges_from": ["draft.cow_write"]},
+                {"id": "ext.gh_read", "label": "Vetted API Read", "constellation": "external_ops", "tier": 3, "ap_cost": 5, "edges_from": ["exec.landlock_test"]},
+            ],
+        }
+    return _enrich_sphere_grid(raw, assurance=assurance)
 
 
 def canonical_pattern_record(
@@ -403,10 +1062,20 @@ def ingest_cpr_xp(
     pattern_hash: str | None = None,
     s_novelty: float = 0.0,
     w_verify: float = 1.0,
+    receipt: dict[str, Any] | None = None,
     lakshmi_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Mint XP strictly on verified Maker != Checker CPRs with anti-farming dampener."""
+    """Mint XP strictly on verified Maker != Checker CPRs / SCITT receipts with anti-farming dampener."""
     base = ensure_lakshmi_dbs(lakshmi_dir)
+    if receipt and isinstance(receipt, dict):
+        cpr_schema = str(receipt.get("schema") or cpr_schema)
+        if not pattern_hash and receipt.get("pattern_hash"):
+            pattern_hash = str(receipt["pattern_hash"])
+        if not checker_id and receipt.get("checker_id"):
+            checker_id = str(receipt["checker_id"])
+        if not cpr_sha256 and (receipt.get("receipt_digest") or receipt.get("scitt_statement_sha256")):
+            cpr_sha256 = str(receipt.get("receipt_digest") or receipt.get("scitt_statement_sha256"))
+
     if not maker_id or not checker_id or maker_id.strip() == checker_id.strip():
         return {
             "accepted": False,
@@ -414,6 +1083,29 @@ def ingest_cpr_xp(
             "reason": "ERR_MAKER_EQUALS_CHECKER",
             "agent_id": agent_id,
         }
+
+    # SCITT / kernel_verifier_receipts MISMATCH or scope_ok=False triggers asymmetric demotion
+    if receipt and isinstance(receipt, dict):
+        is_scitt = cpr_schema in ("scitt.effect_assurance.v1", "kernel_verifier_receipts")
+        verdict = str(receipt.get("verdict") or "").upper()
+        scope_ok = receipt.get("scope_ok")
+        if is_scitt and (verdict == "MISMATCH" or scope_ok is False or scope_ok == 0):
+            dem = apply_asymmetric_demotion(
+                agent_id,
+                reason=f"{cpr_schema}:MISMATCH:{pattern_hash or cpr_sha256[:12]}",
+                severity=1.0,
+                freeze_days=7,
+                lakshmi_dir=base,
+            )
+            return {
+                "accepted": False,
+                "xp_delta": 0,
+                "demoted": True,
+                "reason": "ERR_VERIFIER_MISMATCH",
+                "demotion": dem["demotion"],
+                "sheet": dem["sheet"],
+                "agent_id": agent_id,
+            }
 
     con = sqlite3.connect(base / "agent_sheets.db")
     try:
@@ -830,6 +1522,14 @@ def preflight_loadout(
             "conflicts": conflicts,
         }
 
+    assurance = read_assurance_telemetry(base)
+    grid = load_sphere_grid(base, assurance=assurance)
+    temp_sheet = dict(sheet)
+    temp_sheet["equipped_ap_nodes"] = new_equipped
+    temp_sheet["posture"] = new_posture
+    temp_sheet["ap"] = dict(sheet["ap"], lakshmi_multiplier=lak_mult, host_regime=host_regime)
+    compiled = compile_navicust_effects(temp_sheet, grid, posture=new_posture, assurance=assurance)
+
     return {
         "ok": True,
         "code": "PASS",
@@ -842,7 +1542,9 @@ def preflight_loadout(
         "host_regime": host_regime,
         "lakshmi_multiplier": lak_mult,
         "posture_modifier": post_mult,
-        "conflicts": conflicts,
+        "conflicts": compiled["conflicts"],
+        "compiled_effects": compiled["effect_signature"],
+        "program_advances": compiled["program_advances"],
     }
 
 
@@ -1817,15 +2519,27 @@ def get_snapshot(
             ap["effective_max"] = int(math.floor(ap["base_max"] * live_host["ap_multiplier"] * ap["posture_modifier"]))
 
     raw_queue = read_novelty_queue(base, limit=60)
+    assurance = read_assurance_telemetry(base)
+    sphere_grid = load_sphere_grid(base, assurance=assurance)
 
-    return {
+    snapshot: dict[str, Any] = {
         "schema": "wm-xp-cockpit-snapshot/1.0",
         "active_agent": active,
         "agents": agents,
-        "sphere_grid": load_sphere_grid(base),
+        "sphere_grid": sphere_grid,
         "novelty_queue": raw_queue[:40],
         "novelty_queue_grouped": group_novelty_queue(raw_queue),
         "key_spheres": key_spheres,
         "host_lakshmi": latest_json.get("snapshot", latest_json),
         "loom": read_open_loops(open_loops_path),
+        "assurance": assurance,
     }
+
+    for ag in agents:
+        ag["archetype"] = get_archetype_profile(ag["agent_id"])
+        ag["proprioception"] = build_proprioception_pulse(snapshot, ag["agent_id"])
+        ag["navicust_compiled"] = compile_navicust_effects(ag, sphere_grid, posture=ag.get("posture"), assurance=assurance)
+
+    snapshot["proprioception"] = active["proprioception"]
+    snapshot["navicust_compiled"] = active["navicust_compiled"]
+    return snapshot
