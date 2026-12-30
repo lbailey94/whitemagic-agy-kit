@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""
+wm-session-restore-mcp — Pure Python stdlib JSON-RPC 2.0 / MCP stdio server
+exposing Phase 4 R&D session restore, hybrid semantic search, and file-link graph tools
+with <= 8 KB bounded responses.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import wm_session_restore_core as core  # noqa: E402
+import wm_session_restore_rd as rd  # noqa: E402
+
+MAX_RESPONSE_BYTES = 7800  # strictly <= 8 KB (8192 bytes)
+
+
+def _get_db_path() -> Path:
+    env_db = os.environ.get("WM_SESSION_RESTORE_DB")
+    return Path(env_db) if env_db else core.DEFAULT_DB
+
+
+def _bound_json(payload: Dict[str, Any], max_bytes: int = MAX_RESPONSE_BYTES) -> str:
+    txt = json.dumps(payload, ensure_ascii=False)
+    if len(txt.encode("utf-8")) <= max_bytes:
+        return txt
+
+    trimmed = dict(payload)
+    # Trim list fields ('results' or 'turns_sample') until under budget
+    for list_key in ("results", "turns_sample"):
+        if isinstance(trimmed.get(list_key), list):
+            items = list(trimmed[list_key])
+            while items and len(json.dumps(trimmed, ensure_ascii=False).encode("utf-8")) > max_bytes:
+                items.pop()
+                trimmed[list_key] = items
+                trimmed["truncated"] = True
+
+    # Trim long string fields if still over budget
+    for str_key in ("summary",):
+        if isinstance(trimmed.get(str_key), str) and len(json.dumps(trimmed, ensure_ascii=False).encode("utf-8")) > max_bytes:
+            trimmed[str_key] = trimmed[str_key][:400] + "..."
+            trimmed["truncated"] = True
+
+    txt = json.dumps(trimmed, ensure_ascii=False)
+    if len(txt.encode("utf-8")) <= max_bytes:
+        return txt
+
+    # Final hard-cap fallback
+    return json.dumps({"ok": True, "truncated": True, "preview": txt[: max_bytes - 100]}, ensure_ascii=False)
+
+
+TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "session_restore_search",
+        "description": "Fast FTS5 BM25 search across 3,000+ indexed Antigravity/WhiteMagic sessions and turns.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "FTS5 search query"},
+                "limit": {"type": "integer", "description": "Max results (default 10)"},
+                "source": {"type": "string", "description": "Filter source store (all, vault, ide, cli, session_log)"},
+                "track": {"type": "string", "description": "Filter by track tag"},
+                "since": {"type": "string", "description": "Filter updated_at >= ISO date or timestamp"},
+                "until": {"type": "string", "description": "Filter updated_at <= ISO date or timestamp"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "session_restore_hybrid_search",
+        "description": "Hybrid FTS5 BM25 + $0 local bge-small semantic RRF search (graceful BM25 fallback).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Natural language or keyword query"},
+                "limit": {"type": "integer", "description": "Max results (default 10)"},
+                "bm25_k": {"type": "integer", "description": "BM25 candidate pool size (default 40)"},
+                "alpha": {"type": "number", "description": "Semantic weight in [0,1] (default 0.5)"},
+                "source": {"type": "string", "description": "Filter source store (default all)"},
+                "track": {"type": "string", "description": "Filter by track tag"},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "session_restore_show",
+        "description": "Show session metadata, ID map, vault/brain status, artifacts, and sample turns.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "Session ID, IDE conversation ID, or unique prefix"},
+                "turns_limit": {"type": "integer", "description": "Max sample turns (default 5)"},
+            },
+            "required": ["session_id"],
+        },
+    },
+    {
+        "name": "session_restore_file_graph",
+        "description": "Query the artifact/file-link graph: find sessions by file path/basename OR IDF-related sessions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["file_sessions", "related"], "description": "Query mode"},
+                "target": {"type": "string", "description": "File path/basename (for file_sessions) or session_id/prefix (for related)"},
+                "limit": {"type": "integer", "description": "Max results (default 10)"},
+            },
+            "required": ["mode", "target"],
+        },
+    },
+]
+
+
+def handle_tool_call(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    db_path = _get_db_path()
+    try:
+        if name == "session_restore_search":
+            res = core.search_sessions(
+                query=str(args.get("query") or ""),
+                db_path=db_path,
+                source=str(args.get("source") or "all"),
+                since=args.get("since"),
+                until=args.get("until"),
+                track=args.get("track"),
+                limit=int(args.get("limit") or 10),
+            )
+            return {"text": _bound_json(res), "isError": False}
+
+        if name == "session_restore_hybrid_search":
+            res = rd.hybrid_search(
+                query=str(args.get("query") or ""),
+                db_path=db_path,
+                limit=int(args.get("limit") or 10),
+                bm25_k=int(args.get("bm25_k") or 40),
+                alpha=float(args.get("alpha") if args.get("alpha") is not None else 0.5),
+                source=str(args.get("source") or "all"),
+                track=args.get("track"),
+            )
+            return {"text": _bound_json(res), "isError": False}
+
+        if name == "session_restore_show":
+            res = core.show_session(
+                id_or_prefix=str(args.get("session_id") or ""),
+                db_path=db_path,
+                turns_limit=int(args.get("turns_limit") or 5),
+            )
+            return {"text": _bound_json(res), "isError": not bool(res.get("found"))}
+
+        if name == "session_restore_file_graph":
+            mode = str(args.get("mode") or "file_sessions")
+            target = str(args.get("target") or "")
+            limit = int(args.get("limit") or 10)
+            if mode == "file_sessions":
+                res = rd.query_file_sessions(target, db_path=db_path, limit=limit)
+            elif mode == "related":
+                res = rd.query_related_sessions(target, db_path=db_path, limit=limit)
+            else:
+                return {"text": _bound_json({"error": f"Unknown mode: {mode}"}), "isError": True}
+            return {"text": _bound_json(res), "isError": False}
+
+        return {"text": _bound_json({"error": f"Unknown tool: {name}"}), "isError": True}
+    except Exception as exc:
+        return {"text": _bound_json({"error": str(exc)}), "isError": True}
+
+
+def main() -> None:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            continue
+        method = str(req.get("method") or "")
+        req_id = req.get("id")
+        if method.startswith("notifications/"):
+            continue
+
+        if method == "initialize":
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "wm-session-restore-mcp", "version": "0.1.0"},
+                },
+            }
+        elif method == "tools/list":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+        elif method == "tools/call":
+            params = req.get("params") or {}
+            tool_name = str(params.get("name") or "")
+            args = params.get("arguments") or {}
+            res = handle_tool_call(tool_name, args if isinstance(args, dict) else {})
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": res["text"]}],
+                    "isError": bool(res["isError"]),
+                },
+            }
+        else:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
