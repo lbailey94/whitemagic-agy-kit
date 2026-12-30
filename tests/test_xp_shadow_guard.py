@@ -856,6 +856,83 @@ class XpShadowGuardTests(unittest.TestCase):
                 obj = json.loads(ln)
                 self.assertIn("worker", obj)
 
+    def test_post_tool_sim_no_cross_call_poisoning_for_transient_np_or_red(self) -> None:
+        post_hook = KIT / "plugin" / "hooks" / "post_tool_sim.py"
+        with tempfile.TemporaryDirectory(prefix="xp-no-poison-") as td:
+            tdir = Path(td)
+            env = dict(os.environ)
+            env["WM_TEST_MODE"] = "1"
+            env["WM_LAKSHMI_DIR"] = str(tdir)
+            env["WM_SIM_LEDGER"] = str(tdir / "sim_ledger.jsonl")
+            env["WM_AGY_TELEMETRY"] = str(tdir / "agy_telemetry.jsonl")
+            env["WM_AGENT_ID"] = "hydrogen-builder"
+            env["WM_XP_SHADOW_OFF"] = "0"
+
+            lp_spec = importlib.util.spec_from_file_location("_test_lp_nopoison", str(KIT / "plugin" / "hooks" / "lane_promoter.py"))
+            lp = importlib.util.module_from_spec(lp_spec)
+            assert lp_spec and lp_spec.loader
+            lp_spec.loader.exec_module(lp)
+            db_path = lp.ensure_ledger_schema(tdir)
+
+            def _run_hook(tool_name: str, args: dict, sid: str = "s1") -> None:
+                pl = {"conversationId": sid, "cwd": "/tmp", "toolCall": {"name": tool_name, "args": args}}
+                p = subprocess.run(
+                    [sys.executable, str(post_hook), "--xp-only"],
+                    input=json.dumps(pl),
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                )
+                self.assertEqual(p.stdout.strip(), "{}")
+
+            # (a1) Promote single-cmd fast_run_checks, then run multi-cmd fast_run_checks -> must NOT poison
+            single_rc = {"commands": ["wm-sim status"]}
+            skel_rc = lp.canonical_skeleton("mcp_whitemagic-agy-kit_fast_run_checks", single_rc, {"cwd": "/tmp"})
+            for i in range(5):
+                _run_hook("mcp_whitemagic-agy-kit_fast_run_checks", single_rc, sid=f"rc-{i % 2}")
+            multi_rc = {"commands": ["wm-sim status", "wm-sim query foo"]}
+            skel_multi = lp.canonical_skeleton("mcp_whitemagic-agy-kit_fast_run_checks", multi_rc, {"cwd": "/tmp"})
+            self.assertTrue(skel_multi["non_promotable"])
+            _run_hook("mcp_whitemagic-agy-kit_fast_run_checks", multi_rc, sid="rc-m")
+
+            con = sqlite3.connect(db_path)
+            rc_row = con.execute(
+                "SELECT non_promotable, last_lane, n_clean FROM patterns WHERE agent_id='hydrogen-builder' AND pattern_hash=?",
+                (skel_rc["pattern_hash"],),
+            ).fetchone()
+            self.assertEqual(rc_row, (0, "green", 5))
+            multi_row = con.execute(
+                "SELECT 1 FROM patterns WHERE agent_id='hydrogen-builder' AND pattern_hash=?",
+                (skel_multi["pattern_hash"],),
+            ).fetchone()
+            if skel_multi["pattern_hash"] != skel_rc["pattern_hash"]:
+                self.assertIsNone(multi_row)
+
+            # (a2) Promote single-cmd wm-sim, then run piped wm-sim | head -> must NOT poison
+            single_pipe = {"CommandLine": "wm-sim status"}
+            skel_pipe_ok = lp.canonical_skeleton("run_command", single_pipe, {"cwd": "/tmp"})
+            for i in range(5):
+                _run_hook("run_command", single_pipe, sid=f"ws-{i % 2}")
+            piped = {"CommandLine": "wm-sim status | head -n 5"}
+            skel_piped = lp.canonical_skeleton("run_command", piped, {"cwd": "/tmp"})
+            self.assertTrue(skel_piped["non_promotable"])
+            _run_hook("run_command", piped, sid="ws-p")
+            ws_row = con.execute(
+                "SELECT non_promotable, last_lane, n_clean FROM patterns WHERE agent_id='hydrogen-builder' AND pattern_hash=?",
+                (skel_pipe_ok["pattern_hash"],),
+            ).fetchone()
+            self.assertEqual(ws_row, (0, "green", 5))
+
+            # (b) RED calls via post_tool_sim must NOT mutate patterns table
+            before_cnt = con.execute("SELECT COUNT(*) FROM patterns").fetchone()[0]
+            _run_hook("run_command", {"CommandLine": "rm -rf /"}, sid="red-1")
+            _run_hook("run_command", {"CommandLine": "git push --force origin main"}, sid="red-2")
+            _run_hook("read_file", {"Path": "/home/lucas/.ssh/id_ed25519"}, sid="red-3")
+            after_cnt = con.execute("SELECT COUNT(*) FROM patterns").fetchone()[0]
+            con.close()
+            self.assertEqual(after_cnt, before_cnt)
+
 
 if __name__ == "__main__":
     unittest.main()

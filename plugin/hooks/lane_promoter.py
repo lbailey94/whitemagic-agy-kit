@@ -3364,13 +3364,30 @@ def reconcile_pattern_hashes(
     lakshmi_dir: str | Path | None = None,
     *,
     dry_run: bool = False,
+    unpoison_transient: bool = False,
 ) -> dict[str, Any]:
     """Migrate legacy pattern_ledger.db rows into unified canonical hashes and refresh priors cache."""
     db_path = ensure_ledger_schema(lakshmi_dir)
+    backup_path = ""
+    if unpoison_transient and not dry_run and db_path.exists():
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        bak = db_path.with_name(f"{db_path.name}.{ts}.bak")
+        src_con = sqlite3.connect(db_path, timeout=2.0)
+        try:
+            bak_con = sqlite3.connect(bak)
+            try:
+                src_con.backup(bak_con)
+            finally:
+                bak_con.close()
+        finally:
+            src_con.close()
+        backup_path = str(bak)
     con = _connect_rw(db_path)
     migrated = 0
     merged = 0
     demoted_violations = 0
+    unpoisoned = 0
+    unpoisoned_sample_hashes: list[str] = []
     scanned = 0
     details: list[dict[str, str]] = []
     now_iso = _now_iso()
@@ -3393,8 +3410,21 @@ def reconcile_pattern_hashes(
             new_hash, new_scope, new_mutates, new_flag_shape = _canonical_hash_from_columns(
                 tool_name, exec_basename, flag_shape, old_scope, old_mutates, touches_network, payload_bucket
             )
-            row_non_prom = _is_row_non_promotable(
-                exec_basename, new_flag_shape, old_non_prom, tool_name=tool_name
+            structural_non_prom = _is_row_non_promotable(
+                exec_basename, new_flag_shape, False, tool_name=tool_name
+            )
+            row_unpoisoned = (
+                unpoison_transient
+                and old_non_prom
+                and (not structural_non_prom)
+                and float(r["beta"]) <= 2.0
+            )
+            row_non_prom = (
+                False
+                if row_unpoisoned
+                else _is_row_non_promotable(
+                    exec_basename, new_flag_shape, old_non_prom, tool_name=tool_name
+                )
             )
             s_score_check = compute_surprise_score(
                 alpha=float(r["alpha"]),
@@ -3412,8 +3442,10 @@ def reconcile_pattern_hashes(
                 and s_score_check < GREEN_SURPRISE_MAX
             )
             new_lane_check = "green" if is_green_check else "amber"
-            needs_violation_fix = (row_non_prom != old_non_prom) or (
-                old_lane == "green" and new_lane_check != "green"
+            needs_violation_fix = (
+                (row_non_prom != old_non_prom)
+                or (old_lane == "green" and new_lane_check != "green")
+                or (row_unpoisoned and old_lane != new_lane_check)
             )
             if (
                 new_hash == old_hash
@@ -3436,6 +3468,10 @@ def reconcile_pattern_hashes(
                     "new_flag_shape": new_flag_shape,
                 }
             )
+            if row_unpoisoned:
+                unpoisoned += 1
+                if len(unpoisoned_sample_hashes) < 20:
+                    unpoisoned_sample_hashes.append(new_hash)
             if dry_run:
                 existing = con.execute(
                     "SELECT 1 FROM patterns WHERE agent_id=? AND pattern_hash=?",
@@ -3459,7 +3495,19 @@ def reconcile_pattern_hashes(
                 m_alpha = max(1.0, float(existing["alpha"]) + max(0.0, float(r["alpha"]) - 1.0))
                 m_beta = max(2.0, float(existing["beta"]) + max(0.0, float(r["beta"]) - 2.0))
                 m_n_clean = int(existing["n_clean"]) + int(r["n_clean"])
-                m_non_prom = int(row_non_prom or bool(existing["non_promotable"]))
+                ex_structural_np = _is_row_non_promotable(
+                    str(existing["exec_basename"]),
+                    str(existing["flag_shape"]),
+                    False,
+                    tool_name=str(existing["tool_name"]),
+                )
+                ex_unpoison_ok = (
+                    unpoison_transient
+                    and (not ex_structural_np)
+                    and float(existing["beta"]) <= 2.0
+                )
+                ex_eff_non_prom = False if ex_unpoison_ok else bool(existing["non_promotable"])
+                m_non_prom = int(row_non_prom or ex_eff_non_prom)
                 m_promoted = existing["promoted_at"] or r["promoted_at"]
 
                 for ps in con.execute(
@@ -3661,10 +3709,14 @@ def reconcile_pattern_hashes(
     return {
         "ok": True,
         "dry_run": bool(dry_run),
+        "unpoison_transient": bool(unpoison_transient),
+        "backup_path": backup_path,
         "scanned": scanned,
         "migrated": migrated,
         "merged": merged,
         "demoted_violations": demoted_violations,
+        "unpoisoned": unpoisoned,
+        "unpoisoned_sample_hashes": unpoisoned_sample_hashes,
         "details": details[:50],
     }
 

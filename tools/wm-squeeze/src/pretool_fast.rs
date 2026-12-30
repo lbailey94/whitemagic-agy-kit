@@ -1744,6 +1744,136 @@ const XP_FILE_EXT_TOOLS: &[&str] = &[
     "StrReplace",
 ];
 
+const XP_READONLY_GUARD_TOOLS: &[&str] = &[
+    "read_file",
+    "read_slices",
+    "mcp_whitemagic-agy-kit_fast_read_slices",
+    "Read",
+    "view_file",
+];
+
+fn is_guard_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn find_word_boundary_match(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() || from >= hay.len() {
+        return None;
+    }
+    let last = hay.len() - needle.len();
+    let mut i = from;
+    while i <= last {
+        if &hay[i..i + needle.len()] == needle {
+            let left_ok = i == 0 || !is_guard_ident_byte(hay[i - 1]);
+            if left_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parity port of Python `lane_promoter._GUARD_FILE_RX` (case-insensitive, zero regex deps).
+pub(crate) fn matches_guard_file_rs(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let low = raw.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    if low.contains(".git/hooks/") || low.contains("landlock") || low.contains("seccomp") {
+        return true;
+    }
+    for name in [
+        b"pre_tool_guard.py".as_slice(),
+        b"lane_promoter.py".as_slice(),
+        b"post_tool_sim.py".as_slice(),
+        b"autonomy_v3.py".as_slice(),
+        b"hooks.json".as_slice(),
+    ] {
+        if find_word_boundary_match(bytes, name, 0).is_some() {
+            return true;
+        }
+    }
+    let wm_cli = b"wm-lane-promoter";
+    let mut pos = 0usize;
+    while let Some(idx) = find_word_boundary_match(bytes, wm_cli, pos) {
+        let end = idx + wm_cli.len();
+        if end == bytes.len()
+            || bytes[end].is_ascii_whitespace()
+            || matches!(bytes[end], b'\'' | b'"' | b'`' | b';' | b'|' | b'&' | b'/')
+        {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    let mut s_pos = 0usize;
+    while let Some(idx) = low[s_pos..].find("systemd/") {
+        let after = s_pos + idx + "systemd/".len();
+        if low[after..].contains(".service") {
+            return true;
+        }
+        s_pos = after;
+    }
+    false
+}
+
+/// Like `extract_target_paths_rs`, plus `files`/`slices`/`requests` for `read_slices`
+/// without altering `canonical_skeleton_rs` or `pattern_hash`.
+fn extract_security_paths_rs(
+    args: &HashMap<String, String>,
+    payload: &HashMap<String, String>,
+    cmds: &[String],
+) -> Vec<String> {
+    let mut paths = extract_target_paths_rs(args, payload, cmds);
+    for list_key in ["files", "slices", "requests"] {
+        if let Some(raw) = args.get(list_key) {
+            let t = raw.trim();
+            if t.starts_with('[') {
+                for el in extract_json_array_elements(t, 32) {
+                    let et = el.trim();
+                    if et.starts_with('{') {
+                        let ef = extract_top_level_fields(
+                            et,
+                            &["path", "Path", "file_path", "TargetFile", "target_file"],
+                        );
+                        for k in ["path", "Path", "file_path", "TargetFile", "target_file"] {
+                            if let Some(v) = ef.get(k) {
+                                if !v.is_empty() {
+                                    paths.push(v.clone());
+                                }
+                            }
+                        }
+                    } else if !et.is_empty() {
+                        paths.push(et.to_string());
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+/// Return true when a call accesses a guard/hook/systemd/confinement file in a way that
+/// must ALWAYS remain non-promotable and AMBER (never GREEN) in shadow observations,
+/// matching Python `lane_promoter.classify_non_promotable_amber_reason` for guard files.
+pub(crate) fn is_guard_file_non_promotable_rs(
+    tool_name: &str,
+    args: &HashMap<String, String>,
+    payload: &HashMap<String, String>,
+    cmds: &[String],
+) -> bool {
+    let paths = extract_security_paths_rs(args, payload, cmds);
+    if XP_READONLY_GUARD_TOOLS.contains(&tool_name) && cmds.is_empty() {
+        return paths.iter().any(|p| matches_guard_file_rs(p));
+    }
+    if !cmds.is_empty() {
+        return cmds.iter().any(|c| matches_guard_file_rs(c))
+            || paths.iter().any(|p| matches_guard_file_rs(p));
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct XpSkeleton {
     pub pattern_hash: String,
@@ -2870,7 +3000,18 @@ pub(crate) fn record_xp_shadow_rs(
     } else {
         lakshmi_dir.join("xp_shadow_observations.jsonl")
     };
+    record_xp_shadow_in_rs(&lakshmi_dir, &shadow_log, tool_name, args, all_arg_keys, payload, cmds);
+}
 
+pub(crate) fn record_xp_shadow_in_rs(
+    lakshmi_dir: &Path,
+    shadow_log: &Path,
+    tool_name: &str,
+    args: &HashMap<String, String>,
+    all_arg_keys: &[String],
+    payload: &HashMap<String, String>,
+    cmds: &[String],
+) {
     let skel = canonical_skeleton_rs(tool_name, args, all_arg_keys, payload, cmds);
     let agent_id = payload
         .get("agentId")
@@ -2880,9 +3021,10 @@ pub(crate) fn record_xp_shadow_rs(
         .or_else(|| env::var("WM_AGENT_ID").ok().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| "hydrogen-builder".to_string());
     let pk = format!("{}:{}", agent_id, skel.pattern_hash);
-    let (alpha, beta, n_clean, d_sessions, db_non_prom) = lookup_xp_prior_rs(&lakshmi_dir, &pk);
+    let (alpha, beta, n_clean, d_sessions, db_non_prom) = lookup_xp_prior_rs(lakshmi_dir, &pk);
 
-    let non_promotable = skel.non_promotable || db_non_prom;
+    let guard_np = is_guard_file_non_promotable_rs(tool_name, args, payload, cmds);
+    let non_promotable = skel.non_promotable || db_non_prom || guard_np;
     let s_score = compute_surprise_score_rs(
         alpha,
         beta,
@@ -3445,5 +3587,105 @@ mod wedge_a_v23_tests {
             "apply_edits",
         );
         assert_eq!(sc3, "gemini_config");
+    }
+
+    #[test]
+    fn test_guard_file_readonly_parity_never_green() {
+        for guard_p in [
+            "/repos/whitemagic-agy-kit/plugin/hooks/autonomy_v3.py",
+            "/repos/whitemagic-agy-kit/plugin/hooks/lane_promoter.py",
+            "/repos/whitemagic-agy-kit/plugin/hooks/pre_tool_guard.py",
+            "/repos/whitemagic-agy-kit/plugin/hooks/post_tool_sim.py",
+            "/repos/whitemagic-agy-kit/plugin/hooks/hooks.json",
+            "~/.gemini/config/plugins/whitemagic-agy-kit/hooks/hooks.json",
+            "/etc/systemd/system/wm-daemon.service",
+            "/repos/whitemagic-agy-kit/.git/hooks/pre-commit",
+            "/repos/wm/src/landlock_guard.rs",
+            "/repos/wm/src/seccomp_filter.rs",
+            "~/.local/bin/wm-lane-promoter",
+        ] {
+            assert!(matches_guard_file_rs(guard_p), "expected guard match for {}", guard_p);
+        }
+        for safe_p in [
+            "/repos/whitemagic-agy-kit/tests/test_pretool_fastpath.py",
+            "/repos/whitemagic-agy-kit/plugin/hooks/my_lane_promoter.py",
+            "/repos/whitemagic-agy-kit/config/my_hooks.json",
+            "~/.gemini/config/settings.json",
+            "/repos/whitemagic-agy-kit/config/app.json",
+            "~/.local/bin/wm-lane-promoter-extra",
+        ] {
+            assert!(!matches_guard_file_rs(safe_p), "expected non-guard for {}", safe_p);
+        }
+
+        // read_slices / fast_read_slices inspect files/slices/requests arrays
+        let mut a_slices = HashMap::new();
+        a_slices.insert(
+            "slices".to_string(),
+            "[{\"path\":\"/repos/whitemagic-agy-kit/plugin/hooks/lane_promoter.py\"}]".to_string(),
+        );
+        assert!(is_guard_file_non_promotable_rs(
+            "read_slices",
+            &a_slices,
+            &HashMap::new(),
+            &[],
+        ));
+        assert!(is_guard_file_non_promotable_rs(
+            "mcp_whitemagic-agy-kit_fast_read_slices",
+            &a_slices,
+            &HashMap::new(),
+            &[],
+        ));
+
+        // End-to-end shadow emission with unpoisoned priors (non_promotable=false, n_clean=10, d_sessions=3)
+        let tmp_dir = env::temp_dir().join(format!(
+            "wm_rs_guard_np_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let shadow_log = tmp_dir.join("xp_shadow_observations.jsonl");
+        let agent = "test-parity-agent";
+        let mut payload = HashMap::new();
+        payload.insert("agentId".to_string(), agent.to_string());
+
+        let normal_py = "/repos/whitemagic-agy-kit/tests/test_pretool_fastpath.py";
+        let normal_json = "/repos/whitemagic-agy-kit/config/app.json";
+        let gem_json = "~/.gemini/config/settings.json";
+        let keys = vec!["Path".to_string()];
+
+        let mut priors = Vec::new();
+        for p in [normal_py, normal_json, gem_json] {
+            let mut a = HashMap::new();
+            a.insert("Path".to_string(), p.to_string());
+            let sk = canonical_skeleton_rs("read_file", &a, &keys, &payload, &[]);
+            priors.push(format!("\"{}:{}\":[11.0,2.0,10,3,false]", agent, sk.pattern_hash));
+        }
+        let priors_json = format!("{{{}}}", priors.join(","));
+        fs::write(tmp_dir.join("pattern_priors_cache.json"), priors_json).unwrap();
+
+        let cases = [
+            ("/repos/whitemagic-agy-kit/plugin/hooks/autonomy_v3.py", true, "amber"),
+            ("/repos/whitemagic-agy-kit/plugin/hooks/lane_promoter.py", true, "amber"),
+            ("/repos/whitemagic-agy-kit/plugin/hooks/pre_tool_guard.py", true, "amber"),
+            ("/repos/whitemagic-agy-kit/plugin/hooks/post_tool_sim.py", true, "amber"),
+            ("/repos/whitemagic-agy-kit/plugin/hooks/hooks.json", true, "amber"),
+            ("~/.gemini/config/plugins/whitemagic-agy-kit/hooks/hooks.json", true, "amber"),
+            (normal_py, false, "green"),
+            (normal_json, false, "green"),
+            (gem_json, false, "amber"),
+        ];
+        for (path, exp_np, exp_lane) in cases {
+            let mut a = HashMap::new();
+            a.insert("Path".to_string(), path.to_string());
+            record_xp_shadow_in_rs(&tmp_dir, &shadow_log, "read_file", &a, &keys, &payload, &[]);
+            let content = fs::read_to_string(&shadow_log).unwrap();
+            let last = content.lines().last().unwrap();
+            let np_needle = format!("\"non_promotable\":{}", if exp_np { "true" } else { "false" });
+            let lane_needle = format!("\"lane\":\"{}\"", exp_lane);
+            assert!(last.contains(&np_needle), "path={} expected {} in {}", path, np_needle, last);
+            assert!(last.contains(&lane_needle), "path={} expected {} in {}", path, lane_needle, last);
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

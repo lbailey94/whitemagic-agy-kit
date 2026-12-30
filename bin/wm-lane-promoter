@@ -136,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rec = sub.add_parser("reconcile-hashes", help="Migrate legacy pattern_ledger.db hashes into unified canonical hashes")
     p_rec.add_argument("--dry-run", action="store_true")
+    p_rec.add_argument("--unpoison-transient", action="store_true")
     p_rec.add_argument("--json", action="store_true")
 
     p_prune = sub.add_parser("prune-test-noise", help="Prune synthetic test rows from xp_shadow_observations.jsonl")
@@ -314,7 +315,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("passed") else 1
 
     if subcmd == "reconcile-hashes":
-        res = lp.reconcile_pattern_hashes(lakshmi_dir=ldir, dry_run=args.dry_run)
+        res = lp.reconcile_pattern_hashes(
+            lakshmi_dir=ldir,
+            dry_run=args.dry_run,
+            unpoison_transient=args.unpoison_transient,
+        )
         _emit(res, args.json)
         return 0
 

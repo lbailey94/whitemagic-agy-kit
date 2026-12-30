@@ -630,20 +630,53 @@ class AutonomyPolicyV3BenchmarkTests(unittest.TestCase):
         self.assertEqual(row2["recent_faults"], 1)
         self.assertEqual(row2["last_catuskoti"], "K3")
 
-        # 4. read-only guard access via post_tool_sim records non_promotable=1
+        # 4. read-only guard access via post_tool_sim must NOT poison shared read_file:py skeleton,
+        # while evaluate_tool_call on read_file(lane_promoter.py) STILL returns amber:guard_file_readonly
+        # with non_promotable=True in both v2.1 and v3.
+        normal_py = {"Path": str(REPO_ROOT / "tests" / "test_pretool_fastpath.py")}
+        guard_py = {"Path": str(REPO_ROOT / "plugin" / "hooks" / "lane_promoter.py")}
+        for idx in range(5):
+            sid = f"sess-norm-{idx % 2}"
+            pts._update_xp_pattern_ledger(
+                {"conversationId": sid, "posture": "on_clock", "cwd": str(REPO_ROOT)},
+                "read_file",
+                normal_py,
+                None,
+            )
         pts._update_xp_pattern_ledger(
             {"conversationId": "sess-g", "posture": "on_clock", "cwd": str(REPO_ROOT)},
             "read_file",
-            {"Path": str(REPO_ROOT / "plugin" / "hooks" / "lane_promoter.py")},
+            guard_py,
             None,
         )
         grow = con.execute(
-            "SELECT non_promotable, last_lane FROM patterns WHERE tool_name='read_file'"
+            "SELECT non_promotable, last_lane, n_clean FROM patterns WHERE tool_name='read_file'"
         ).fetchone()
         self.assertIsNotNone(grow)
-        self.assertEqual(grow["non_promotable"], 1)
-        self.assertEqual(grow["last_lane"], "amber")
+        self.assertEqual(grow["non_promotable"], 0)
+        self.assertEqual(grow["last_lane"], "green")
+        self.assertEqual(grow["n_clean"], 5)
         con.close()
+        lp.clock_in(self.ldir)
+        for p_ver in ("v2.1", "v3"):
+            res_guard = lp.evaluate_tool_call(
+                "read_file",
+                guard_py,
+                {"conversationId": "sess-g-eval", "cwd": str(REPO_ROOT)},
+                lakshmi_dir=self.ldir,
+                policy_version=p_ver,
+            )
+            self.assertEqual(res_guard["lane"], "amber")
+            self.assertIn("amber:guard_file_readonly", res_guard["reasons"])
+            self.assertTrue(res_guard["non_promotable"])
+        res_norm = lp.evaluate_tool_call(
+            "read_file",
+            normal_py,
+            {"conversationId": "sess-n-eval", "cwd": str(REPO_ROOT)},
+            lakshmi_dir=self.ldir,
+            policy_version="v3",
+        )
+        self.assertEqual(res_norm["lane"], "green")
 
     def test_cli_eval_v3_and_benchmark_v3_receipt(self) -> None:
         receipt_path = self.ldir / "v3_receipt.json"

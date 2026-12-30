@@ -1613,6 +1613,87 @@ class TestWedgeAV25MultiCmdAndHygiene(unittest.TestCase):
             sc, _ = lp._strictest_scope_root(p_list, cwd="/tmp", tool_name="apply_edits")
             self.assertEqual(sc, exp, f"paths={p_list}")
 
+    def test_reconcile_unpoison_transient_and_cli_flag(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory(prefix="wm-unpoison-") as td:
+            ldir = Path(td)
+            db_path = lp.ensure_ledger_schema(ldir)
+            now = "2026-12-30T00:00:00Z"
+            con = sqlite3.connect(db_path)
+
+            def _insert_row(phash: str, tool: str, eb: str, fshape: str, scope: str, alpha: float, beta: float, n_clean: int, d_sess: int, np_flag: int, lane: str) -> None:
+                con.execute(
+                    """
+                    INSERT INTO patterns (
+                        agent_id, pattern_hash, tool_name, exec_basename, flag_shape, scope_root_class,
+                        mutates_disk, touches_network, payload_bucket, alpha, beta, n_clean, d_sessions,
+                        non_promotable, last_session_id, last_lane, last_s_score, promoted_at, updated_at
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        "hydrogen-builder", phash, tool, eb, fshape, scope,
+                        0, 0, "small", alpha, beta, n_clean, d_sess,
+                        np_flag, "s1", lane, 0.15, None, now,
+                    ),
+                )
+
+            # 1. Poisoned read_file:py with beta=2.0 and promoted stats -> should unpoison to green
+            _insert_row("h-read-py", "read_file", "read_file", "py", "repo_workspace", 12.0, 2.0, 10, 3, 1, "amber")
+            # 2. Structural sinks -> MUST stay non_promotable=1
+            _insert_row("h-py-c", "run_command", "python3", "-c", "repo_workspace", 12.0, 2.0, 10, 3, 1, "amber")
+            _insert_row("h-swarm-kill", "swarm", "kill", "kill", "control_plane", 12.0, 2.0, 10, 3, 1, "amber")
+            _insert_row("h-set", "run_command", "set", "-euo", "repo_workspace", 12.0, 2.0, 10, 3, 1, "amber")
+            # 3. Faulted row (beta > 2.0) -> MUST stay non_promotable=1
+            _insert_row("h-faulted", "read_file", "read_file", "json", "repo_workspace", 12.0, 7.0, 10, 3, 1, "amber")
+            con.commit()
+            con.close()
+
+            # Dry run makes no backup and no DB changes
+            dry = lp.reconcile_pattern_hashes(ldir, dry_run=True, unpoison_transient=True)
+            self.assertEqual(dry["unpoisoned"], 1)
+            self.assertEqual(dry["backup_path"], "")
+            self.assertEqual(list(ldir.glob("*.bak")), [])
+
+            # Live run via CLI --unpoison-transient
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-B",
+                    str(CLI_PROMOTER),
+                    "--lakshmi-dir",
+                    str(ldir),
+                    "reconcile-hashes",
+                    "--unpoison-transient",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            res = json.loads(proc.stdout)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["unpoisoned"], 1)
+            self.assertEqual(len(res["unpoisoned_sample_hashes"]), 1)
+            self.assertTrue(res["backup_path"].endswith(".bak"))
+            self.assertTrue(Path(res["backup_path"]).is_file())
+
+            con = sqlite3.connect(db_path)
+            rows = {
+                r[0]: (r[1], r[2])
+                for r in con.execute(
+                    "SELECT exec_basename || ':' || flag_shape, non_promotable, last_lane FROM patterns"
+                ).fetchall()
+            }
+            con.close()
+            self.assertEqual(rows["read_file:py"], (0, "green"))
+            self.assertEqual(rows["python3:-c"], (1, "amber"))
+            self.assertEqual(rows["kill:kill"], (1, "amber"))
+            self.assertEqual(rows["set:-euo"], (1, "amber"))
+            self.assertEqual(rows["read_file:json"], (1, "amber"))
+
 
 if __name__ == "__main__":
     unittest.main()

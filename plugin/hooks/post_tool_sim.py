@@ -394,9 +394,11 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
             SAFE_WRITABLE_SCOPE_CLASSES,
             _connect_rw,
             _invalidate_cache,
+            _is_row_non_promotable,
             _now_iso,
             canonical_skeleton,
             classify_non_promotable_amber_reason,
+            classify_red_boundary,
             compute_surprise_score,
             default_lakshmi_dir,
             ensure_ledger_schema,
@@ -410,7 +412,16 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
 
         cmds = extract_commands(args)
         skel = canonical_skeleton(tool_name, args, payload, cmds)
+        is_red, _red_reasons, _red_op = classify_red_boundary(tool_name, args, payload, cmds, skel)
+        if is_red:
+            return
         np_amber_reason = classify_non_promotable_amber_reason(tool_name, args, payload, cmds)
+        if np_amber_reason:
+            return
+        if skel["non_promotable"] and not _is_row_non_promotable(
+            skel["exec_basename"], skel["flag_shape"], False, tool_name=skel["tool_name"]
+        ):
+            return
         agent_id = str(payload.get("agentId") or os.environ.get("WM_AGENT_ID") or "hydrogen-builder")
         session_id = str(
             payload.get("conversationId")
