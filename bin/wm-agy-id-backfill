@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""wm-agy-id-backfill — Build deterministic + recovered IDE<->Gen3 ID map for [agy:*] sessions.
+
+Joins all `[agy:*]` sessions in Gen3 `session_log.jsonl` against:
+  1. Antigravity IDE + CLI `brain/` directories and `conversation_summaries.db`
+     via `uuid5(AGY_NS, f"agy:{cid}")`.
+  2. Pruned-session artifact sources: `annotations/`, `conversations/`, `implicit/`,
+     `waterfall/*/active_binding.json`, `recovered_ps_sessions_2026-12-13/*.md`,
+     and `fleet_beacons.jsonl` (all verified against `uuid5(AGY_NS, f"agy:{cid}")`).
+  3. Fallback `(normalized_title, timestamp_proximity)` match against `conversation_summaries.db`.
+
+Writes `/home/lucas/.local/share/whitemagic/agy_id_map.json`.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import sqlite3
+import sys
+import uuid
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+AGY_NS = uuid.uuid5(uuid.NAMESPACE_URL, "whitemagic:agy-bridge")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+TITLE_PREFIX_RE = re.compile(r"^\[agy:[^\]]+\]\s*")
+
+
+def _norm_title(title: str) -> str:
+    cleaned = TITLE_PREFIX_RE.sub("", title or "").strip().lower()
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def _parse_iso_sec(val: str) -> int | None:
+    if not val:
+        return None
+    try:
+        s = str(val).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        # Handle nanosecond precision from SQLite datetime strings
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})(\.\d+)?([+-]\d{2}:\d{2})?$", s)
+        if m:
+            frac = (m.group(2) or "")[:7]
+            tz = m.group(3) or "+00:00"
+            s = f"{m.group(1)}{frac}{tz}"
+        return int(dt.datetime.fromisoformat(s).timestamp())
+    except Exception:
+        return None
+
+
+def _load_tracks(waterfall_dir: Path | None) -> tuple[dict[str, str], dict[str, str]]:
+    by_cid: dict[str, str] = {}
+    by_prefix: dict[str, str] = {}
+    if not waterfall_dir or not waterfall_dir.exists():
+        return by_cid, by_prefix
+    for binding in waterfall_dir.glob("*/active_binding.json"):
+        try:
+            data = json.loads(binding.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        cid = str(data.get("conv_id") or "").strip().lower()
+        track = str(data.get("track") or binding.parent.name).strip()
+        if cid and track:
+            by_cid.setdefault(cid, track)
+            by_prefix.setdefault(cid[:8], track)
+    return by_cid, by_prefix
+
+
+def _collect_sources(
+    ide_root: Path | None,
+    cli_root: Path | None,
+    waterfall_dir: Path | None,
+    recovered_dir: Path | None,
+    beacons_path: Path | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Return (by_wm_sid_candidates, by_norm_title_candidates)."""
+    candidates: dict[str, dict[str, Any]] = {}
+    title_index: dict[str, list[dict[str, Any]]] = {}
+
+    def _register(
+        cid: str,
+        store: str,
+        method: str,
+        brain_dir: str | None = None,
+        title: str = "",
+        ts_sec: int | None = None,
+    ) -> None:
+        cid = cid.strip().lower()
+        if not UUID_RE.fullmatch(cid):
+            return
+        wm_sid = str(uuid.uuid5(AGY_NS, f"agy:{cid}"))
+        existing = candidates.get(wm_sid)
+        # Prefer uuid5 (brain/DB) over artifact/beacon, and prefer entries with brain_dir/title
+        priority = {"uuid5": 3, "artifact": 2, "beacon": 1}
+        if existing is None or priority.get(method, 0) > priority.get(existing["method"], 0):
+            candidates[wm_sid] = {
+                "ide_conversation_id": cid,
+                "source_store": store,
+                "method": method,
+                "brain_dir": brain_dir,
+                "title": title,
+                "ts_sec": ts_sec,
+            }
+        else:
+            if brain_dir and not existing.get("brain_dir"):
+                existing["brain_dir"] = brain_dir
+            if title and not existing.get("title"):
+                existing["title"] = title
+            if existing["source_store"] == "pruned" and store in ("ide", "cli"):
+                existing["source_store"] = store
+
+    roots = []
+    if ide_root:
+        roots.append(("ide", ide_root))
+    if cli_root:
+        roots.append(("cli", cli_root))
+
+    for store_name, root in roots:
+        if not root.exists():
+            continue
+        bdir = root / "brain"
+        if bdir.exists():
+            for d in bdir.iterdir():
+                if d.is_dir():
+                    _register(d.name, store_name, "uuid5", brain_dir=str(d))
+
+        db = root / "conversation_summaries.db"
+        if db.exists():
+            try:
+                con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+                rows = con.execute(
+                    "SELECT conversation_id, title, last_modified_time FROM conversation_summaries"
+                ).fetchall()
+                con.close()
+                for cid, title, lmt in rows:
+                    if not cid:
+                        continue
+                    cid_l = str(cid).strip().lower()
+                    t_str = str(title or "").strip()
+                    ts_sec = _parse_iso_sec(str(lmt or ""))
+                    _register(cid_l, store_name, "uuid5", title=t_str, ts_sec=ts_sec)
+                    nt = _norm_title(t_str)
+                    if nt and not nt.startswith("antigravity session "):
+                        title_index.setdefault(nt, []).append({
+                            "cid": cid_l,
+                            "store": store_name,
+                            "title": t_str,
+                            "ts_sec": ts_sec,
+                        })
+            except Exception:
+                pass
+
+        for sub in ("annotations", "conversations", "implicit"):
+            sub_dir = root / sub
+            if sub_dir.exists():
+                for f in sub_dir.iterdir():
+                    m = UUID_RE.match(f.name)
+                    if m:
+                        _register(m.group(0), store_name, "artifact")
+
+    if waterfall_dir and waterfall_dir.exists():
+        for b in waterfall_dir.glob("*/active_binding.json"):
+            try:
+                data = json.loads(b.read_text(encoding="utf-8", errors="replace"))
+                cid = str(data.get("conv_id") or "").strip().lower()
+                if cid:
+                    _register(cid, "pruned", "artifact")
+            except Exception:
+                pass
+
+    if recovered_dir and recovered_dir.exists():
+        for md in recovered_dir.glob("*.md"):
+            try:
+                txt = md.read_text(encoding="utf-8", errors="replace")
+                for m in UUID_RE.finditer(txt):
+                    _register(m.group(0), "pruned", "artifact")
+            except Exception:
+                pass
+
+    if beacons_path and beacons_path.exists():
+        try:
+            with beacons_path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    for m in UUID_RE.finditer(line):
+                        _register(m.group(0), "pruned", "beacon")
+        except Exception:
+            pass
+
+    return candidates, title_index
+
+
+def build_id_map(
+    session_log: Path,
+    ide_root: Path | None = None,
+    cli_root: Path | None = None,
+    waterfall_dir: Path | None = None,
+    recovered_dir: Path | None = None,
+    beacons_path: Path | None = None,
+) -> dict[str, Any]:
+    candidates, title_index = _collect_sources(
+        ide_root=ide_root,
+        cli_root=cli_root,
+        waterfall_dir=waterfall_dir,
+        recovered_dir=recovered_dir,
+        beacons_path=beacons_path,
+    )
+    tracks_by_cid, tracks_by_prefix = _load_tracks(waterfall_dir)
+
+    agy_sessions: dict[str, dict[str, Any]] = {}
+    if session_log.exists():
+        with session_log.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    d = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if d.get("turn_type") != "session_start":
+                    continue
+                title = d.get("title") or ""
+                if "[agy:" not in title:
+                    continue
+                sid = str(d.get("session_id") or "").strip()
+                if sid:
+                    agy_sessions[sid] = d
+
+    entries: list[dict[str, Any]] = []
+    method_counts: Counter[str] = Counter()
+    store_counts: Counter[str] = Counter()
+
+    for wm_sid in sorted(agy_sessions):
+        rec = agy_sessions[wm_sid]
+        title = str(rec.get("title") or "")
+        ts_sec = rec.get("timestamp")
+        cand = candidates.get(wm_sid)
+
+        if cand is not None:
+            cid = cand["ide_conversation_id"]
+            source_store = cand["source_store"]
+            method = cand["method"]
+            confidence = 1.0
+            brain_dir = cand.get("brain_dir")
+        else:
+            # Fallback: title + timestamp proximity against conversation_summaries.db
+            nt = _norm_title(title)
+            matched_cand = None
+            if nt and nt in title_index:
+                pool = title_index[nt]
+                if len(pool) == 1:
+                    matched_cand = pool[0]
+                elif isinstance(ts_sec, (int, float)):
+                    best = min(
+                        pool,
+                        key=lambda x: abs((x["ts_sec"] or 0) - ts_sec) if x["ts_sec"] is not None else 10**12,
+                    )
+                    if best["ts_sec"] is not None and abs(best["ts_sec"] - ts_sec) <= 86400 * 7:
+                        matched_cand = best
+
+            if matched_cand is not None:
+                cid = matched_cand["cid"]
+                source_store = matched_cand["store"]
+                method = "title_ts"
+                confidence = 0.85
+                brain_dir = None
+            else:
+                cid = None
+                source_store = "pruned"
+                method = "unresolved"
+                confidence = 0.0
+                brain_dir = None
+
+        track = rec.get("track")
+        if not track and cid:
+            track = tracks_by_cid.get(cid) or tracks_by_prefix.get(cid[:8])
+
+        entry = {
+            "wm_sid": wm_sid,
+            "ide_conversation_id": cid,
+            "source_store": source_store,
+            "title": title,
+            "method": method,
+            "confidence": confidence,
+            "brain_dir": brain_dir,
+            "track": track,
+        }
+        entries.append(entry)
+        method_counts[method] += 1
+        store_counts[source_store] += 1
+
+    by_wm_sid = {e["wm_sid"]: e for e in entries}
+    by_ide_cid = {e["ide_conversation_id"]: e for e in entries if e["ide_conversation_id"]}
+
+    total = len(entries)
+    unresolved = method_counts.get("unresolved", 0)
+    resolved = total - unresolved
+
+    return {
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+        "stats": {
+            "total_agy_sessions": total,
+            "resolved": resolved,
+            "unresolved": unresolved,
+            "by_method": dict(sorted(method_counts.items())),
+            "by_source_store": dict(sorted(store_counts.items())),
+        },
+        "entries": entries,
+        "by_wm_sid": by_wm_sid,
+        "by_ide_cid": by_ide_cid,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    home = Path.home()
+    ap = argparse.ArgumentParser(description="Backfill IDE<->Gen3 ID map for [agy:*] sessions.")
+    ap.add_argument(
+        "--session-log",
+        type=Path,
+        default=home / ".local" / "share" / "whitemagic" / "gen3" / "session_log.jsonl",
+    )
+    ap.add_argument(
+        "--out",
+        type=Path,
+        default=home / ".local" / "share" / "whitemagic" / "agy_id_map.json",
+    )
+    ap.add_argument("--ide-root", type=Path, default=home / ".gemini" / "antigravity")
+    ap.add_argument("--cli-root", type=Path, default=home / ".gemini" / "antigravity-cli")
+    ap.add_argument("--waterfall-dir", type=Path, default=home / ".local" / "share" / "whitemagic" / "waterfall")
+    ap.add_argument("--recovered-dir", type=Path, default=home / "SharedWorkspace" / "recovered_ps_sessions_2026-12-13")
+    ap.add_argument("--beacons", type=Path, default=home / ".local" / "share" / "whitemagic" / "fleet_beacons.jsonl")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+
+    result = build_id_map(
+        session_log=args.session_log,
+        ide_root=args.ide_root,
+        cli_root=args.cli_root,
+        waterfall_dir=args.waterfall_dir,
+        recovered_dir=args.recovered_dir,
+        beacons_path=args.beacons,
+    )
+
+    if not args.dry_run:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(result["stats"], indent=2))
+    else:
+        st = result["stats"]
+        print(
+            f"agy_id_map: total={st['total_agy_sessions']} resolved={st['resolved']} "
+            f"unresolved={st['unresolved']} methods={st['by_method']} stores={st['by_source_store']}"
+            + (" [dry-run]" if args.dry_run else f" -> {args.out}")
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

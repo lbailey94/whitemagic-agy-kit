@@ -1,0 +1,13 @@
+[Unit]
+Description=WhiteMagic Antigravity IDE+CLI Non-Destructive Zstd Vault Archiver
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/wm-agy-vault archive --age-days 5 --refresh-index
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+StandardOutput=journal
+StandardError=journal

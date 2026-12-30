@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""
+wm-session-restore — Fast SQLite WAL + FTS5 retrieval, export & resume CLI for Antigravity/Gen3 sessions.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+# Resolve sibling core module even when invoked via symlink in ~/.local/bin
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import wm_session_restore_core as core
+
+
+def _print_json(obj: object) -> None:
+    print(json.dumps(obj, indent=2, default=str))
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    res = core.index_corpus(
+        db_path=Path(args.db),
+        session_log=Path(args.session_log),
+        ide_root=Path(args.ide_root),
+        cli_root=Path(args.cli_root),
+        id_map_path=Path(args.id_map),
+        vault_manifest_path=Path(args.vault_manifest),
+        waterfall_dir=Path(args.waterfall_dir),
+        full=args.full,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        print(
+            f"[{res['mode']}] sessions={res['sessions_total']} turns={res['turns_total']} "
+            f"(+{res['turns_added']} new) in {res['elapsed_ms']} ms -> {res['db_path']}"
+        )
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    res = core.search_sessions(
+        query=args.query,
+        db_path=Path(args.db),
+        source=args.source,
+        since=args.since,
+        until=args.until,
+        track=args.track,
+        limit=args.limit,
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"Query: {res['query']!r} ({res['count']} hits in {res['elapsed_ms']} ms)")
+    for i, r in enumerate(res["results"], 1):
+        cid8 = (r["ide_conversation_id"] or "")[:8] or "-"
+        sid8 = r["session_id"][:8]
+        flags = []
+        if r["has_brain"]:
+            flags.append("brain")
+        if r["has_vault"]:
+            flags.append("vault")
+        if r["waterfall_crystal"]:
+            flags.append("crystal")
+        flag_str = ",".join(flags) or "gen3"
+        print(
+            f"{i:2d}. [{r['source_store']}] {sid8} (cid:{cid8}) | {r['updated_iso']} | "
+            f"turns={r['turn_count']} | {flag_str} | {r['title'] or '(untitled)'}"
+        )
+        if r["snippet"]:
+            print(f"    {r['snippet']}")
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    res = core.show_session(args.id_or_prefix, db_path=Path(args.db), turns_limit=args.turns)
+    if args.json:
+        _print_json(res)
+        return 0 if res.get("found") else 1
+    if not res.get("found"):
+        print(f"Session not found: {args.id_or_prefix}")
+        if res.get("candidates"):
+            print("Ambiguous prefix candidates:", ", ".join(res["candidates"]))
+        return 1
+    print(f"Title:       {res['title']}")
+    print(f"Gen3 SID:    {res['session_id']}")
+    print(f"IDE CID:     {res['ide_conversation_id'] or 'N/A'}")
+    print(f"Store/Track: {res['source_store']} / {res['track'] or 'none'}")
+    print(f"Started:     {res['started_at']}")
+    print(f"Updated:     {res['updated_at']}")
+    print(f"Turns:       {res['turn_count']}")
+    print(f"Brain Dir:   {res['brain_dir'] or 'N/A'}")
+    print(f"Vault:       {res['vault_bundle_path'] or 'N/A'}")
+    print(f"Crystal:     {res['waterfall_crystal'] or 'N/A'}")
+    print(f"Artifacts:   {len(res['artifacts'])}")
+    for a in res["artifacts"][:10]:
+        print(f"  - {a}")
+    if res["turns_sample"]:
+        print(f"\n--- Sample Turns ({len(res['turns_sample'])}) ---")
+        for t in res["turns_sample"]:
+            snippet = " ".join((t["content"] or "").split())[:200]
+            print(f"  #{t['seq']} [{t['role']}] {snippet}")
+    return 0
+
+
+def cmd_export_md(args: argparse.Namespace) -> int:
+    try:
+        res = core.export_markdown(
+            args.id_or_prefix,
+            db_path=Path(args.db),
+            out_path=Path(args.out) if args.out else None,
+            max_turns=args.max_turns,
+            include_vault=args.include_vault,
+        )
+    except KeyError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    if args.out:
+        print(
+            f"Exported {res['turns_exported']} turns ({res['bytes']} bytes) "
+            f"from {res['transcript_source']} -> {res['out_path']}"
+        )
+    else:
+        print(res["markdown"])
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    try:
+        res = core.resume_session(
+            args.id_or_prefix,
+            db_path=Path(args.db),
+            track=args.track,
+            prompt=args.prompt,
+            dry_run=args.dry_run,
+            capsule_dir=Path(args.capsule_dir),
+        )
+    except KeyError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"Capsule: {res['capsule_path']}")
+    print(f"Command: {res['command']}")
+    if res["exec_result"]:
+        if res["exec_result"]["stdout"]:
+            print(res["exec_result"]["stdout"].rstrip())
+        if res["exec_result"]["stderr"]:
+            print(res["exec_result"]["stderr"].rstrip(), file=sys.stderr)
+        return int(res["exec_result"]["returncode"])
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    res = core.get_stats(db_path=Path(args.db))
+    if args.json:
+        _print_json(res)
+        return 0
+    print(f"DB:       {res['db_path']} ({res['db_size_mb']} MB)")
+    print(f"Sessions: {res['sessions_total']} (by store: {res['by_source_store']})")
+    print(f"Turns:    {res['turns_total']}")
+    print(
+        f"Links:    ide_cid={res['with_ide_cid']} brain={res['with_brain_dir']} "
+        f"vault={res['with_vault_bundle']} crystal={res['with_waterfall_crystal']}"
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="wm-session-restore", description="SQLite WAL + FTS5 session retrieval, export & resume")
+    p.add_argument("--db", default=str(core.DEFAULT_DB), help="Path to session_restore.db")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    for name in ("index", "sync"):
+        sp = sub.add_parser(name, help="Index/sync session sources into session_restore.db")
+        sp.add_argument("--full", action="store_true", help="Full rebuild")
+        sp.add_argument("--db", default=argparse.SUPPRESS, help="Override DB path")
+        sp.add_argument("--session-log", default=str(core.DEFAULT_SESSION_LOG))
+        sp.add_argument("--ide-root", default=str(core.DEFAULT_IDE_ROOT))
+        sp.add_argument("--cli-root", default=str(core.DEFAULT_CLI_ROOT))
+        sp.add_argument("--id-map", default=str(core.DEFAULT_ID_MAP))
+        sp.add_argument("--vault-manifest", default=str(core.DEFAULT_VAULT_MANIFEST))
+        sp.add_argument("--waterfall-dir", default=str(core.DEFAULT_WATERFALL_DIR))
+        sp.add_argument("--json", action="store_true")
+        sp.set_defaults(func=cmd_index)
+
+    sp = sub.add_parser("search", help="BM25 FTS5 search across sessions and turns")
+    sp.add_argument("query")
+    sp.add_argument("--source", choices=["ide", "cli", "gen3", "vault", "all"], default="all")
+    sp.add_argument("--since", default=None)
+    sp.add_argument("--until", default=None)
+    sp.add_argument("--track", default=None)
+    sp.add_argument("--limit", type=int, default=10)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_search)
+
+    sp = sub.add_parser("show", help="Show session metadata and sample turns")
+    sp.add_argument("id_or_prefix")
+    sp.add_argument("--turns", type=int, default=10)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_show)
+
+    sp = sub.add_parser("export-md", help="Export lossless Markdown transcript")
+    sp.add_argument("id_or_prefix")
+    sp.add_argument("--out", default=None)
+    sp.add_argument("--max-turns", type=int, default=None)
+    sp.add_argument("--include-vault", action="store_true", default=True)
+    sp.set_defaults(func=cmd_export_md)
+
+    sp = sub.add_parser("resume", help="Generate recovery capsule and construct/invoke wm-sangha-dispatch")
+    sp.add_argument("id_or_prefix")
+    sp.add_argument("--track", default=None)
+    sp.add_argument("--prompt", default=None)
+    sp.add_argument("--dry-run", action="store_true")
+    sp.add_argument("--capsule-dir", default=str(core.DEFAULT_CAPSULE_DIR))
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_resume)
+
+    sp = sub.add_parser("stats", help="Show corpus counts and DB stats")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_stats)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

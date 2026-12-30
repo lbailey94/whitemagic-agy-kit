@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""wm-agy-vault: Non-destructive >5d IDE+CLI zstd pre-prune archiver.
+
+Archives eligible Antigravity IDE (~/.gemini/antigravity) and CLI
+(~/.gemini/antigravity-cli) conversations into zstd-compressed tar bundles
+under /home/lucas/.local/share/whitemagic/agy_vault with atomic writes,
+SHA-256 + zstd -t verification, and flocked manifest.jsonl tracking.
+
+Strictly non-destructive: NEVER deletes or modifies source files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import hashlib
+import io
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+AGY_NS = uuid.uuid5(uuid.NAMESPACE_URL, "whitemagic:agy-bridge")
+
+DEFAULT_IDE_ROOT = Path.home() / ".gemini" / "antigravity"
+DEFAULT_CLI_ROOT = Path.home() / ".gemini" / "antigravity-cli"
+DEFAULT_VAULT_DIR = Path("/home/lucas/.local/share/whitemagic/agy_vault")
+
+DEFAULT_AGE_DAYS = 5.0
+DEFAULT_ZSTD_LEVEL = 3
+DEFAULT_MIN_FREE_GIB = 5.0
+DEFAULT_MAX_FILE_MB = 25.0
+SMALL_CONV_DB_BYTES = 5 * 1024 * 1024  # 5 MiB
+
+# Default heuristic zstd ratio for scan estimates before vault has real samples
+DEFAULT_ESTIMATED_RATIO = 0.22
+
+SKIP_DIR_NAMES = {
+    ".system_generated",
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+}
+
+BINARY_MEDIA_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tiff",
+    ".mp4", ".webm", ".mov", ".avi", ".mkv", ".mp3", ".wav", ".ogg",
+    ".flac", ".zip", ".tar", ".gz", ".zst", ".7z", ".rar", ".pdf",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot", ".so", ".dylib", ".dll",
+    ".exe", ".bin", ".wasm", ".pyc", ".pyo",
+}
+
+
+def compute_wm_sid(cid: str) -> str:
+    return str(uuid.uuid5(AGY_NS, f"agy:{cid}"))
+
+
+def utc_iso(ts: float | None = None) -> str:
+    dt = datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso_month(iso_str: str | None, fallback_ts: float) -> str:
+    if iso_str and len(iso_str) >= 7 and iso_str[:4].isdigit() and not iso_str.startswith("0001"):
+        ym = iso_str[:7]
+        if ym[4] == "-":
+            return ym
+    return datetime.fromtimestamp(fallback_ts, tz=timezone.utc).strftime("%Y-%m")
+
+
+def normalize_db_timestamp(val: Any) -> str | None:
+    if not val or not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s or s.startswith("0001-01-01"):
+        return None
+    return s
+
+
+def json_safe_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    out: dict[str, Any] = {}
+    for k, v in row.items():
+        if isinstance(v, (bytes, bytearray)):
+            out[k] = {"__b64__": base64.b64encode(bytes(v)).decode("ascii")}
+        else:
+            out[k] = v
+    return out
+
+
+def load_summary_rows(db_path: Path) -> dict[str, dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    if not db_path.is_file():
+        return rows
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        cur = con.cursor()
+        for r in cur.execute("SELECT * FROM conversation_summaries"):
+            d = dict(r)
+            cid = d.get("conversation_id")
+            if cid:
+                rows[str(cid)] = d
+        con.close()
+    except Exception:
+        pass
+    return rows
+
+
+def read_transcript_created_at(logs_dir: Path) -> str | None:
+    for fname in ("transcript.jsonl", "transcript_full.jsonl"):
+        p = logs_dir / fname
+        if not p.is_file():
+            continue
+        try:
+            with p.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    obj = json.loads(line)
+                    ts = obj.get("created_at") or obj.get("timestamp")
+                    if isinstance(ts, str) and ts and not ts.startswith("0001"):
+                        return ts
+                    break
+        except Exception:
+            continue
+    return None
+
+
+@dataclass
+class FileEntry:
+    src_path: Path
+    arc_name: str
+    size: int
+    mtime: float
+    category: str  # "transcript" | "artifact" | "conv_db"
+
+
+@dataclass
+class SkippedEntry:
+    src_path: str
+    size: int
+    reason: str
+
+
+@dataclass
+class ConversationCandidate:
+    cid: str
+    wm_sid: str
+    source_store: str
+    title: str
+    created_at: str | None
+    updated_at: str | None
+    latest_mtime: float
+    source_size: int
+    summary_row: dict[str, Any] | None
+    files: list[FileEntry] = field(default_factory=list)
+    skipped: list[SkippedEntry] = field(default_factory=list)
+    transcripts_bytes: int = 0
+    artifacts_bytes: int = 0
+    conv_db_included_bytes: int = 0
+    conv_db_skipped_bytes: int = 0
+    skipped_large_bytes: int = 0
+
+
+def discover_store_candidates(
+    root: Path,
+    source_store: str,
+    *,
+    age_days: float,
+    max_file_bytes: int,
+    include_large: bool,
+    include_pb_db: bool,
+    now_ts: float | None = None,
+) -> list[ConversationCandidate]:
+    if not root.is_dir():
+        return []
+
+    now = now_ts if now_ts is not None else time.time()
+    cutoff_ts = now - (age_days * 86400.0)
+    brain_root = root / "brain"
+    conv_root = root / "conversations"
+    summaries = load_summary_rows(root / "conversation_summaries.db")
+
+    if not brain_root.is_dir():
+        return []
+
+    candidates: list[ConversationCandidate] = []
+    for entry in sorted(brain_root.iterdir(), key=lambda p: p.name):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        cid = entry.name
+
+        files: list[FileEntry] = []
+        skipped: list[SkippedEntry] = []
+        latest_mtime = entry.stat().st_mtime
+        earliest_mtime = latest_mtime
+
+        transcripts_bytes = 0
+        artifacts_bytes = 0
+        conv_db_included_bytes = 0
+        conv_db_skipped_bytes = 0
+        skipped_large_bytes = 0
+
+        # 1. Transcripts from .system_generated/logs/
+        logs_dir = entry / ".system_generated" / "logs"
+        if logs_dir.is_dir():
+            for tname in ("transcript_full.jsonl", "transcript.jsonl"):
+                tp = logs_dir / tname
+                if tp.is_file() and not tp.is_symlink():
+                    st = tp.stat()
+                    latest_mtime = max(latest_mtime, st.st_mtime)
+                    earliest_mtime = min(earliest_mtime, st.st_mtime)
+                    if not include_large and st.st_size > max_file_bytes:
+                        skipped.append(SkippedEntry(str(tp), st.st_size, "exceeds_max_file_mb"))
+                        skipped_large_bytes += st.st_size
+                    else:
+                        files.append(FileEntry(tp, f"logs/{tname}", st.st_size, st.st_mtime, "transcript"))
+                        transcripts_bytes += st.st_size
+
+        # 2. Brain markdown/text/artifact files (excluding .system_generated & oversized binaries)
+        for dp, dns, fns in os.walk(entry, followlinks=False):
+            dns[:] = sorted(d for d in dns if d not in SKIP_DIR_NAMES)
+            dp_path = Path(dp)
+            for fn in sorted(fns):
+                fp = dp_path / fn
+                if fp.is_symlink() or not fp.is_file():
+                    continue
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                latest_mtime = max(latest_mtime, st.st_mtime)
+                earliest_mtime = min(earliest_mtime, st.st_mtime)
+                rel = fp.relative_to(entry).as_posix()
+                ext = fp.suffix.lower()
+
+                if not include_large and st.st_size > max_file_bytes:
+                    reason = "oversized_binary" if ext in BINARY_MEDIA_EXTS else "exceeds_max_file_mb"
+                    skipped.append(SkippedEntry(str(fp), st.st_size, reason))
+                    skipped_large_bytes += st.st_size
+                    continue
+
+                files.append(FileEntry(fp, f"artifacts/{rel}", st.st_size, st.st_mtime, "artifact"))
+                artifacts_bytes += st.st_size
+
+        # 3. Optional conversations/<cid>.db (and .pb)
+        if conv_root.is_dir():
+            for ext in (".db", ".pb"):
+                cp = conv_root / f"{cid}{ext}"
+                if cp.is_file() and not cp.is_symlink():
+                    st = cp.stat()
+                    latest_mtime = max(latest_mtime, st.st_mtime)
+                    if include_pb_db or st.st_size < SMALL_CONV_DB_BYTES:
+                        files.append(FileEntry(cp, f"conversations/{cid}{ext}", st.st_size, st.st_mtime, "conv_db"))
+                        conv_db_included_bytes += st.st_size
+                    else:
+                        skipped.append(SkippedEntry(str(cp), st.st_size, "conv_db_gte_5mb"))
+                        conv_db_skipped_bytes += st.st_size
+
+        # Age cutoff check (after scanning all mtimes so active convs are never archived)
+        if latest_mtime > cutoff_ts:
+            continue
+
+        # Must have at least one transcript or artifact or conv_db
+        if not files:
+            continue
+
+        srow = summaries.get(cid)
+        title = (srow.get("title") if srow else "") or ""
+        updated_at = normalize_db_timestamp(srow.get("last_modified_time") if srow else None) or utc_iso(latest_mtime)
+        created_at = read_transcript_created_at(logs_dir) or utc_iso(earliest_mtime)
+        source_size = sum(f.size for f in files)
+
+        candidates.append(
+            ConversationCandidate(
+                cid=cid,
+                wm_sid=compute_wm_sid(cid),
+                source_store=source_store,
+                title=title,
+                created_at=created_at,
+                updated_at=updated_at,
+                latest_mtime=latest_mtime,
+                source_size=source_size,
+                summary_row=json_safe_row(srow),
+                files=files,
+                skipped=skipped,
+                transcripts_bytes=transcripts_bytes,
+                artifacts_bytes=artifacts_bytes,
+                conv_db_included_bytes=conv_db_included_bytes,
+                conv_db_skipped_bytes=conv_db_skipped_bytes,
+                skipped_large_bytes=skipped_large_bytes,
+            )
+        )
+
+    return candidates
+
+
+def load_manifest(manifest_path: Path) -> dict[tuple[str, str], dict[str, Any]]:
+    records: dict[tuple[str, str], dict[str, Any]] = {}
+    if not manifest_path.is_file():
+        return records
+    with manifest_path.open("r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                cid = rec.get("cid")
+                store = rec.get("source_store", "ide")
+                if cid:
+                    records[(store, cid)] = rec
+            except json.JSONDecodeError:
+                continue
+    return records
+
+
+def upsert_manifest_records(manifest_path: Path, new_records: list[dict[str, Any]]) -> None:
+    if not new_records:
+        return
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = manifest_path.with_suffix(".jsonl.lock")
+    with lock_path.open("w") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            existing = load_manifest(manifest_path)
+            updates_existing = any(
+                (r.get("source_store", "ide"), r["cid"]) in existing for r in new_records
+            )
+            if not updates_existing and manifest_path.exists():
+                with manifest_path.open("a", encoding="utf-8") as mf:
+                    for r in new_records:
+                        mf.write(json.dumps(r, ensure_ascii=False) + "\n")
+                    mf.flush()
+                    os.fsync(mf.fileno())
+            else:
+                for r in new_records:
+                    existing[(r.get("source_store", "ide"), r["cid"])] = r
+                tmp_path = manifest_path.with_suffix(".jsonl.tmp")
+                with tmp_path.open("w", encoding="utf-8") as tf:
+                    for r in existing.values():
+                        tf.write(json.dumps(r, ensure_ascii=False) + "\n")
+                    tf.flush()
+                    os.fsync(tf.fileno())
+                os.replace(tmp_path, manifest_path)
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def get_free_bytes(path: Path) -> int:
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    return shutil.disk_usage(probe).free
+
+
+def check_disk_free(vault_dir: Path, min_free_gib: float) -> tuple[bool, float]:
+    free_gib = get_free_bytes(vault_dir) / (1024 ** 3)
+    return free_gib >= min_free_gib, free_gib
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_zstd_file(path: Path) -> tuple[bool, str]:
+    proc = subprocess.run(
+        ["zstd", "-t", "-q", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return False, proc.stderr.strip() or f"zstd -t exited {proc.returncode}"
+    return True, ""
+
+
+def write_bundle_atomic(
+    cand: ConversationCandidate,
+    vault_dir: Path,
+    zstd_level: int,
+) -> dict[str, Any]:
+    ym = parse_iso_month(cand.updated_at or cand.created_at, cand.latest_mtime)
+    bundle_dir = vault_dir / "bundles" / cand.source_store / ym
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    bundle_path = bundle_dir / f"{cand.cid}.tar.zst"
+    tmp_path = bundle_dir / f"{cand.cid}.tar.zst.tmp"
+
+    archived_at = utc_iso()
+    metadata = {
+        "cid": cand.cid,
+        "wm_sid": cand.wm_sid,
+        "source_store": cand.source_store,
+        "title": cand.title,
+        "created_at": cand.created_at,
+        "updated_at": cand.updated_at,
+        "archived_at": archived_at,
+        "summary_row": cand.summary_row,
+        "included_conv_db": cand.conv_db_included_bytes > 0,
+        "conv_db_bytes": cand.conv_db_included_bytes,
+        "skipped_files": [
+            {"path": s.src_path, "size": s.size, "reason": s.reason}
+            for s in cand.skipped
+        ],
+    }
+    meta_bytes = json.dumps(metadata, indent=2, ensure_ascii=False).encode("utf-8")
+
+    proc = subprocess.Popen(
+        ["zstd", f"-{zstd_level}", "-q", "-f", "-o", str(tmp_path)],
+        stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdin is not None
+    raw_bytes = len(meta_bytes)
+    try:
+        with tarfile.open(fileobj=proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+            ti = tarfile.TarInfo(name="metadata.json")
+            ti.size = len(meta_bytes)
+            ti.mtime = int(cand.latest_mtime)
+            tf.addfile(ti, io.BytesIO(meta_bytes))
+
+            for fe in cand.files:
+                tf.add(str(fe.src_path), arcname=fe.arc_name, recursive=False)
+                raw_bytes += fe.size
+    finally:
+        proc.stdin.close()
+
+    stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+    rc = proc.wait()
+    if rc != 0:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"zstd compression failed ({rc}): {stderr_out}")
+
+    ok_zstd, err_zstd = verify_zstd_file(tmp_path)
+    if not ok_zstd:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"zstd -t failed for {tmp_path}: {err_zstd}")
+
+    digest = sha256_file(tmp_path)
+    compressed_bytes = tmp_path.stat().st_size
+    os.replace(tmp_path, bundle_path)
+
+    ratio = round(compressed_bytes / raw_bytes, 4) if raw_bytes > 0 else 1.0
+    artifact_paths = [fe.arc_name for fe in cand.files if fe.category == "artifact"]
+
+    return {
+        "cid": cand.cid,
+        "wm_sid": cand.wm_sid,
+        "source_store": cand.source_store,
+        "title": cand.title,
+        "created_at": cand.created_at,
+        "updated_at": cand.updated_at,
+        "archived_at": archived_at,
+        "bundle_path": str(bundle_path),
+        "raw_bytes": raw_bytes,
+        "compressed_bytes": compressed_bytes,
+        "ratio": ratio,
+        "sha256": digest,
+        "file_count": len(cand.files) + 1,  # +1 for metadata.json
+        "artifact_paths": artifact_paths,
+        "source_mtime": cand.latest_mtime,
+        "source_size": cand.source_size,
+    }
+
+
+def write_mirror_index(manifest_path: Path, index_path: Path) -> None:
+    records = list(load_manifest(manifest_path).values())
+    records.sort(key=lambda r: (r.get("updated_at") or "", r.get("cid") or ""), reverse=True)
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# WhiteMagic Antigravity Vault Index",
+        "",
+        f"Updated: {utc_iso()} | Bundles: {len(records)}",
+        "",
+        "| Store | Updated | Title | CID | Raw | Zstd | Ratio |",
+        "|---|---|---|---|---:|---:|---:|",
+    ]
+    for r in records:
+        title = (r.get("title") or "(untitled)").replace("|", "/").replace("\n", " ")[:60]
+        raw_kb = r.get("raw_bytes", 0) / 1024
+        comp_kb = r.get("compressed_bytes", 0) / 1024
+        lines.append(
+            f"| {r.get('source_store','?')} | {(r.get('updated_at') or '')[:10]} | "
+            f"{title} | `{r['cid'][:8]}` | {raw_kb:.1f} KB | {comp_kb:.1f} KB | {r.get('ratio', 0):.3f} |"
+        )
+    tmp = index_path.with_suffix(".md.tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, index_path)
+
+
+def gather_all_candidates(args: argparse.Namespace) -> list[ConversationCandidate]:
+    max_bytes = int(args.max_file_mb * 1024 * 1024)
+    cands: list[ConversationCandidate] = []
+    if args.source in ("both", "ide"):
+        cands.extend(
+            discover_store_candidates(
+                Path(args.ide_root).expanduser(),
+                "ide",
+                age_days=args.age_days,
+                max_file_bytes=max_bytes,
+                include_large=args.include_large,
+                include_pb_db=args.include_pb_db,
+            )
+        )
+    if args.source in ("both", "cli"):
+        cands.extend(
+            discover_store_candidates(
+                Path(args.cli_root).expanduser(),
+                "cli",
+                age_days=args.age_days,
+                max_file_bytes=max_bytes,
+                include_large=args.include_large,
+                include_pb_db=args.include_pb_db,
+            )
+        )
+    return cands
+
+
+def estimate_ratio(vault_dir: Path) -> float:
+    records = list(load_manifest(vault_dir / "manifest.jsonl").values())
+    total_raw = sum(r.get("raw_bytes", 0) for r in records)
+    total_comp = sum(r.get("compressed_bytes", 0) for r in records)
+    if total_raw > 0:
+        return total_comp / total_raw
+    return DEFAULT_ESTIMATED_RATIO
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    vault_dir = Path(args.vault_dir).expanduser()
+    cands = gather_all_candidates(args)
+    disk_ok, free_gib = check_disk_free(vault_dir, args.min_free_gib)
+    ratio_est = estimate_ratio(vault_dir)
+
+    ide_cands = [c for c in cands if c.source_store == "ide"]
+    cli_cands = [c for c in cands if c.source_store == "cli"]
+    transcripts_bytes = sum(c.transcripts_bytes for c in cands)
+    artifacts_bytes = sum(c.artifacts_bytes for c in cands)
+    conv_inc_bytes = sum(c.conv_db_included_bytes for c in cands)
+    conv_skip_bytes = sum(c.conv_db_skipped_bytes for c in cands)
+    skip_large_bytes = sum(c.skipped_large_bytes for c in cands)
+    total_raw = transcripts_bytes + artifacts_bytes + conv_inc_bytes
+    est_comp = int(total_raw * ratio_est)
+
+    payload = {
+        "age_days": args.age_days,
+        "vault_dir": str(vault_dir),
+        "eligible_total": len(cands),
+        "eligible_ide": len(ide_cands),
+        "eligible_cli": len(cli_cands),
+        "total_raw_bytes": total_raw,
+        "breakdown": {
+            "transcripts_bytes": transcripts_bytes,
+            "artifacts_bytes": artifacts_bytes,
+            "conv_dbs_included_bytes": conv_inc_bytes,
+            "conv_dbs_skipped_bytes": conv_skip_bytes,
+            "skipped_large_bytes": skip_large_bytes,
+        },
+        "estimated_ratio": round(ratio_est, 4),
+        "estimated_compressed_bytes": est_comp,
+        "disk_free_gib": round(free_gib, 2),
+        "min_free_gib": args.min_free_gib,
+        "disk_ok": disk_ok,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        mb = 1024 * 1024
+        print(f"Vault Scan (age >= {args.age_days}d): {len(cands)} eligible (IDE={len(ide_cands)}, CLI={len(cli_cands)})")
+        print(f"  Raw included : {total_raw / mb:.2f} MiB ({total_raw:,} B)")
+        print(f"    Transcripts: {transcripts_bytes / mb:.2f} MiB")
+        print(f"    Artifacts  : {artifacts_bytes / mb:.2f} MiB")
+        print(f"    Conv DBs   : {conv_inc_bytes / mb:.2f} MiB (skipped >=5MB: {conv_skip_bytes / mb:.2f} MiB)")
+        print(f"  Skipped >{args.max_file_mb}MB: {skip_large_bytes / mb:.2f} MiB")
+        print(f"  Est. zstd    : {est_comp / mb:.2f} MiB (ratio ~{ratio_est:.2f})")
+        print(f"  Disk free    : {free_gib:.2f} GiB (min {args.min_free_gib:.2f} GiB) -> {'OK' if disk_ok else 'LOW'}")
+    return 0
+
+
+def cmd_archive(args: argparse.Namespace) -> int:
+    if args.dry_run:
+        return cmd_scan(args)
+
+    vault_dir = Path(args.vault_dir).expanduser()
+    disk_ok, free_gib = check_disk_free(vault_dir, args.min_free_gib)
+    if not disk_ok:
+        print(
+            f"ERROR: Free disk space {free_gib:.2f} GiB < --min-free-gib {args.min_free_gib:.2f} GiB; aborting.",
+            file=sys.stderr,
+        )
+        return 2
+
+    cands = gather_all_candidates(args)
+    manifest_path = vault_dir / "manifest.jsonl"
+    existing = load_manifest(manifest_path)
+
+    to_archive: list[ConversationCandidate] = []
+    skipped_idempotent = 0
+    for c in cands:
+        prev = existing.get((c.source_store, c.cid))
+        if (
+            not args.force
+            and prev is not None
+            and prev.get("source_mtime") == c.latest_mtime
+            and prev.get("source_size") == c.source_size
+            and Path(prev.get("bundle_path", "")).is_file()
+        ):
+            skipped_idempotent += 1
+            continue
+        to_archive.append(c)
+
+    if args.limit is not None and args.limit >= 0:
+        to_archive = to_archive[: args.limit]
+
+    t0 = time.monotonic()
+    archived_records: list[dict[str, Any]] = []
+    for c in to_archive:
+        # Re-check disk free before each bundle
+        ok, cur_free = check_disk_free(vault_dir, args.min_free_gib)
+        if not ok:
+            print(f"ERROR: Disk free dropped to {cur_free:.2f} GiB; stopping.", file=sys.stderr)
+            if archived_records:
+                upsert_manifest_records(manifest_path, archived_records)
+            return 2
+        rec = write_bundle_atomic(c, vault_dir, args.zstd_level)
+        archived_records.append(rec)
+
+    elapsed = max(time.monotonic() - t0, 1e-6)
+    upsert_manifest_records(manifest_path, archived_records)
+
+    if args.mirror_index:
+        write_mirror_index(manifest_path, Path(args.mirror_index).expanduser())
+
+    if args.refresh_index:
+        restore_bin = shutil.which("wm-session-restore") or str(Path.home() / ".local" / "bin" / "wm-session-restore")
+        if Path(restore_bin).exists():
+            subprocess.run([restore_bin, "sync"], check=False)
+
+    total_raw = sum(r["raw_bytes"] for r in archived_records)
+    total_comp = sum(r["compressed_bytes"] for r in archived_records)
+    ratio = round(total_comp / total_raw, 4) if total_raw > 0 else 0.0
+    mb_per_s = (total_raw / (1024 * 1024)) / elapsed if archived_records else 0.0
+
+    summary = {
+        "archived": len(archived_records),
+        "skipped_idempotent": skipped_idempotent,
+        "raw_bytes": total_raw,
+        "compressed_bytes": total_comp,
+        "ratio": ratio,
+        "elapsed_sec": round(elapsed, 3),
+        "throughput_mib_s": round(mb_per_s, 2),
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"Archived {len(archived_records)} bundles (skipped_idempotent={skipped_idempotent}): "
+            f"{total_raw / (1024*1024):.2f} MiB -> {total_comp / (1024*1024):.2f} MiB "
+            f"(ratio={ratio:.4f}, {mb_per_s:.2f} MiB/s, {elapsed:.2f}s)"
+        )
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    vault_dir = Path(args.vault_dir).expanduser()
+    manifest_path = vault_dir / "manifest.jsonl"
+    records = list(load_manifest(manifest_path).values())
+    if args.limit is not None and args.limit >= 0:
+        records = records[: args.limit]
+
+    passed = 0
+    failed: list[dict[str, str]] = []
+    for r in records:
+        bp = Path(r.get("bundle_path", ""))
+        if not bp.is_file():
+            failed.append({"cid": r.get("cid", "?"), "reason": f"missing file: {bp}"})
+            continue
+        actual_sha = sha256_file(bp)
+        if actual_sha != r.get("sha256"):
+            failed.append({"cid": r.get("cid", "?"), "reason": "sha256 mismatch"})
+            continue
+        ok_z, err_z = verify_zstd_file(bp)
+        if not ok_z:
+            failed.append({"cid": r.get("cid", "?"), "reason": f"zstd -t failed: {err_z}"})
+            continue
+        passed += 1
+
+    if args.json:
+        print(json.dumps({"checked": len(records), "passed": passed, "failed": failed}, indent=2))
+    else:
+        print(f"Verify: {passed}/{len(records)} passed, {len(failed)} failed")
+        for f in failed:
+            print(f"  FAIL {f['cid']}: {f['reason']}", file=sys.stderr)
+    return 0 if not failed else 1
+
+
+def cmd_extract(args: argparse.Namespace) -> int:
+    vault_dir = Path(args.vault_dir).expanduser()
+    manifest_path = vault_dir / "manifest.jsonl"
+    records = load_manifest(manifest_path)
+
+    matches = [
+        r for (store, cid), r in records.items()
+        if cid == args.cid and (args.source_store is None or store == args.source_store)
+    ]
+    if not matches:
+        print(f"ERROR: cid {args.cid} not found in {manifest_path}", file=sys.stderr)
+        return 1
+    rec = matches[0]
+    bp = Path(rec["bundle_path"])
+    if not bp.is_file():
+        print(f"ERROR: bundle missing: {bp}", file=sys.stderr)
+        return 1
+
+    out_dir = Path(args.out).expanduser()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(["zstd", "-d", "-q", "-c", str(bp)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout is not None
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|*") as tf:
+            tf.extractall(path=out_dir, filter="data")
+    finally:
+        proc.stdout.close()
+    rc = proc.wait()
+    if rc != 0:
+        err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        print(f"ERROR: zstd -d failed ({rc}): {err}", file=sys.stderr)
+        return 1
+    print(f"Extracted {rec['cid']} ({rec['source_store']}) -> {out_dir}")
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    vault_dir = Path(args.vault_dir).expanduser()
+    manifest_path = vault_dir / "manifest.jsonl"
+    records = list(load_manifest(manifest_path).values())
+    ide_count = sum(1 for r in records if r.get("source_store") == "ide")
+    cli_count = sum(1 for r in records if r.get("source_store") == "cli")
+    total_raw = sum(r.get("raw_bytes", 0) for r in records)
+    total_comp = sum(r.get("compressed_bytes", 0) for r in records)
+    ratio = round(total_comp / total_raw, 4) if total_raw > 0 else 0.0
+    disk_ok, free_gib = check_disk_free(vault_dir, args.min_free_gib)
+
+    payload = {
+        "vault_dir": str(vault_dir),
+        "bundles_total": len(records),
+        "bundles_ide": ide_count,
+        "bundles_cli": cli_count,
+        "total_raw_bytes": total_raw,
+        "total_compressed_bytes": total_comp,
+        "ratio": ratio,
+        "disk_free_gib": round(free_gib, 2),
+        "disk_ok": disk_ok,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        mb = 1024 * 1024
+        print(f"Vault Status ({vault_dir}): {len(records)} bundles (IDE={ide_count}, CLI={cli_count})")
+        print(f"  Raw={total_raw / mb:.2f} MiB, Compressed={total_comp / mb:.2f} MiB, Ratio={ratio:.4f}")
+        print(f"  Disk free={free_gib:.2f} GiB")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--vault-dir", default=str(DEFAULT_VAULT_DIR))
+    common.add_argument("--ide-root", default=str(DEFAULT_IDE_ROOT))
+    common.add_argument("--cli-root", default=str(DEFAULT_CLI_ROOT))
+    common.add_argument("--source", choices=("both", "ide", "cli"), default="both")
+    common.add_argument("--age-days", type=float, default=DEFAULT_AGE_DAYS)
+    common.add_argument("--zstd-level", type=int, default=DEFAULT_ZSTD_LEVEL)
+    common.add_argument("--min-free-gib", type=float, default=DEFAULT_MIN_FREE_GIB)
+    common.add_argument("--max-file-mb", type=float, default=DEFAULT_MAX_FILE_MB)
+    common.add_argument("--include-large", action="store_true")
+    common.add_argument("--include-pb-db", action="store_true")
+    common.add_argument("--json", action="store_true")
+
+    parser = argparse.ArgumentParser(prog="wm-agy-vault", description="Non-destructive Antigravity IDE+CLI zstd archiver")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("scan", parents=[common], help="Scan eligible conversations and project disk impact")
+    sub.add_parser("dry-run", parents=[common], help="Alias for scan")
+
+    p_arch = sub.add_parser("archive", parents=[common], help="Archive eligible conversations")
+    p_arch.add_argument("--dry-run", action="store_true")
+    p_arch.add_argument("--limit", type=int, default=None)
+    p_arch.add_argument("--force", action="store_true")
+    p_arch.add_argument("--mirror-index", default=None)
+    p_arch.add_argument("--refresh-index", action="store_true")
+
+    p_ver = sub.add_parser("verify", parents=[common], help="Verify SHA-256 and zstd integrity of archived bundles")
+    p_ver.add_argument("--limit", type=int, default=None)
+
+    p_ext = sub.add_parser("extract", parents=[common], help="Extract an archived bundle by cid")
+    p_ext.add_argument("cid")
+    p_ext.add_argument("--out", required=True)
+    p_ext.add_argument("--source-store", choices=("ide", "cli"), default=None)
+
+    sub.add_parser("status", parents=[common], help="Show vault summary statistics")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd in ("scan", "dry-run"):
+        return cmd_scan(args)
+    if args.cmd == "archive":
+        return cmd_archive(args)
+    if args.cmd == "verify":
+        return cmd_verify(args)
+    if args.cmd == "extract":
+        return cmd_extract(args)
+    if args.cmd == "status":
+        return cmd_status(args)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
