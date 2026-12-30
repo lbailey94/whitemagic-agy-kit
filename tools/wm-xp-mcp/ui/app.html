@@ -2297,10 +2297,10 @@
     const eg = document.getElementById('nc-effects-grid');
     if (eg) {
       eg.innerHTML = `
-        <div class="eff-cell"><div class="eff-label">Reads</div><div class="eff-val">${(es.reads || []).join(', ') || 'none'}</div></div>
-        <div class="eff-cell"><div class="eff-label">Writes</div><div class="eff-val">${(es.writes || []).join(', ') || 'none'}</div></div>
-        <div class="eff-cell"><div class="eff-label">Network</div><div class="eff-val">${es.network || 'none'}</div></div>
-        <div class="eff-cell"><div class="eff-label">Concurrency</div><div class="eff-val">${es.concurrency || 'ro'}</div></div>
+        <div class="eff-cell"><div class="eff-label">Reads</div><div class="eff-val">${escHtml((es.reads || []).join(', ') || 'none')}</div></div>
+        <div class="eff-cell"><div class="eff-label">Writes</div><div class="eff-val">${escHtml((es.writes || []).join(', ') || 'none')}</div></div>
+        <div class="eff-cell"><div class="eff-label">Network</div><div class="eff-val">${escHtml(es.network || 'none')}</div></div>
+        <div class="eff-cell"><div class="eff-label">Concurrency</div><div class="eff-val">${escHtml(es.concurrency || 'ro')}</div></div>
         <div class="eff-cell"><div class="eff-label">Pure</div><div class="eff-val" style="color:${es.pure ? 'var(--seafoam)' : 'var(--gold)'};">${es.pure ? 'TRUE' : 'FALSE'}</div></div>
       `;
     }
@@ -2313,7 +2313,7 @@
     const cfEl = document.getElementById('nc-conflicts-row');
     if (cfEl) {
       cfEl.innerHTML = conflicts.length
-        ? conflicts.map(c => `<span class="pill red mono" style="margin-right:4px;">${c}</span>`).join('')
+        ? conflicts.map(c => `<span class="pill red mono" style="margin-right:4px;">${escHtml(c)}</span>`).join('')
         : `<span class="dim">No pre-flight EffectSignature conflicts.</span>`;
     }
     const paEl = document.getElementById('nc-advances-row');
@@ -2321,7 +2321,7 @@
       const pas = nc.program_advances || [];
       paEl.innerHTML = pas.length
         ? `<div class="dim" style="font-size:10px;margin-bottom:2px;">Detected Program Advances (${pas.length}):</div>` +
-          pas.map(p => `<span class="pa-chip" title="${p.nodes.join(' -> ')}">⚡ ${p.name} (-${p.ap_discount || 0} AP)</span>`).join('')
+          pas.map(p => `<span class="pa-chip" title="${escHtml((p.nodes || []).join(' -> '))}">⚡ ${escHtml(p.name)} (-${Number(p.ap_discount || 0)} AP)</span>`).join('')
         : `<span class="dim" style="font-size:10px;">Program Advances: chain 3 connected equipped nodes to crystallize an ActionSkeleton.</span>`;
     }
   }

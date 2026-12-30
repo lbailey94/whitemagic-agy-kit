@@ -385,11 +385,9 @@ def _classify_fracture(
     has_mismatch_receipt: bool,
     in_quarantine_log: bool,
 ) -> tuple[str, str]:
-    non_promotable = bool(row.get("non_promotable"))
-    beta = float(row.get("beta") or 0.0)
     last_cat = str((prov or {}).get("last_catuskoti") or "")
     q_epoch = int((prov or {}).get("quarantined_epoch") or 0)
-    if has_mismatch_receipt or in_quarantine_log or (non_promotable and beta >= 5.0):
+    if has_mismatch_receipt or in_quarantine_log:
         return (
             "boundary_breach",
             "Class C hard floor: 7d freeze + Maker!=Checker postmortem + explicit operator seal required.",

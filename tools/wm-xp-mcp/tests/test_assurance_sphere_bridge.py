@@ -120,6 +120,11 @@ def _seed_assurance_tables(lakshmi_dir: Path) -> None:
         "INSERT INTO patterns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         ("hydrogen-builder", "p_class_c", "ext_gh_read", "gh", "api", "external", 0, 1, "small", 1.0, 12.0, 0, 0, 1, "s1", "amber", 0.99, None, ts),
     )
+    # Benign non_promotable shell retry (0 kernel violations) -> MUST stay Class A
+    con.execute(
+        "INSERT INTO patterns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("hydrogen-builder", "p_nonprom_retry", "pytest", "bash", "-c", "repo", 0, 0, "small", 3.0, 7.0, 0, 0, 1, "s1", "amber", 0.7, None, ts),
+    )
     con.executemany(
         "INSERT INTO pattern_provenance VALUES (?,?,?,?,?,?,?,?,?,?)",
         [
@@ -181,6 +186,8 @@ def test_snapshot_assurance_classification_and_proprioception(tmp_path: Path) ->
     assert by_hash["p_class_c"]["fracture_class"] == "boundary_breach"
     assert "hard floor" in by_hash["p_class_c"]["healing_hint"]
     assert "7d freeze" in by_hash["p_class_c"]["healing_hint"]
+    assert by_hash["p_nonprom_retry"]["fracture_class"] == "operational_friction"
+    assert by_hash["p_nonprom_retry"]["non_promotable"] is True
 
     # Archetype mapping & <=120-token pulse
     pulse = engine.build_proprioception_pulse(snap, "hydrogen-builder")
