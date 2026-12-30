@@ -4781,6 +4781,33 @@ def cmd_fold_span(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_restore_core():
+    """Load wm_session_restore_core in-process, resolving sibling or whitemagic-agy-kit paths."""
+    try:
+        import wm_session_restore_core  # type: ignore
+        return wm_session_restore_core
+    except Exception:
+        pass
+    import importlib.util
+    candidates = [
+        Path(__file__).resolve().parent / "wm_session_restore_core.py",
+        (Path.home() / ".local" / "bin" / "wm-session-restore").resolve().parent / "wm_session_restore_core.py",
+        Path.home() / "whitemagic-agy-kit" / "bin" / "wm_session_restore_core.py",
+        Path.home() / "Desktop" / "whitemagic-agy-kit" / "bin" / "wm_session_restore_core.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                spec = importlib.util.spec_from_file_location("wm_session_restore_core", str(cand))
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+            except Exception:
+                continue
+    return None
+
+
 def do_recall(
     track: str,
     query: str,
@@ -4788,6 +4815,9 @@ def do_recall(
     query_gen3: bool = False,
     query_sim: bool = True,
     include_superseded: bool = False,
+    query_restore: bool = True,
+    restore_files: list[str] | None = None,
+    restore_max_bytes: int = 4096,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     fts_hits = _fts_search(track, query, limit=limit, include_superseded=include_superseded)
@@ -4809,19 +4839,48 @@ def do_recall(
         if rc == 0:
             gen3_snip = out[:900].strip()
 
+    session_restore_ms = 0.0
+    if query_restore:
+        t_res = time.perf_counter()
+        eff_max_bytes = min(4096, max(256, int(restore_max_bytes)))
+        try:
+            restore_mod = _load_restore_core()
+            if restore_mod is not None:
+                session_restore = restore_mod.query_context_bounded(
+                    query=query,
+                    files=restore_files,
+                    limit=limit,
+                    max_bytes=eff_max_bytes,
+                )
+            else:
+                session_restore = {"ok": False, "error": "wm_session_restore_core unavailable", "fts_hits": [], "file_graph_hits": [], "truncated": False}
+        except Exception as exc:
+            session_restore = {"ok": False, "error": str(exc)[:180], "fts_hits": [], "file_graph_hits": [], "truncated": False}
+        session_restore_ms = round((time.perf_counter() - t_res) * 1000.0, 2)
+    else:
+        session_restore = {"ok": False, "disabled": True, "fts_hits": [], "file_graph_hits": [], "truncated": False}
+
     return {
         "track": track,
         "query": query,
         "fts5_ms": fts_ms,
+        "session_restore_ms": session_restore_ms,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "waterfall_hits": fts_hits,
         "sim_recall_preview": sim_snip,
         "gen3_recall_preview": gen3_snip,
+        "session_restore": session_restore,
         "note": "Use MCP memory_recall for <50ms warm Gen3 recall inside an active agent session; pass --gen3 here for cold CLI LMDB lookup.",
     }
 
 
 def cmd_recall(args: argparse.Namespace) -> int:
+    parsed_files: list[str] = []
+    for item in (getattr(args, "restore_files", None) or []):
+        for part in str(item).split(","):
+            p = part.strip()
+            if p:
+                parsed_files.append(p)
     res = do_recall(
         args.track,
         args.query,
@@ -4829,6 +4888,8 @@ def cmd_recall(args: argparse.Namespace) -> int:
         query_gen3=args.gen3,
         query_sim=not args.no_sim,
         include_superseded=args.include_superseded,
+        query_restore=not getattr(args, "no_restore", False),
+        restore_files=parsed_files or None,
     )
     print(json.dumps(res, indent=2))
     return 0
@@ -5549,6 +5610,8 @@ def main() -> int:
     p_rc.add_argument("--gen3", action="store_true", help="Also run cold CLI wm3 recall (~25s); default uses FTS5+SIM")
     p_rc.add_argument("--no-sim", action="store_true")
     p_rc.add_argument("--include-superseded", action="store_true")
+    p_rc.add_argument("--no-restore", action="store_true", help="Skip in-process wm-session-restore lookup")
+    p_rc.add_argument("--restore-files", action="append", default=[], help="Comma-separated or repeated file paths for session_file_links lookup")
 
     p_vf = sub.add_parser("verify", help="Verify SHA-256 Merkle chain integrity + optional --probe reality checks")
     p_vf.add_argument("--track", default="nextgen_models_valkyrie_m4")
