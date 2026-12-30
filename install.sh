@@ -237,6 +237,9 @@ if [ "$SYNC_GLOBAL" -eq 1 ]; then
     cp "${KIT_DIR}/plugin/hooks/post_tool_sim.py" "${HOME}/.gemini/config/hooks/post_tool_sim.py"
     cp "${KIT_DIR}/plugin/hooks/longevity_hud.py" "${HOME}/.gemini/config/hooks/longevity_hud.py"
     cp "${KIT_DIR}/plugin/hooks/stop_telemetry.py" "${HOME}/.gemini/config/hooks/stop_telemetry.py"
+    cp "${KIT_DIR}/plugin/hooks/autonomy_v3.py" "${HOME}/.gemini/config/hooks/autonomy_v3.py"
+    cp "${KIT_DIR}/plugin/hooks/lane_promoter.py" "${HOME}/.gemini/config/hooks/lane_promoter.py"
+    cp "${KIT_DIR}/plugin/hooks/mandala_verifier_bridge.py" "${HOME}/.gemini/config/hooks/mandala_verifier_bridge.py"
     chmod +x "${HOME}/.gemini/config/hooks/"*.py
     python3 - <<'PY'
 import json

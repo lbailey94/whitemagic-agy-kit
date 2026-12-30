@@ -77,6 +77,24 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--posture", choices=("on_clock", "off_clock"), default=None)
     p_ver.add_argument("--json", action="store_true")
 
+    p_mver = sub.add_parser(
+        "verify-mandala-effect",
+        help="Verify MANDALA_OS kernel observer / effect_check receipt and record Maker != Checker outcome",
+    )
+    p_mver.add_argument("--tool", required=True)
+    p_mver.add_argument("--cmd", default="")
+    p_mver.add_argument("--path", default="")
+    p_mver.add_argument("--exit-code", type=int, required=True)
+    p_mver.add_argument("--maker", required=True)
+    p_mver.add_argument("--receipt", required=True, help="JSON string or file path to MANDALA_OS receipt")
+    p_mver.add_argument("--workspace-root", default=None)
+    p_mver.add_argument("--declared-writes", default=None, help="Comma-separated declared write globs")
+    p_mver.add_argument("--policy-version", choices=("v2.1", "v3"), default=None)
+    p_mver.add_argument("--session", default="cli-session")
+    p_mver.add_argument("--agent", default="hydrogen-builder")
+    p_mver.add_argument("--posture", choices=("on_clock", "off_clock"), default=None)
+    p_mver.add_argument("--json", action="store_true")
+
     p_mint = sub.add_parser("mint-pass", help="Mint signed attenuated MandalaPass capability token")
     p_mint.add_argument("--agent", default="hydrogen-builder")
     p_mint.add_argument("--scope", required=True)
@@ -183,6 +201,37 @@ def main(argv: list[str] | None = None) -> int:
             checker_id=args.checker,
             posture=args.posture,
             lakshmi_dir=ldir,
+        )
+        _emit(res, args.json)
+        return 0 if res.get("accepted") else 1
+
+    if subcmd == "verify-mandala-effect":
+        raw_rec = args.receipt
+        if os.path.isfile(raw_rec):
+            raw_rec = Path(raw_rec).read_text(encoding="utf-8")
+        receipt_obj = json.loads(raw_rec)
+        t_args = {}
+        if args.cmd:
+            t_args["CommandLine"] = args.cmd
+        if args.path:
+            t_args["Path"] = args.path
+        decl_writes = (
+            [x.strip() for x in args.declared_writes.split(",") if x.strip()]
+            if args.declared_writes is not None
+            else None
+        )
+        res = lp.record_mandala_verified_outcome(
+            tool_name=args.tool,
+            args=t_args,
+            payload={"conversationId": args.session, "agentId": args.agent, "cwd": os.getcwd()},
+            exit_code=args.exit_code,
+            maker_id=args.maker,
+            receipt=receipt_obj,
+            workspace_root=args.workspace_root,
+            declared_writes=decl_writes,
+            posture=args.posture,
+            lakshmi_dir=ldir,
+            policy_version=args.policy_version,
         )
         _emit(res, args.json)
         return 0 if res.get("accepted") else 1

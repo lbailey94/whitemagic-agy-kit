@@ -492,6 +492,18 @@ def ensure_ledger_schema(lakshmi_dir: str | Path | None = None) -> Path:
                 status TEXT NOT NULL DEFAULT 'consumed',
                 consumed_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS kernel_verifier_receipts (
+                receipt_digest TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                pattern_hash TEXT NOT NULL,
+                checker_id TEXT NOT NULL,
+                observer TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                scope_ok INTEGER NOT NULL,
+                beta_delta REAL NOT NULL,
+                violations_json TEXT NOT NULL,
+                recorded_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS taint_quarantine_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 epoch INTEGER NOT NULL,
@@ -2576,6 +2588,11 @@ def record_verified_outcome(
     posture: str | None = None,
     lakshmi_dir: str | Path | None = None,
     policy_version: str | None = None,
+    beta_penalty: float = 1.0,
+    force_taint: bool = False,
+    force_non_promotable: bool = False,
+    receipt_digest: str | None = None,
+    kernel_receipt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Post-tool Maker != Checker verified outcome recorder.
 
@@ -2603,9 +2620,18 @@ def record_verified_outcome(
     snap = _load_snapshot_fast(lakshmi_dir)
     eff_posture = posture if posture in ("on_clock", "off_clock") else _resolve_posture(snap, payload)
     now_iso = _now_iso()
+    is_clean_run = (int(exit_code) == 0) and (not force_taint)
 
     con = _connect_rw(db_path)
     try:
+        if receipt_digest and is_clean_run:
+            dup = con.execute(
+                "SELECT verdict FROM kernel_verifier_receipts WHERE receipt_digest=? AND agent_id=? AND pattern_hash=?",
+                (receipt_digest, agent_id, skel["pattern_hash"]),
+            ).fetchone()
+            if dup and str(dup["verdict"]) == "MATCH":
+                return {"accepted": False, "reason": "ERR_REPLAY_RECEIPT_DIGEST"}
+
         prow = con.execute(
             "SELECT alpha, beta, n_clean, d_sessions, non_promotable FROM patterns WHERE agent_id=? AND pattern_hash=?",
             (agent_id, skel["pattern_hash"]),
@@ -2613,7 +2639,7 @@ def record_verified_outcome(
         alpha = float(prow["alpha"]) if prow else 1.0
         beta = float(prow["beta"]) if prow else 2.0
         n_clean = int(prow["n_clean"]) if prow else 0
-        non_prom = bool(skel["non_promotable"]) or (bool(prow["non_promotable"]) if prow else False)
+        non_prom = bool(skel["non_promotable"]) or bool(force_non_promotable) or (bool(prow["non_promotable"]) if prow else False)
 
         prov_row = con.execute(
             "SELECT * FROM pattern_provenance WHERE agent_id=? AND pattern_hash=?",
@@ -2624,7 +2650,7 @@ def record_verified_outcome(
         recent_faults = int(prov_row["recent_faults"]) if prov_row else 0
         tainted = bool(prov_row["tainted"]) if prov_row else False
 
-        if int(exit_code) == 0:
+        if is_clean_run:
             alpha += 1.0
             n_clean += 1
             con.execute(
@@ -2659,8 +2685,10 @@ def record_verified_outcome(
                 tainted = True
             last_cat = "K1" if (eff_posture == "on_clock" and not tainted and recent_faults == 0) else "K4"
         else:
-            beta += 1.0
+            beta += float(beta_penalty)
             recent_faults += 1
+            if force_taint:
+                tainted = True
             d_sessions = int(
                 con.execute(
                     "SELECT COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=?",
@@ -2673,7 +2701,7 @@ def record_verified_outcome(
                     (agent_id, skel["pattern_hash"]),
                 ).fetchone()[0]
             )
-            last_cat = "K3" if n_clean > 0 else "K2"
+            last_cat = "K3" if (force_taint or n_clean > 0) else "K2"
 
         s_score = compute_surprise_score(
             alpha=alpha,
@@ -2684,7 +2712,8 @@ def record_verified_outcome(
         )
         req_n = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
         promoted = (
-            (not non_prom)
+            is_clean_run
+            and (not non_prom)
             and is_scope_promotable(str(skel["scope_root_class"]), bool(skel["mutates_disk"]))
             and eff_posture == "on_clock"
             and not tainted
@@ -2765,6 +2794,34 @@ def record_verified_outcome(
                 now_iso,
             ),
         )
+        if receipt_digest or kernel_receipt is not None:
+            krec = dict(kernel_receipt or {})
+            k_obs = str(krec.get("observer") or "unknown")
+            k_verdict = str(krec.get("verdict") or ("MATCH" if is_clean_run else "MISMATCH"))
+            k_scope_ok = 1 if (is_clean_run and bool(krec.get("scope_ok", True))) else 0
+            k_beta_delta = 0.0 if is_clean_run else float(beta_penalty)
+            k_viol = json.dumps(list(krec.get("violations") or []), ensure_ascii=False)
+            k_digest = receipt_digest or f"fault:{uuid.uuid4().hex}"
+            con.execute(
+                """
+                INSERT OR REPLACE INTO kernel_verifier_receipts (
+                    receipt_digest, agent_id, pattern_hash, checker_id, observer,
+                    verdict, scope_ok, beta_delta, violations_json, recorded_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    k_digest,
+                    agent_id,
+                    skel["pattern_hash"],
+                    checker_id,
+                    k_obs,
+                    k_verdict,
+                    k_scope_ok,
+                    k_beta_delta,
+                    k_viol,
+                    now_iso,
+                ),
+            )
         con.commit()
     finally:
         con.close()
@@ -2784,6 +2841,101 @@ def record_verified_outcome(
         "s_score": s_score,
         "promoted_green": promoted,
     }
+
+
+def record_mandala_verified_outcome(
+    *,
+    tool_name: str,
+    args: Mapping[str, Any],
+    payload: Mapping[str, Any] | None = None,
+    cmds: list[str] | None = None,
+    exit_code: int,
+    maker_id: str,
+    receipt: Mapping[str, Any],
+    workspace_root: str | Path | None = None,
+    declared_writes: list[str] | tuple[str, ...] | None = None,
+    declared_signature: Mapping[str, Any] | None = None,
+    egress_events: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...] | None = None,
+    egress_allowlist: list[str] | tuple[str, ...] | None = None,
+    posture: str | None = None,
+    lakshmi_dir: str | Path | None = None,
+    policy_version: str | None = None,
+    strict_incomplete_demote: bool = False,
+) -> dict[str, Any]:
+    """Opt-in MANDALA_OS kernel verifier bridge entry point for Maker != Checker."""
+    import sys as _sys
+
+    hooks_dir = str(Path(__file__).resolve().parent)
+    if hooks_dir not in _sys.path:
+        _sys.path.insert(0, hooks_dir)
+    import mandala_verifier_bridge as mvb  # noqa: E402
+
+    bridge_res = mvb.evaluate_mandala_effect_receipt(
+        receipt,
+        tool_name=tool_name,
+        args=args,
+        payload=payload,
+        cmds=cmds,
+        maker_id=maker_id,
+        workspace_root=workspace_root,
+        declared_writes=declared_writes,
+        declared_signature=declared_signature,
+        egress_events=egress_events,
+        egress_allowlist=egress_allowlist,
+        policy_version=policy_version,
+        strict_incomplete_demote=strict_incomplete_demote,
+    )
+
+    if not bridge_res.get("accepted"):
+        if bridge_res.get("demote"):
+            eff_exit = int(exit_code) if int(exit_code) != 0 else 1
+            ledger_res = record_verified_outcome(
+                tool_name=tool_name,
+                args=args,
+                payload=payload,
+                cmds=cmds,
+                exit_code=eff_exit,
+                maker_id=maker_id,
+                checker_id=str(bridge_res["checker_id"]),
+                posture=posture,
+                lakshmi_dir=lakshmi_dir,
+                policy_version=policy_version,
+                beta_penalty=float(bridge_res.get("beta_penalty", 5.0)),
+                force_taint=bool(bridge_res.get("force_taint", True)),
+                force_non_promotable=bool(bridge_res.get("force_non_promotable", False)),
+                receipt_digest=str(bridge_res.get("receipt_digest") or "") or None,
+                kernel_receipt=bridge_res,
+            )
+            out = dict(ledger_res)
+            out["accepted"] = False
+            out["reason"] = bridge_res.get("reason", "ERR_MANDALA_EFFECT_VIOLATION")
+            out["bridge"] = bridge_res
+            return out
+        return {
+            "accepted": False,
+            "reason": bridge_res.get("reason", "ERR_MANDALA_EFFECT_REJECTED"),
+            "pattern_hash": bridge_res.get("pattern_hash", ""),
+            "promoted_green": False,
+            "bridge": bridge_res,
+        }
+
+    ledger_res = record_verified_outcome(
+        tool_name=tool_name,
+        args=args,
+        payload=payload,
+        cmds=cmds,
+        exit_code=int(exit_code),
+        maker_id=maker_id,
+        checker_id=str(bridge_res["checker_id"]),
+        posture=posture,
+        lakshmi_dir=lakshmi_dir,
+        policy_version=policy_version,
+        receipt_digest=str(bridge_res.get("receipt_digest") or "") or None,
+        kernel_receipt=bridge_res,
+    )
+    out = dict(ledger_res)
+    out["bridge"] = bridge_res
+    return out
 
 
 # ---------------------------------------------------------------------------
