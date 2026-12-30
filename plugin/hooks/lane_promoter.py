@@ -168,6 +168,234 @@ def _is_env_assignment(tok: str) -> bool:
     return all(ch.isascii() and (ch.isalnum() or ch == "_") for ch in name[1:])
 
 
+def _strip_cmd_wrappers(raw_toks: list[str]) -> tuple[int, bool]:
+    """Iteratively unwrap leading env assignments and command wrappers.
+
+    Returns (idx, wrapper_non_promotable).
+    """
+    idx = 0
+    n = len(raw_toks)
+    wrapper_non_promotable = False
+    while idx < n:
+        tok = raw_toks[idx]
+        if _is_env_assignment(tok):
+            if "$(" in tok or "`" in tok:
+                wrapper_non_promotable = True
+            idx += 1
+            continue
+        base = os.path.basename(tok)
+        if base == "env":
+            idx += 1
+            while idx < n:
+                ft = raw_toks[idx]
+                if ft == "--":
+                    idx += 1
+                    break
+                if ft in ("-i", "-0", "--ignore-environment", "--null", "-v", "--debug"):
+                    idx += 1
+                elif ft.startswith(
+                    ("--unset=", "--chdir=", "--default-signal", "--ignore-signal", "--block-signal")
+                ):
+                    idx += 1
+                elif ft in ("-u", "-C", "-P", "--unset", "--chdir"):
+                    idx += 2 if idx + 1 < n else 1
+                elif len(ft) > 2 and ft[:2] in ("-u", "-C", "-P"):
+                    idx += 1
+                elif ft in ("-S", "--split-string"):
+                    wrapper_non_promotable = True
+                    idx += 2 if idx + 1 < n else 1
+                elif ft.startswith(("-S", "--split-string=")):
+                    wrapper_non_promotable = True
+                    idx += 1
+                elif ft.startswith("-") and ft != "-":
+                    wrapper_non_promotable = True
+                    idx += 1
+                else:
+                    break
+            continue
+        if base == "nice":
+            idx += 1
+            while idx < n:
+                ft = raw_toks[idx]
+                if ft == "--":
+                    idx += 1
+                    break
+                if ft in ("-n", "--adjustment"):
+                    idx += 2 if idx + 1 < n else 1
+                elif ft.startswith("--adjustment=") or (len(ft) > 2 and ft[:2] == "-n"):
+                    idx += 1
+                elif (
+                    len(ft) >= 2
+                    and ft[0] == "-"
+                    and (ft[1:].isdigit() or (ft[1] == "+" and len(ft) >= 3 and ft[2:].isdigit()))
+                ):
+                    idx += 1
+                else:
+                    break
+            continue
+        if base == "command":
+            p = idx + 1
+            is_query = False
+            while p < n:
+                ft = raw_toks[p]
+                if ft == "--":
+                    break
+                if ft in ("-v", "-V") or (
+                    ft.startswith("-") and not ft.startswith("--") and ("v" in ft[1:] or "V" in ft[1:])
+                ):
+                    is_query = True
+                    break
+                if ft.startswith("-"):
+                    p += 1
+                else:
+                    break
+            if is_query:
+                break
+            idx += 1
+            while idx < n:
+                ft = raw_toks[idx]
+                if ft == "--":
+                    idx += 1
+                    break
+                if ft == "-p":
+                    idx += 1
+                else:
+                    break
+            continue
+        if base == "nohup":
+            idx += 1
+            if idx < n and raw_toks[idx] == "--":
+                idx += 1
+            continue
+        if base == "timeout":
+            idx += 1
+            while idx < n:
+                ft = raw_toks[idx]
+                if ft == "--":
+                    idx += 1
+                    break
+                if ft in ("-v", "--verbose", "--foreground", "--preserve-status"):
+                    idx += 1
+                elif ft.startswith(("--kill-after=", "--signal=")):
+                    idx += 1
+                elif ft in ("-k", "-s", "--kill-after", "--signal"):
+                    idx += 2 if idx + 1 < n else 1
+                elif len(ft) > 2 and ft[:2] in ("-k", "-s"):
+                    idx += 1
+                else:
+                    break
+            if idx < n:
+                idx += 1  # positional duration token
+            continue
+        if base == "stdbuf":
+            idx += 1
+            while idx < n:
+                ft = raw_toks[idx]
+                if ft == "--":
+                    idx += 1
+                    break
+                if ft in ("-i", "-o", "-e"):
+                    idx += 2 if idx + 1 < n else 1
+                elif ft.startswith(("--input=", "--output=", "--error=")):
+                    idx += 1
+                elif len(ft) > 2 and ft[:2] in ("-i", "-o", "-e"):
+                    idx += 1
+                else:
+                    break
+            continue
+        if base == "time":
+            idx += 1
+            while idx < n:
+                ft = raw_toks[idx]
+                if ft == "--":
+                    idx += 1
+                    break
+                if ft in ("-p", "-v", "-q", "--portability", "--verbose", "--quiet"):
+                    idx += 1
+                elif ft.startswith(("--format=", "--output=")):
+                    idx += 1
+                elif ft in ("-f", "-o"):
+                    idx += 2 if idx + 1 < n else 1
+                elif len(ft) > 2 and ft[:2] in ("-f", "-o"):
+                    idx += 1
+                else:
+                    break
+            continue
+        if base == "ionice":
+            idx += 1
+            while idx < n:
+                ft = raw_toks[idx]
+                if ft == "--":
+                    idx += 1
+                    break
+                if ft in ("-t", "--ignore"):
+                    idx += 1
+                elif ft.startswith(("--class=", "--classdata=")):
+                    idx += 1
+                elif ft in ("-c", "-n"):
+                    idx += 2 if idx + 1 < n else 1
+                elif len(ft) > 2 and ft[:2] in ("-c", "-n"):
+                    idx += 1
+                else:
+                    break
+            continue
+        if base == "setsid":
+            idx += 1
+            while idx < n:
+                ft = raw_toks[idx]
+                if ft == "--":
+                    idx += 1
+                    break
+                if ft in ("-c", "-f", "-w", "--ctty", "--fork", "--wait"):
+                    idx += 1
+                else:
+                    break
+            continue
+        if base == "taskset":
+            idx += 1
+            saw_cpu_list = False
+            while idx < n:
+                ft = raw_toks[idx]
+                if ft == "--":
+                    idx += 1
+                    break
+                if ft in ("-p", "--pid"):
+                    idx += 1
+                elif ft == "--cpu-list":
+                    saw_cpu_list = True
+                    idx += 1
+                elif ft == "-c":
+                    saw_cpu_list = True
+                    idx += 2 if idx + 1 < n else 1
+                elif len(ft) > 2 and ft[:2] == "-c":
+                    saw_cpu_list = True
+                    idx += 1
+                else:
+                    break
+            if not saw_cpu_list and idx + 1 < n and not raw_toks[idx].startswith("-"):
+                idx += 1  # mask token
+            continue
+        if base == "exec":
+            wrapper_non_promotable = True
+            idx += 1
+            while idx < n:
+                ft = raw_toks[idx]
+                if ft == "--":
+                    idx += 1
+                    break
+                if ft in ("-c", "-l"):
+                    idx += 1
+                elif ft == "-a":
+                    idx += 2 if idx + 1 < n else 1
+                elif len(ft) > 2 and ft[:2] == "-a":
+                    idx += 1
+                else:
+                    break
+            continue
+        break
+    return idx, wrapper_non_promotable
+
+
 def _unfold_and_scan_shell(cmd: str) -> tuple[str, bool, bool, bool]:
     """Unfold backslash-newline continuations and scan outside quotes for script/chaining hazards.
 
@@ -856,12 +1084,7 @@ def _normalize_home_prefix(p: str) -> str:
 
 def _extract_all_paths_from_cmd(cmd: str) -> list[str]:
     raw_toks = _shlex_split_safe(cmd.strip())
-    idx = 0
-    while idx < len(raw_toks) and (
-        ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-"))
-        or raw_toks[idx] in ("env", "command", "nice")
-    ):
-        idx += 1
+    idx, _ = _strip_cmd_wrappers(raw_toks)
     out: list[str] = []
     arg_toks = raw_toks[idx + 1 :]
     for tok in arg_toks:
@@ -1093,19 +1316,16 @@ def canonical_skeleton(
         ):
             non_promotable = True
         raw_toks = _shlex_split_safe(first_line)
-        idx = 0
-        while idx < len(raw_toks) and (
-            _is_env_assignment(raw_toks[idx])
-            or raw_toks[idx] in ("env", "command", "nice")
-        ):
-            if _is_env_assignment(raw_toks[idx]) and ("$(" in raw_toks[idx] or "`" in raw_toks[idx]):
-                non_promotable = True
-            idx += 1
+        idx, wrap_np = _strip_cmd_wrappers(raw_toks)
+        if wrap_np:
+            non_promotable = True
         if idx < len(raw_toks):
             exec_basename = os.path.basename(raw_toks[idx])
             rest = raw_toks[idx + 1 :]
         else:
             rest = []
+        if not exec_basename or exec_basename.startswith("-"):
+            non_promotable = True
 
         subcmd = ""
         py_module = ""
@@ -1173,12 +1393,9 @@ def canonical_skeleton(
                 extra_unfolded, _, _, _ = _unfold_and_scan_shell(extra_cmd)
                 extra_first_line = extra_unfolded.split("\n", 1)[0]
                 e_toks = _shlex_split_safe(extra_first_line)
-                e_idx = 0
-                while e_idx < len(e_toks) and (
-                    _is_env_assignment(e_toks[e_idx])
-                    or e_toks[e_idx] in ("env", "command", "nice")
-                ):
-                    e_idx += 1
+                e_idx, e_wrap_np = _strip_cmd_wrappers(e_toks)
+                if e_wrap_np:
+                    non_promotable = True
                 e_base = os.path.basename(e_toks[e_idx]) if e_idx < len(e_toks) else ""
                 e_rest = e_toks[e_idx + 1 :] if e_idx < len(e_toks) else []
                 e_subcmd = ""
@@ -1510,7 +1727,22 @@ def classify_red_boundary(
         r"(?:-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----|(?<![A-Za-z0-9_])(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{24,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{18,}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16}|hf_[A-Za-z0-9]{20,}|xox[baprs]-[0-9A-Za-z-]{16,}))",
     )
 
-    _env_pfx = r"(?:(?:env\s+|[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^\s;&|]*)\s+)*)"
+    _env_pfx = (
+        r"(?:(?:"
+        r"(?:/[^\s;&|]+/)?env(?:\s+(?:-[uCPS](?:\s+\S+|\S+)|(?:--unset|--chdir|--default-signal|--ignore-signal|--block-signal)(?:=|\s+)\S+|-[i0v]|--[a-z-]+|--))*\s+"
+        r"|(?:/[^\s;&|]+/)?nice(?:\s+(?:-n(?:\s+\S+|\S+)|--adjustment(?:=|\s+)\S+|-[+]?\d+|--))*\s+"
+        r"|(?:/[^\s;&|]+/)?command(?:\s+(?:-p|--))*\s+"
+        r"|(?:/[^\s;&|]+/)?nohup(?:\s+--)?\s+"
+        r"|(?:/[^\s;&|]+/)?timeout(?:\s+(?:-[ks](?:\s+\S+|\S+)|--(?:kill-after|signal)(?:=|\s+)\S+|-v|--verbose|--foreground|--preserve-status|--))*\s+\S+\s+"
+        r"|(?:/[^\s;&|]+/)?stdbuf(?:\s+(?:-[ioe](?:\s+\S+|\S+)|--(?:input|output|error)=\S+|--))*\s+"
+        r"|(?:/[^\s;&|]+/)?time(?:\s+(?:-[fo](?:\s+\S+|\S+)|--(?:format|output)=\S+|-[pvq]|--(?:portability|verbose|quiet)|--))*\s+"
+        r"|(?:/[^\s;&|]+/)?ionice(?:\s+(?:-[cn](?:\s+\S+|\S+)|--(?:class|classdata)=\S+|-t|--ignore|--))*\s+"
+        r"|(?:/[^\s;&|]+/)?setsid(?:\s+(?:-[cfw]|--(?:ctty|fork|wait)|--))*\s+"
+        r"|(?:/[^\s;&|]+/)?taskset(?:\s+(?:-c(?:\s+\S+|\S+)|-p|--(?:pid|cpu-list)|--))*\s+(?:(?:0x)?[0-9a-fA-F]+\s+)?"
+        r"|(?:/[^\s;&|]+/)?exec(?:\s+(?:-a(?:\s+\S+|\S+)|-[cl]|--))*\s+"
+        r"|[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^\s;&|]*)\s+"
+        r")*)"
+    )
 
     # 3. Destructive FS/SQL/Infra
     destructive_re = _rx(

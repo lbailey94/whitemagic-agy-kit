@@ -349,7 +349,22 @@ def _has_unquoted_redirect(cmd: str) -> bool:
     return ">" in cleaned
 
 
-_ENV_PREFIX_RE = r"(?:(?:env\s+|[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^\s;&|]*)\s+)*)"
+_ENV_PREFIX_RE = (
+    r"(?:(?:"
+    r"(?:/[^\s;&|]+/)?env(?:\s+(?:-[uCPS](?:\s+\S+|\S+)|(?:--unset|--chdir|--default-signal|--ignore-signal|--block-signal)(?:=|\s+)\S+|-[i0v]|--[a-z-]+|--))*\s+"
+    r"|(?:/[^\s;&|]+/)?nice(?:\s+(?:-n(?:\s+\S+|\S+)|--adjustment(?:=|\s+)\S+|-[+]?\d+|--))*\s+"
+    r"|(?:/[^\s;&|]+/)?command(?:\s+(?:-p|--))*\s+"
+    r"|(?:/[^\s;&|]+/)?nohup(?:\s+--)?\s+"
+    r"|(?:/[^\s;&|]+/)?timeout(?:\s+(?:-[ks](?:\s+\S+|\S+)|--(?:kill-after|signal)(?:=|\s+)\S+|-v|--verbose|--foreground|--preserve-status|--))*\s+\S+\s+"
+    r"|(?:/[^\s;&|]+/)?stdbuf(?:\s+(?:-[ioe](?:\s+\S+|\S+)|--(?:input|output|error)=\S+|--))*\s+"
+    r"|(?:/[^\s;&|]+/)?time(?:\s+(?:-[fo](?:\s+\S+|\S+)|--(?:format|output)=\S+|-[pvq]|--(?:portability|verbose|quiet)|--))*\s+"
+    r"|(?:/[^\s;&|]+/)?ionice(?:\s+(?:-[cn](?:\s+\S+|\S+)|--(?:class|classdata)=\S+|-t|--ignore|--))*\s+"
+    r"|(?:/[^\s;&|]+/)?setsid(?:\s+(?:-[cfw]|--(?:ctty|fork|wait)|--))*\s+"
+    r"|(?:/[^\s;&|]+/)?taskset(?:\s+(?:-c(?:\s+\S+|\S+)|-p|--(?:pid|cpu-list)|--))*\s+(?:(?:0x)?[0-9a-fA-F]+\s+)?"
+    r"|(?:/[^\s;&|]+/)?exec(?:\s+(?:-a(?:\s+\S+|\S+)|-[cl]|--))*\s+"
+    r"|[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|[^\s;&|]*)\s+"
+    r")*)"
+)
 _V3_SHELL_MUTATE_VERB_RX = re.compile(
     r"(?:\b(?:sed|perl|ruby)\b[^\n]*(?:\s-[A-Za-z]*i[^\s]*|\s--in-place\b)|\b(?:tee|rm|unlink|shred|srm|wipe|mv|cp|install|chmod|chown|chgrp|ln|truncate|dd)\b|\b(?:shutil\.(?:copy(?:2|file|tree)?|move)|os\.(?:replace|rename))\b|(?:^|[;&|\n]\s*)"
     + _ENV_PREFIX_RE

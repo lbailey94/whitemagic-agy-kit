@@ -4867,14 +4867,22 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
         if any(tok in lower0 for tok in ("| sh", "| bash", "| zsh", "|sh", "|bash", "|zsh")):
             non_promotable = True
         raw_toks = _split_cmd(cmd0)
-        idx = 0
-        while idx < len(raw_toks) and ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-") or raw_toks[idx] in ("env", "command", "nice")):
-            idx += 1
+        try:
+            from lane_promoter import _strip_cmd_wrappers as _lp_strip_wrappers
+            idx, wrap_np = _lp_strip_wrappers(raw_toks)
+        except Exception:
+            idx, wrap_np = 0, False
+            while idx < len(raw_toks) and ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-") or raw_toks[idx] in ("env", "command", "nice")):
+                idx += 1
+        if wrap_np:
+            non_promotable = True
         if idx < len(raw_toks):
             exec_basename = os.path.basename(raw_toks[idx])
             rest = raw_toks[idx + 1 :]
         else:
             rest = []
+        if not exec_basename or exec_basename.startswith("-"):
+            non_promotable = True
 
         subcmd = ""
         flags = []
@@ -5002,9 +5010,13 @@ def _xp_canonical_skeleton(tool_name: str, args: dict, payload: dict, cmds: list
                 break
     if not target_path and cmds:
         c_toks = _split_cmd(str(cmds[0] or "").strip())
-        c_idx = 0
-        while c_idx < len(c_toks) and ("=" in c_toks[c_idx] and not c_toks[c_idx].startswith("-") or c_toks[c_idx] in ("env", "command", "nice")):
-            c_idx += 1
+        try:
+            from lane_promoter import _strip_cmd_wrappers as _lp_strip_wrappers
+            c_idx, _ = _lp_strip_wrappers(c_toks)
+        except Exception:
+            c_idx = 0
+            while c_idx < len(c_toks) and ("=" in c_toks[c_idx] and not c_toks[c_idx].startswith("-") or c_toks[c_idx] in ("env", "command", "nice")):
+                c_idx += 1
         for tok in c_toks[c_idx + 1 :]:
             cleaned = tok.strip("'\",;")
             if cleaned.startswith("/") and len(cleaned) > 2:
