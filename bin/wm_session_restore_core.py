@@ -699,7 +699,7 @@ def index_corpus(
         "title=COALESCE(excluded.title, sessions.title), "
         "track=COALESCE(excluded.track, sessions.track), "
         "started_at=COALESCE(excluded.started_at, sessions.started_at), "
-        "updated_at=MAX(COALESCE(sessions.updated_at,0), COALESCE(excluded.updated_at,0)), "
+        "updated_at=NULLIF(MAX(COALESCE(sessions.updated_at,0), COALESCE(excluded.updated_at,0)), 0), "
         "turn_count=MAX(COALESCE(sessions.turn_count,0), COALESCE(excluded.turn_count,0)), "
         "brain_dir=COALESCE(excluded.brain_dir, sessions.brain_dir), "
         "vault_bundle_path=COALESCE(excluded.vault_bundle_path, sessions.vault_bundle_path), "
