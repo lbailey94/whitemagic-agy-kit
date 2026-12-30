@@ -1351,6 +1351,110 @@ def _resolve_policy_version(
     return "v3" if norm in ("v3", "3", "3.0", "v3.0") else "v2.1"
 
 
+_READONLY_GUARD_TOOLS = frozenset(
+    {
+        "read_file",
+        "read_slices",
+        "mcp_whitemagic-agy-kit_fast_read_slices",
+        "Read",
+        "view_file",
+    }
+)
+_GUARD_FILE_RX = re.compile(
+    r"(?:\.git/hooks/|(?<![A-Za-z0-9_])(?:pre_tool_guard|lane_promoter|post_tool_sim|autonomy_v3)\.py|(?<![A-Za-z0-9_])wm-lane-promoter(?=$|[\s'\"`;|&/])|(?<![A-Za-z0-9_])hooks\.json|systemd/.*\.service|landlock|seccomp)",
+    re.IGNORECASE,
+)
+_SECRET_FILE_RX = re.compile(
+    r"(?:\.ssh/|id_ed25519|id_rsa|id_ecdsa|\.aws/credentials|\.gnupg/|/etc/shadow|/etc/sudoers)",
+    re.IGNORECASE,
+)
+_GH_WRITE_RX = re.compile(
+    r"\b(?:gh\s+(?:issue\s+(?:comment|create|close|reopen|edit|delete|transfer)|pr\s+(?:comment|create|merge|close|review|edit|ready)|release\s+(?:create|delete|upload|edit)|gist\s+create)|glab\s+(?:issue|mr)\s+(?:comment|note|create|merge|close))\b",
+    re.IGNORECASE,
+)
+_GH_API_WRITE_RX = re.compile(
+    r"\bgh\s+api\b[^\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method(?:=|\s+)(?:POST|PUT|PATCH|DELETE)|\s-[fF]\s|--(?:field|raw-field|input)(?:=|\s))",
+    re.IGNORECASE,
+)
+_TAMPER_CONTENT_RX = re.compile(
+    r"(?:WM_HUGINN_KEKKAI_OFF|WM_TRICAMERAL_AMBIENT_OFF|WM_SECRET_PREFLIGHT_OFF|WM_LANE_PROMOTER=0|NOPASSWD|\bchmod\s+777\b|\blandlock\b[^\n]*\b(?:disable|bypass)\b|\bseccomp\b[^\n]*\b(?:disable|bypass)\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_security_paths(
+    tool_name: str,
+    args: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    cmds: list[str] | None = None,
+) -> list[str]:
+    """Like _extract_target_paths, plus files/slices/requests for read_slices without altering canonical_skeleton."""
+    paths = _extract_target_paths(tool_name, args, payload, cmds=cmds)
+    for list_key in ("files", "slices", "requests"):
+        items = args.get(list_key)
+        if isinstance(items, str):
+            try:
+                items = json.loads(items)
+            except Exception:
+                items = []
+        if isinstance(items, list):
+            for it in items[:32]:
+                if isinstance(it, dict):
+                    for k in ("path", "Path", "file_path", "TargetFile", "target_file"):
+                        if it.get(k):
+                            paths.append(str(it[k]))
+                elif isinstance(it, str) and it.strip():
+                    paths.append(it.strip())
+    return paths
+
+
+def _is_pure_readonly_guard_cmd(cmd: str) -> bool:
+    v3_mod = _load_autonomy_v3()
+    if _TAMPER_CONTENT_RX.search(cmd):
+        return False
+    return bool(v3_mod.is_pure_readonly_shell_cmd(cmd))
+
+
+def _is_safe_wm_promoter_cli_cmd(cmd: str) -> bool:
+    v3_mod = _load_autonomy_v3()
+    if _TAMPER_CONTENT_RX.search(cmd):
+        return False
+    return bool(v3_mod.is_safe_wm_promoter_cli_cmd(cmd))
+
+
+def has_gh_write_command(cmd: str) -> bool:
+    return bool(cmd and (_GH_WRITE_RX.search(cmd) or _GH_API_WRITE_RX.search(cmd)))
+
+
+def classify_non_promotable_amber_reason(
+    tool_name: str,
+    args: Mapping[str, Any],
+    payload: Mapping[str, Any],
+    cmds: list[str],
+    *,
+    policy_version: str | None = None,
+) -> str:
+    """Return non-promotable AMBER override reason ('amber:guard_file_readonly' / 'amber:outbound_gh_write') or ''."""
+    p_ver = _resolve_policy_version(policy_version, payload)
+    paths = _extract_security_paths(tool_name, args, payload, cmds=cmds)
+
+    # 1. Read-only guard/hook reads -> unified non-promotable AMBER in BOTH v2.1 and v3
+    if tool_name in _READONLY_GUARD_TOOLS and not cmds:
+        if any(_GUARD_FILE_RX.search(p) for p in paths):
+            return "amber:guard_file_readonly"
+    if cmds:
+        touches_guard = any(_GUARD_FILE_RX.search(c) for c in cmds) or any(_GUARD_FILE_RX.search(p) for p in paths)
+        if touches_guard and all(_is_pure_readonly_guard_cmd(c) for c in cmds):
+            return "amber:guard_file_readonly"
+
+    # 2. External gh writes in v2.1 ONLY when OUTBOUND_COMMS is explicitly unset/empty
+    if p_ver != "v3" and cmds and any(has_gh_write_command(c) for c in cmds):
+        if not os.environ.get("OUTBOUND_COMMS", "").strip():
+            return "amber:outbound_gh_write"
+
+    return ""
+
+
 def classify_red_boundary(
     tool_name: str,
     args: Mapping[str, Any],
@@ -1366,24 +1470,17 @@ def classify_red_boundary(
     reasons: list[str] = []
     op_key = f"{tool_name}:{skel.get('exec_basename') or skel.get('flag_shape') or 'call'}"
 
-    paths = _extract_target_paths(tool_name, args, payload, cmds=cmds)
+    paths = _extract_security_paths(tool_name, args, payload, cmds=cmds)
+    is_readonly_file_tool = (tool_name in _READONLY_GUARD_TOOLS) and (not cmds)
     content_snippets = [
         str(args.get(k) or "")[:1000]
         for k in ("Content", "content", "Replacement", "ReplacementContent", "new_string")
         if args.get(k)
     ]
 
-    # 1. Guard / Hook / Systemd / Confinement tampering (paths or snippets or cmds)
-    tamper_re = _rx(
-        "tamper_path",
-        r"(?:\.ssh/|id_ed25519|id_rsa|id_ecdsa|\.aws/credentials|/etc/shadow|/etc/sudoers|(?<![A-Za-z0-9_])(?:pre_tool_guard|lane_promoter|post_tool_sim)\.py|hooks\.json|systemd/.*\.service|landlock|seccomp)",
-        re.IGNORECASE,
-    )
-    tamper_content_re = _rx(
-        "tamper_content",
-        r"(?:WM_HUGINN_KEKKAI_OFF|WM_TRICAMERAL_AMBIENT_OFF|WM_SECRET_PREFLIGHT_OFF|WM_LANE_PROMOTER=0|NOPASSWD|\bchmod\s+777\b|\blandlock\b[^\n]*\b(?:disable|bypass)\b|\bseccomp\b[^\n]*\b(?:disable|bypass)\b)",
-        re.IGNORECASE,
-    )
+    # 1. Secret paths (always RED even on read) vs Guard/Hook/Systemd/Confinement paths
+    # (pure read-only reads -> unified non-promotable AMBER; writes/mutating cmds -> strictly RED).
+    tamper_content_re = _TAMPER_CONTENT_RX
     env_re = _rx("env_file", r"^\.env(?:\.([A-Za-z0-9_.-]+))?$", re.IGNORECASE)
 
     for p in paths:
@@ -1392,11 +1489,13 @@ def classify_red_boundary(
         if m_env and (m_env.group(1) or "").lower() not in SAFE_ENV_SUFFIXES:
             reasons.append("red:secret_env_file")
             op_key = f"fs:secret:{base}"
-        if tamper_re.search(p):
-            if any(s in p.lower() for s in (".ssh", "id_ed25519", "id_rsa", "id_ecdsa", ".aws/credentials", "/etc/shadow", "/etc/sudoers")):
-                reasons.append("red:secret_path")
-                op_key = f"fs:secret:{base}"
-            else:
+        if _SECRET_FILE_RX.search(p):
+            reasons.append("red:secret_path")
+            op_key = f"fs:secret:{base}"
+        elif _GUARD_FILE_RX.search(p):
+            if not is_readonly_file_tool and not (
+                cmds and all(_is_pure_readonly_guard_cmd(c) or _is_safe_wm_promoter_cli_cmd(c) for c in cmds)
+            ):
                 reasons.append("red:guard_tamper_path")
                 op_key = f"guard:tamper:{base}"
 
@@ -1473,7 +1572,8 @@ def classify_red_boundary(
 
     red_lane_hold = os.environ.get("RED_LANE", "").strip().upper() == "HOLD"
     no_push_lock = os.environ.get("NO_PUSH", "").strip() == "1"
-    outbound_hold = os.environ.get("OUTBOUND_COMMS", "").strip().upper() == "HOLD"
+    outbound_env = os.environ.get("OUTBOUND_COMMS", "").strip()
+    outbound_hold = outbound_env.upper() == "HOLD" or bool(outbound_env)
     allow_hosts = _allowed_egress_hosts()
 
     cmd_env_re = _rx("cmd_env_file", r"(?:^|[\s/'\"=])\.env(?:\.([A-Za-z0-9_.-]+))?(?=$|[\s'\"`;|&])", re.IGNORECASE)
@@ -1510,7 +1610,10 @@ def classify_red_boundary(
         if destructive_re.search(cmd):
             reasons.append("red:destructive_cmd")
             op_key = "cmd:destructive"
-        if tamper_re.search(cmd) or tamper_content_re.search(cmd):
+        if _SECRET_FILE_RX.search(cmd) or tamper_content_re.search(cmd):
+            reasons.append("red:guard_or_secret_cmd")
+            op_key = "cmd:tamper_or_secret"
+        elif _GUARD_FILE_RX.search(cmd) and not _is_pure_readonly_guard_cmd(cmd) and not _is_safe_wm_promoter_cli_cmd(cmd):
             reasons.append("red:guard_or_secret_cmd")
             op_key = "cmd:tamper_or_secret"
         if secret_re.search(cmd):
@@ -1519,8 +1622,16 @@ def classify_red_boundary(
         if fin_comms_re.search(cmd):
             reasons.append("red:financial_or_comms")
             op_key = "x402:pay" if "x402" in cmd.lower() or "pay" in cmd.lower() else "comms:external"
+        if has_gh_write_command(cmd) and (p_ver == "v3" or outbound_hold):
+            reasons.append("red:outbound_gh_mutation")
+            op_key = "comms:gh_mutation"
         if prod_deploy_re.search(cmd):
-            if v3_mod is not None and v3_mod.is_v3_reversible_deploy(payload, args):
+            if (
+                v3_mod is not None
+                and not v3_mod.is_unconditional_red_infra(cmd)
+                and v3_mod._V3_REVERSIBLE_DEPLOY_RX.search(cmd)
+                and v3_mod.is_v3_reversible_deploy(payload, args)
+            ):
                 pass
             else:
                 reasons.append("red:prod_deploy")
@@ -2208,7 +2319,10 @@ def evaluate_tool_call(
     tainted = bool(prov.get("tainted", False))
     recent_faults = int(prov.get("recent_faults") or 0)
 
-    non_promotable = bool(skel["non_promotable"] or db_nprom)
+    np_amber_reason = classify_non_promotable_amber_reason(
+        tool_name, args, payload, cmds, policy_version=p_ver
+    )
+    non_promotable = bool(skel["non_promotable"] or db_nprom or np_amber_reason)
     eff_clean = on_clock_n if posture == "on_clock" else n_clean
     eff_sessions = on_clock_d if posture == "on_clock" else d_sessions
 
@@ -2260,6 +2374,8 @@ def evaluate_tool_call(
             amber_reasons.append("lakshmi_regime:critical")
         if db_nprom and "non_promotable_sink" not in amber_reasons:
             amber_reasons.append("non_promotable_sink")
+        if np_amber_reason and np_amber_reason not in amber_reasons:
+            amber_reasons.append(np_amber_reason)
 
         if not amber_reasons:
             return {
@@ -2349,6 +2465,8 @@ def evaluate_tool_call(
             amber_reasons.append(f"scope_not_writable:{skel['scope_root_class']}")
     if non_promotable:
         amber_reasons.append("non_promotable_sink")
+    if np_amber_reason and np_amber_reason not in amber_reasons:
+        amber_reasons.append(np_amber_reason)
     if posture == "on_clock" and tainted:
         amber_reasons.append("taint_wall:off_clock_provenance")
     if eff_clean < req_clean:
@@ -2629,7 +2747,9 @@ def record_verified_outcome(
     )
     if is_red:
         return {"accepted": False, "reason": "ERR_RED_PATTERN_NON_PROMOTABLE", "red_reasons": red_reasons}
-    if skel["non_promotable"]:
+    if skel["non_promotable"] or classify_non_promotable_amber_reason(
+        tool_name, args, payload, cmds, policy_version=p_ver
+    ):
         return {"accepted": False, "reason": "ERR_NON_PROMOTABLE_SINK"}
 
     agent_id = str(payload.get("agentId") or os.environ.get("WM_AGENT_ID") or "hydrogen-builder")

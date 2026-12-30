@@ -396,6 +396,7 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
             _invalidate_cache,
             _now_iso,
             canonical_skeleton,
+            classify_non_promotable_amber_reason,
             compute_surprise_score,
             default_lakshmi_dir,
             ensure_ledger_schema,
@@ -409,6 +410,7 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
 
         cmds = extract_commands(args)
         skel = canonical_skeleton(tool_name, args, payload, cmds)
+        np_amber_reason = classify_non_promotable_amber_reason(tool_name, args, payload, cmds)
         agent_id = str(payload.get("agentId") or os.environ.get("WM_AGENT_ID") or "hydrogen-builder")
         session_id = str(
             payload.get("conversationId")
@@ -418,7 +420,12 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
             or os.environ.get("WM_SESSION_ID")
             or ""
         ).strip()[:32]
-        posture = str(payload.get("posture") or os.environ.get("WM_POSTURE") or "off_clock")
+        posture = str(
+            payload.get("posture")
+            or os.environ.get("WM_POSTURE")
+            or os.environ.get("WM_LAKSHMI_POSTURE")
+            or "off_clock"
+        )
         if posture not in ("on_clock", "off_clock"):
             posture = "off_clock"
         db_path = ensure_ledger_schema()
@@ -433,10 +440,29 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
             ).fetchone()
             alpha = float(prow["alpha"]) if prow else 1.0
             beta = float(prow["beta"]) if prow else 2.0
-            n_clean = int(prow["n_clean"]) if prow else 0
+            prev_n_clean = int(prow["n_clean"]) if prow else 0
+            n_clean = prev_n_clean
             d_sessions = int(prow["d_sessions"]) if prow else 0
-            non_prom = bool(skel["non_promotable"]) or (bool(prow["non_promotable"]) if prow else False)
+            non_prom = (
+                bool(skel["non_promotable"])
+                or bool(np_amber_reason)
+                or (bool(prow["non_promotable"]) if prow else False)
+            )
             prev_promoted_at = prow["promoted_at"] if prow else None
+
+            prov_row = con.execute(
+                "SELECT on_clock_n_clean, on_clock_d_sessions, off_clock_n_clean, tainted, quarantined_epoch, recent_faults, last_catuskoti "
+                "FROM pattern_provenance WHERE agent_id=? AND pattern_hash=?",
+                (agent_id, skel["pattern_hash"]),
+            ).fetchone()
+            on_clean = int(prov_row["on_clock_n_clean"]) if prov_row else 0
+            on_sessions = int(prov_row["on_clock_d_sessions"]) if prov_row else 0
+            off_clean = int(prov_row["off_clock_n_clean"]) if prov_row else 0
+            tainted = bool(prov_row["tainted"]) if prov_row else False
+            quarantined_epoch = int(prov_row["quarantined_epoch"]) if prov_row else 0
+            recent_faults = int(prov_row["recent_faults"]) if prov_row else 0
+
+            req_n = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
 
             if not err:
                 alpha += 1.0
@@ -457,6 +483,12 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
                             (agent_id, skel["pattern_hash"]),
                         ).fetchone()[0]
                     )
+                    on_sessions = int(
+                        con.execute(
+                            "SELECT COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=? AND posture='on_clock'",
+                            (agent_id, skel["pattern_hash"]),
+                        ).fetchone()[0]
+                    )
                 else:
                     con.execute(
                         "INSERT OR IGNORE INTO pattern_session_days (agent_id, pattern_hash, session_date) VALUES (?,?,?)",
@@ -471,9 +503,29 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
                             ).fetchone()[0]
                         ),
                     )
+                    if posture == "on_clock":
+                        on_sessions = max(on_sessions, 1)
+                if posture == "on_clock":
+                    on_clean += 1
+                    recent_faults = 0
+                    if on_clean >= req_n and on_sessions >= MIN_DISTINCT_SESSIONS:
+                        tainted = False
+                else:
+                    off_clean += 1
+                    tainted = True
+                last_cat = "K1" if (posture == "on_clock" and not tainted and recent_faults == 0) else "K4"
             else:
                 beta += 5.0
                 n_clean = 0
+                recent_faults += 1
+                if session_id:
+                    on_sessions = int(
+                        con.execute(
+                            "SELECT COUNT(DISTINCT session_id) FROM pattern_sessions WHERE agent_id=? AND pattern_hash=? AND posture='on_clock'",
+                            (agent_id, skel["pattern_hash"]),
+                        ).fetchone()[0]
+                    )
+                last_cat = "K3" if prev_n_clean > 0 else "K2"
                 err_up = str(err).upper()
                 if any(tok in err_up for tok in ("KEKKAI", "SECRET", "DATA-LOSS", "DATA_LOSS", "VETO")):
                     non_prom = True
@@ -490,7 +542,6 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
                 ),
                 4,
             )
-            req_n = MUTATING_CLEAN_THRESHOLD if skel["mutates_disk"] else READ_CLEAN_THRESHOLD
             promoted = (
                 (not non_prom)
                 and is_scope_promotable(str(skel["scope_root_class"]), bool(skel["mutates_disk"]))
@@ -540,6 +591,35 @@ def _update_xp_pattern_ledger(payload: dict, tool_name: str, args: dict, err) ->
                     last_lane,
                     s_score,
                     promoted_at,
+                    now_iso,
+                ),
+            )
+            con.execute(
+                """
+                INSERT INTO pattern_provenance (
+                    agent_id, pattern_hash, on_clock_n_clean, on_clock_d_sessions, off_clock_n_clean,
+                    tainted, quarantined_epoch, recent_faults, last_catuskoti, updated_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(agent_id, pattern_hash) DO UPDATE SET
+                    on_clock_n_clean=excluded.on_clock_n_clean,
+                    on_clock_d_sessions=excluded.on_clock_d_sessions,
+                    off_clock_n_clean=excluded.off_clock_n_clean,
+                    tainted=excluded.tainted,
+                    quarantined_epoch=excluded.quarantined_epoch,
+                    recent_faults=excluded.recent_faults,
+                    last_catuskoti=excluded.last_catuskoti,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    agent_id,
+                    skel["pattern_hash"],
+                    on_clean,
+                    on_sessions,
+                    off_clean,
+                    int(tainted),
+                    quarantined_epoch,
+                    recent_faults,
+                    last_cat,
                     now_iso,
                 ),
             )
