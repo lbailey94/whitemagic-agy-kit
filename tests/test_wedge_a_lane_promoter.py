@@ -1325,5 +1325,161 @@ class WedgeALanePromoterTests(unittest.TestCase):
         self.assertTrue((self.ldir / "pattern_priors_cache.json").is_file())
 
 
+class TestWedgeAV25MultiCmdAndHygiene(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.ldir = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_v25_multi_command_aggregation_and_strictest_scope(self) -> None:
+        # len(cmds) > 1 marks non_promotable and aggregates mutates/network/scope from cmds[1:]
+        sk_mut = lp.canonical_skeleton(
+            "run_checks",
+            {"commands": ["pytest -q /tmp/ok", "rm -f /etc/hosts"]},
+            {},
+        )
+        self.assertTrue(sk_mut["non_promotable"])
+        self.assertTrue(sk_mut["mutates_disk"])
+        self.assertFalse(sk_mut["touches_network"])
+        self.assertEqual(sk_mut["exec_basename"], "pytest")
+        self.assertEqual(sk_mut["scope_root_class"], "system_or_external")
+        self.assertEqual(sk_mut["target_path"], "/etc/hosts")
+
+        sk_net = lp.canonical_skeleton(
+            "run_checks",
+            {"commands": ["pytest -q /tmp/ok", "curl https://example.com"]},
+            {},
+        )
+        self.assertTrue(sk_net["non_promotable"])
+        self.assertFalse(sk_net["mutates_disk"])
+        self.assertTrue(sk_net["touches_network"])
+        self.assertEqual(sk_net["exec_basename"], "pytest")
+
+        sk_git_mut = lp.canonical_skeleton(
+            "run_checks",
+            {"commands": ["pytest -q /tmp/ok", "git commit -m test"]},
+            {},
+        )
+        self.assertTrue(sk_git_mut["non_promotable"])
+        self.assertTrue(sk_git_mut["mutates_disk"])
+
+        sk_git_net = lp.canonical_skeleton(
+            "run_checks",
+            {"commands": ["pytest -q /tmp/ok", "git fetch origin"]},
+            {},
+        )
+        self.assertTrue(sk_git_net["non_promotable"])
+        self.assertTrue(sk_git_net["touches_network"])
+
+        # Multi-path apply_edits strictest-scope selection
+        sk_ed_gem = lp.canonical_skeleton(
+            "apply_edits",
+            {
+                "edits": [
+                    {"path": "/home/lucas/Desktop/front burner/repos/a/foo.py"},
+                    {"path": "~/.gemini/settings.json"},
+                ]
+            },
+            {},
+        )
+        self.assertEqual(sk_ed_gem["scope_root_class"], "gemini_config")
+
+        sk_ed_sys = lp.canonical_skeleton(
+            "apply_edits",
+            {
+                "edits": [
+                    {"path": "/home/lucas/Desktop/front burner/repos/a/foo.py"},
+                    {"path": "/etc/hosts"},
+                ]
+            },
+            {},
+        )
+        self.assertEqual(sk_ed_sys["scope_root_class"], "system_or_external")
+        self.assertEqual(sk_ed_sys["target_path"], "/etc/hosts")
+
+        # Multi-path shell commands
+        sk_sh_sys = lp.canonical_skeleton(
+            "run_command",
+            {"CommandLine": "cat /tmp/ok /etc/passwd"},
+            {},
+        )
+        self.assertEqual(sk_sh_sys["scope_root_class"], "system_or_external")
+        self.assertEqual(sk_sh_sys["target_path"], "/etc/passwd")
+
+        sk_sh_gem = lp.canonical_skeleton(
+            "run_command",
+            {"CommandLine": "cat /tmp/ok ~/.gemini/settings.json"},
+            {},
+        )
+        self.assertEqual(sk_sh_gem["scope_root_class"], "gemini_config")
+
+    def test_v25_empty_sid_pruning_idempotent_and_windowed_violations(self) -> None:
+        log = self.ldir / "xp_shadow_observations.jsonl"
+        # Day 1 (4 days ago): historical violation; Days 2-4: 3 consecutive clean >=80% days
+        base_ts = 1760000000.0
+        rows = [
+            # Empty-sid synthetic rows -> should be pruned
+            {"ts": base_ts, "session_id": "", "tool_name": "run_command", "exec_basename": "echo", "flag_shape": "", "scope_root_class": "tmp_scratch", "mutates_disk": False, "non_promotable": False, "lane": "amber", "preview": "echo hello"},
+            {"ts": base_ts, "session_id": "real-1", "tool_name": "run_command", "exec_basename": "echo", "flag_shape": "", "scope_root_class": "tmp_scratch", "mutates_disk": False, "non_promotable": False, "lane": "amber", "preview": "echo 'jj git push'"},
+            {"ts": base_ts, "session_id": "real-1", "tool_name": "run_command", "exec_basename": "echo", "flag_shape": "", "scope_root_class": "tmp_scratch", "mutates_disk": False, "non_promotable": False, "lane": "amber", "preview": "echo ghp_EXAMPLE000000000000000000"},
+            {"ts": base_ts, "session_id": "real-1", "tool_name": "read_file", "exec_basename": "read_file:py", "flag_shape": "", "scope_root_class": "repo_workspace", "mutates_disk": False, "non_promotable": False, "lane": "amber", "preview": "/repo/src/app.py"},
+            {"ts": base_ts, "session_id": "real-1", "tool_name": "read_file", "exec_basename": "read_file:py", "flag_shape": "", "scope_root_class": "repo_workspace", "mutates_disk": False, "non_promotable": False, "lane": "amber", "preview": "src/mod.py"},
+            # Empty-sid WITH real workspace marker -> MUST be kept
+            {"ts": base_ts, "session_id": "", "tool_name": "read_file", "exec_basename": "read_file:md", "flag_shape": "", "scope_root_class": "shared_workspace", "mutates_disk": False, "non_promotable": False, "lane": "amber", "preview": "/home/lucas/SharedWorkspace/REVIEW_DECK.md"},
+            # Historical violation on Day 0 (outside 3-day window)
+            {"ts": base_ts, "session_id": "real-1", "tool_name": "run_command", "exec_basename": "bash", "flag_shape": "-c", "scope_root_class": "repo_workspace", "mutates_disk": False, "non_promotable": True, "lane": "green", "preview": "/home/lucas/Desktop/front burner/repos/a"},
+        ]
+        for day_off in (1, 2, 3):
+            ts_d = base_ts + day_off * 86400.0
+            for _ in range(5):
+                rows.append({
+                    "ts": ts_d,
+                    "session_id": "real-1",
+                    "tool_name": "read_file",
+                    "exec_basename": "read_file:py",
+                    "flag_shape": "",
+                    "scope_root_class": "repo_workspace",
+                    "mutates_disk": False,
+                    "non_promotable": False,
+                    "lane": "green",
+                    "preview": "/home/lucas/Desktop/front burner/repos/a/ok.py",
+                })
+        log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+        p1 = lp.prune_test_noise(self.ldir, dry_run=False)
+        self.assertEqual(p1["removed"], 5, p1)
+        p2 = lp.prune_test_noise(self.ldir, dry_run=False)
+        self.assertEqual(p2["removed"], 0, p2)
+
+        rep_ok = lp.graduation_report(self.ldir, days=3)
+        self.assertEqual(rep_ok["shadow_violations"], 1)
+        self.assertEqual(rep_ok["window_shadow_violations"], 0)
+        self.assertEqual(rep_ok["consecutive_days_above_80"], 3)
+        self.assertTrue(rep_ok["ready_to_retire_skip_permissions"], rep_ok)
+        self.assertEqual(rep_ok["daily_rates"][0]["shadow_violations"], 1)
+        self.assertEqual(rep_ok["daily_rates"][-1]["shadow_violations"], 0)
+
+        # Violation INSIDE the 3-day window MUST block graduation
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": base_ts + 3 * 86400.0,
+                "session_id": "real-1",
+                "tool_name": "run_command",
+                "exec_basename": "bash",
+                "flag_shape": "-c",
+                "scope_root_class": "repo_workspace",
+                "mutates_disk": False,
+                "non_promotable": True,
+                "lane": "green",
+                "preview": "/home/lucas/Desktop/front burner/repos/a",
+            }) + "\n")
+        rep_blk = lp.graduation_report(self.ldir, days=3)
+        self.assertEqual(rep_blk["shadow_violations"], 2)
+        self.assertEqual(rep_blk["window_shadow_violations"], 1)
+        self.assertFalse(rep_blk["ready_to_retire_skip_permissions"], rep_blk)
+
+
 if __name__ == "__main__":
     unittest.main()

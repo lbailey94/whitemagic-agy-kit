@@ -130,14 +130,23 @@ class Gap4And5Tests(unittest.TestCase):
             self.assertTrue(set(out3.keys()) <= VALID_AGY_PRETOOL_KEYS, out3)
             self.assertIn("ESCALATE 138k", out3.get("reason", ""))
 
-            # Non-Neon model at 150k stays quiet
+            # Non-Neon model below 115k stays quiet; at 150k emits rollover nudge (not Neon Burst Guard)
             cid_hyd = "hydrogen-conv-123456"
-            _write_vitals(root, cid_hyd, "gemini-4-hydrogen-high", 150_000, regime="nominal")
-            out_hyd = _run_guard(
+            _write_vitals(root, cid_hyd, "gemini-4-hydrogen-high", 100_000, regime="nominal")
+            out_hyd_low = _run_guard(
                 {"conversationId": cid_hyd, "stepIdx": 2, "toolCall": {"name": "some_tool", "args": {}}},
                 env,
             )
-            self.assertEqual(out_hyd, {"decision": "allow"})
+            self.assertEqual(out_hyd_low, {"decision": "allow"})
+
+            _write_vitals(root, cid_hyd, "gemini-4-hydrogen-high", 150_000, regime="nominal")
+            out_hyd = _run_guard(
+                {"conversationId": cid_hyd, "stepIdx": 3, "toolCall": {"name": "some_tool", "args": {}}},
+                env,
+            )
+            self.assertEqual(out_hyd.get("decision"), "allow")
+            self.assertIn("[Lakshmi Rollover Nudge | conserving 150k]", out_hyd.get("reason", ""))
+            self.assertNotIn("Lakshmi Neon Burst Guard", out_hyd.get("reason", ""))
 
     def test_gap4_codex_host_uses_hook_specific_additional_context(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gap4-codex-") as tmp:

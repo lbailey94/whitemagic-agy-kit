@@ -1895,8 +1895,8 @@ fn is_scope_promotable_rs(scope_root_class: &str, mutates_disk: bool) -> bool {
     safe_read && (!mutates_disk || safe_write)
 }
 
-fn extract_leading_abs_path_from_cmd_rs(cmd0: &str) -> String {
-    let raw_toks = shlex_split_safe_rs(cmd0.trim());
+fn extract_all_paths_from_cmd_rs(cmd: &str) -> Vec<String> {
+    let raw_toks = shlex_split_safe_rs(cmd.trim());
     let mut idx = 0usize;
     while idx < raw_toks.len()
         && ((raw_toks[idx].contains('=') && !raw_toks[idx].starts_with('-'))
@@ -1904,23 +1904,22 @@ fn extract_leading_abs_path_from_cmd_rs(cmd0: &str) -> String {
     {
         idx += 1;
     }
+    let mut out: Vec<String> = Vec::new();
     if idx < raw_toks.len() {
         let arg_toks = &raw_toks[idx + 1..];
         for tok in arg_toks {
             let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'));
-            let low = cleaned.to_ascii_lowercase();
-            if !cleaned.is_empty() && SENSITIVE_PATH_FRAGMENTS.iter().any(|frag| low.contains(frag)) {
-                return cleaned.to_string();
+            if cleaned.is_empty() {
+                continue;
             }
-        }
-        for tok in arg_toks {
-            let cleaned = tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'));
-            if (cleaned.starts_with('/') && cleaned.len() > 2)
+            let low = cleaned.to_ascii_lowercase();
+            if SENSITIVE_PATH_FRAGMENTS.iter().any(|frag| low.contains(frag))
+                || (cleaned.starts_with('/') && cleaned.len() > 2)
                 || cleaned.starts_with("~/")
                 || cleaned.starts_with("$HOME/")
                 || cleaned.starts_with("${HOME}/")
             {
-                return cleaned.to_string();
+                out.push(cleaned.to_string());
             }
         }
         let head = raw_toks[idx].trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';'));
@@ -1933,10 +1932,49 @@ fn extract_leading_abs_path_from_cmd_rs(cmd0: &str) -> String {
             || head.starts_with("$HOME/")
             || head.starts_with("${HOME}/")
         {
-            return head.to_string();
+            out.push(head.to_string());
         }
     }
-    String::new()
+    out
+}
+
+fn scope_risk_rank_rs(scope: &str) -> u8 {
+    match scope {
+        "system_or_external" => 0,
+        "gemini_config" => 1,
+        "workspace_or_other" => 2,
+        "lakshmi_state" | "whitemagic_state" => 3,
+        "mcp_tool" | "control_plane" => 4,
+        "repo_workspace" | "shared_workspace" | "shared_drafts" | "shared_board"
+        | "agy_scratch" | "tmp_scratch" => 5,
+        _ => 2,
+    }
+}
+
+fn strictest_scope_root_rs(paths: &[String], cwd: &str, tool_name: &str) -> (&'static str, String) {
+    if paths.is_empty() {
+        return (classify_scope_root_rs(cwd, cwd, tool_name), cwd.to_string());
+    }
+    let mut best_scope: &'static str = "workspace_or_other";
+    let mut best_path = String::new();
+    let mut best_rank: u8 = u8::MAX;
+    for raw_p in paths {
+        let resolved = if !raw_p.is_empty() && !cwd.is_empty() && !raw_p.starts_with('/') {
+            posix_normpath(&format!("{}/{}", cwd.trim_end_matches('/'), raw_p))
+        } else if raw_p.is_empty() {
+            cwd.to_string()
+        } else {
+            raw_p.clone()
+        };
+        let sc = classify_scope_root_rs(&resolved, cwd, tool_name);
+        let rank = scope_risk_rank_rs(sc);
+        if rank < best_rank {
+            best_rank = rank;
+            best_scope = sc;
+            best_path = resolved;
+        }
+    }
+    (best_scope, best_path)
 }
 
 fn classify_scope_root_rs(target_path: &str, cwd: &str, tool_name: &str) -> &'static str {
@@ -1993,15 +2031,16 @@ fn classify_scope_root_rs(target_path: &str, cwd: &str, tool_name: &str) -> &'st
     "workspace_or_other"
 }
 
-fn extract_target_path_rs(
+fn extract_target_paths_rs(
     args: &HashMap<String, String>,
     payload: &HashMap<String, String>,
     cmds: &[String],
-) -> String {
+) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
     for k in ["Path", "path", "TargetFile", "file_path", "target_file", "DirectoryPath"] {
         if let Some(v) = args.get(k) {
             if !v.is_empty() {
-                return v.clone();
+                paths.push(v.clone());
             }
         }
     }
@@ -2015,7 +2054,7 @@ fn extract_target_path_rs(
                         for k in ["path", "Path", "file_path", "TargetFile", "target_file"] {
                             if let Some(v) = ef.get(k) {
                                 if !v.is_empty() {
-                                    return v.clone();
+                                    paths.push(v.clone());
                                 }
                             }
                         }
@@ -2024,18 +2063,20 @@ fn extract_target_path_rs(
             }
         }
     }
-    if let Some(cmd0) = cmds.first() {
-        let cp = extract_leading_abs_path_from_cmd_rs(cmd0);
-        if !cp.is_empty() {
-            return cp;
+    for cmd in cmds {
+        paths.extend(extract_all_paths_from_cmd_rs(cmd));
+    }
+    if paths.is_empty() {
+        if let Some(cwd) = args
+            .get("cwd")
+            .filter(|s| !s.is_empty())
+            .or_else(|| args.get("Cwd").filter(|s| !s.is_empty()))
+            .or_else(|| payload.get("cwd").filter(|s| !s.is_empty()))
+        {
+            paths.push(cwd.clone());
         }
     }
-    args.get("cwd")
-        .filter(|s| !s.is_empty())
-        .or_else(|| args.get("Cwd").filter(|s| !s.is_empty()))
-        .or_else(|| payload.get("cwd").filter(|s| !s.is_empty()))
-        .cloned()
-        .unwrap_or_default()
+    paths
 }
 
 fn has_real_output_redirect_rs(first_line: &str) -> bool {
@@ -2350,6 +2391,80 @@ pub(crate) fn canonical_skeleton_rs(
         {
             cmd_network = true;
         }
+
+        if cmds.len() > 1 {
+            non_promotable = true;
+            for extra_raw in &cmds[1..] {
+                let extra_cmd = extra_raw.trim();
+                if extra_cmd.is_empty() {
+                    continue;
+                }
+                let (extra_unfolded, _, _, _) = unfold_and_scan_shell_rs(extra_cmd);
+                let extra_first_line = extra_unfolded.split('\n').next().unwrap_or("");
+                let e_toks = shlex_split_safe_rs(extra_first_line);
+                let mut e_idx = 0usize;
+                while e_idx < e_toks.len()
+                    && (is_env_assignment_rs(&e_toks[e_idx])
+                        || matches!(e_toks[e_idx].as_str(), "env" | "command" | "nice"))
+                {
+                    e_idx += 1;
+                }
+                let e_base = if e_idx < e_toks.len() {
+                    py_basename(&e_toks[e_idx])
+                } else {
+                    ""
+                };
+                let e_rest: &[String] = if e_idx < e_toks.len() {
+                    &e_toks[e_idx + 1..]
+                } else {
+                    &[]
+                };
+                let mut e_subcmd = "";
+                for etok in e_rest {
+                    if matches!(etok.as_str(), "&&" | "||" | ";" | "|" | "<<" | "<<<")
+                        || etok.starts_with("<<")
+                    {
+                        break;
+                    }
+                    if !etok.starts_with('-') {
+                        if subcmd_bins.contains(&e_base)
+                            && !etok.is_empty()
+                            && etok.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+                            && etok.chars().any(|c| c.is_alphanumeric())
+                        {
+                            e_subcmd = etok.as_str();
+                            break;
+                        }
+                    }
+                }
+                if matches!(
+                    e_base,
+                    "rm" | "mv" | "cp" | "mkdir" | "touch" | "tee" | "sed" | "chmod" | "chown"
+                ) || has_real_output_redirect_rs(extra_first_line)
+                {
+                    cmd_mutates = true;
+                } else if e_base == "git"
+                    && matches!(
+                        e_subcmd,
+                        "commit" | "checkout" | "switch" | "merge" | "rebase" | "cherry-pick" | "worktree" | "reset" | "add"
+                    )
+                {
+                    cmd_mutates = true;
+                }
+                if matches!(
+                    e_base,
+                    "curl" | "wget" | "ssh" | "scp" | "rsync" | "gh" | "nc" | "ncat" | "socat" | "telnet" | "ftp"
+                ) {
+                    cmd_network = true;
+                } else if e_base == "git" && matches!(e_subcmd, "push" | "pull" | "fetch" | "clone") {
+                    cmd_network = true;
+                } else if matches!(e_base, "npm" | "pip" | "pip3" | "cargo")
+                    && matches!(e_subcmd, "install" | "add" | "publish" | "update")
+                {
+                    cmd_network = true;
+                }
+            }
+        }
     } else {
         if tool_name == "call_mcp_tool" {
             let srv = args
@@ -2428,13 +2543,9 @@ pub(crate) fn canonical_skeleton_rs(
         .or_else(|| payload.get("cwd").filter(|s| !s.is_empty()))
         .map(|s| s.as_str())
         .unwrap_or("");
-    let mut target_path = extract_target_path_rs(args, payload, cmds);
-    if !target_path.is_empty() && !cwd_str.is_empty() && !target_path.starts_with('/') {
-        target_path = posix_normpath(&format!("{}/{}", cwd_str.trim_end_matches('/'), target_path));
-    } else if target_path.is_empty() {
-        target_path = cwd_str.to_string();
-    }
-    let scope_root_class = classify_scope_root_rs(&target_path, cwd_str, tool_name).to_string();
+    let paths = extract_target_paths_rs(args, payload, cmds);
+    let (scope_root_class_str, target_path) = strictest_scope_root_rs(&paths, cwd_str, tool_name);
+    let scope_root_class = scope_root_class_str.to_string();
 
     let mut mutates_disk = cmd_mutates || XP_MUTATING_TOOLS.contains(&tool_name) || tool_name.ends_with("_apply_edits");
     let mut touches_network = cmd_network || XP_NETWORK_TOOLS.contains(&tool_name);
@@ -2994,5 +3105,78 @@ mod wedge_a_v23_tests {
             assert!(sk_ms.mutates_disk, "{}", act);
             assert!(sk_ms.non_promotable, "{}", act);
         }
+    }
+
+    #[test]
+    fn test_v25_multi_command_and_multi_path_strictest_scope() {
+        let payload = HashMap::new();
+
+        // Multi-command mutating + strictest scope from cmds[1:]
+        let cmds_mut = vec!["pytest -q /tmp/ok".to_string(), "rm -f /etc/hosts".to_string()];
+        let sk_mut = canonical_skeleton_rs("run_checks", &HashMap::new(), &[], &payload, &cmds_mut);
+        assert!(sk_mut.non_promotable);
+        assert!(sk_mut.mutates_disk);
+        assert!(!sk_mut.touches_network);
+        assert_eq!(sk_mut.exec_basename, "pytest");
+        assert_eq!(sk_mut.scope_root_class, "system_or_external");
+
+        // Multi-command network from cmds[1:]
+        let cmds_net = vec!["pytest -q /tmp/ok".to_string(), "curl https://example.com".to_string()];
+        let sk_net = canonical_skeleton_rs("run_checks", &HashMap::new(), &[], &payload, &cmds_net);
+        assert!(sk_net.non_promotable);
+        assert!(!sk_net.mutates_disk);
+        assert!(sk_net.touches_network);
+        assert_eq!(sk_net.exec_basename, "pytest");
+
+        // Multi-command git commit / git fetch
+        let cmds_gmut = vec!["pytest -q /tmp/ok".to_string(), "git commit -m test".to_string()];
+        let sk_gmut = canonical_skeleton_rs("run_checks", &HashMap::new(), &[], &payload, &cmds_gmut);
+        assert!(sk_gmut.non_promotable);
+        assert!(sk_gmut.mutates_disk);
+
+        let cmds_gnet = vec!["pytest -q /tmp/ok".to_string(), "git fetch origin".to_string()];
+        let sk_gnet = canonical_skeleton_rs("run_checks", &HashMap::new(), &[], &payload, &cmds_gnet);
+        assert!(sk_gnet.non_promotable);
+        assert!(sk_gnet.touches_network);
+
+        // Multi-path apply_edits strictest-scope
+        let mut a_ed_gem = HashMap::new();
+        a_ed_gem.insert(
+            "edits".to_string(),
+            r#"[{"path":"/home/lucas/Desktop/front burner/repos/a/foo.py"},{"path":"~/.gemini/settings.json"}]"#.to_string(),
+        );
+        let sk_ed_gem = canonical_skeleton_rs("apply_edits", &a_ed_gem, &["edits".to_string()], &payload, &[]);
+        assert_eq!(sk_ed_gem.scope_root_class, "gemini_config");
+
+        let mut a_ed_sys = HashMap::new();
+        a_ed_sys.insert(
+            "edits".to_string(),
+            r#"[{"path":"/home/lucas/Desktop/front burner/repos/a/foo.py"},{"path":"/etc/hosts"}]"#.to_string(),
+        );
+        let sk_ed_sys = canonical_skeleton_rs("apply_edits", &a_ed_sys, &["edits".to_string()], &payload, &[]);
+        assert_eq!(sk_ed_sys.scope_root_class, "system_or_external");
+
+        // Multi-path shell args
+        let mut a_sh_sys = HashMap::new();
+        a_sh_sys.insert("CommandLine".to_string(), "cat /tmp/ok /etc/passwd".to_string());
+        let sk_sh_sys = canonical_skeleton_rs(
+            "run_command",
+            &a_sh_sys,
+            &["CommandLine".to_string()],
+            &payload,
+            &["cat /tmp/ok /etc/passwd".to_string()],
+        );
+        assert_eq!(sk_sh_sys.scope_root_class, "system_or_external");
+
+        let mut a_sh_gem = HashMap::new();
+        a_sh_gem.insert("CommandLine".to_string(), "cat /tmp/ok ~/.gemini/settings.json".to_string());
+        let sk_sh_gem = canonical_skeleton_rs(
+            "run_command",
+            &a_sh_gem,
+            &["CommandLine".to_string()],
+            &payload,
+            &["cat /tmp/ok ~/.gemini/settings.json".to_string()],
+        );
+        assert_eq!(sk_sh_gem.scope_root_class, "gemini_config");
     }
 }

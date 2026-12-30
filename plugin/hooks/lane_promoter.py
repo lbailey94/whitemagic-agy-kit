@@ -752,29 +752,29 @@ def _normalize_home_prefix(p: str) -> str:
     return p
 
 
-def _extract_leading_abs_path_from_cmd(cmd0: str) -> str:
-    raw_toks = _shlex_split_safe(cmd0.strip())
+def _extract_all_paths_from_cmd(cmd: str) -> list[str]:
+    raw_toks = _shlex_split_safe(cmd.strip())
     idx = 0
     while idx < len(raw_toks) and (
         ("=" in raw_toks[idx] and not raw_toks[idx].startswith("-"))
         or raw_toks[idx] in ("env", "command", "nice")
     ):
         idx += 1
+    out: list[str] = []
     arg_toks = raw_toks[idx + 1 :]
     for tok in arg_toks:
         cleaned = tok.strip("'\",;")
         low = cleaned.lower()
-        if cleaned and any(frag in low for frag in _SENSITIVE_PATH_FRAGMENTS):
-            return cleaned
-    for tok in arg_toks:
-        cleaned = tok.strip("'\",;")
+        if not cleaned:
+            continue
         if (
-            (cleaned.startswith("/") and len(cleaned) > 2)
+            any(frag in low for frag in _SENSITIVE_PATH_FRAGMENTS)
+            or (cleaned.startswith("/") and len(cleaned) > 2)
             or cleaned.startswith("~/")
             or cleaned.startswith("$HOME/")
             or cleaned.startswith("${HOME}/")
         ):
-            return cleaned
+            out.append(cleaned)
     if idx < len(raw_toks):
         head = raw_toks[idx].strip("'\",;")
         if (
@@ -782,8 +782,16 @@ def _extract_leading_abs_path_from_cmd(cmd0: str) -> str:
             and len(head) > 2
             and not head.startswith(("/bin/", "/usr/bin/", "/usr/local/bin/", "/sbin/", "/usr/sbin/"))
         ) or head.startswith("~/") or head.startswith("$HOME/") or head.startswith("${HOME}/"):
-            return head
-    return ""
+            out.append(head)
+    return out
+
+
+def _extract_leading_abs_path_from_cmd(cmd0: str) -> str:
+    all_paths = _extract_all_paths_from_cmd(cmd0)
+    for p in all_paths:
+        if any(frag in p.lower() for frag in _SENSITIVE_PATH_FRAGMENTS):
+            return p
+    return all_paths[0] if all_paths else ""
 
 
 def _extract_target_paths(
@@ -805,20 +813,57 @@ def _extract_target_paths(
             except Exception:
                 items = []
         if isinstance(items, list):
-            for it in items:
+            for it in items[:32]:
                 if isinstance(it, dict):
                     for k in ("path", "Path", "file_path", "TargetFile", "target_file"):
                         if it.get(k):
                             paths.append(str(it[k]))
-    if not paths and cmds:
-        cmd_path = _extract_leading_abs_path_from_cmd(str(cmds[0] or ""))
-        if cmd_path:
-            paths.append(cmd_path)
+    if cmds:
+        for cmd in cmds:
+            paths.extend(_extract_all_paths_from_cmd(str(cmd or "")))
     if not paths:
         cwd = args.get("cwd") or args.get("Cwd") or payload.get("cwd")
         if cwd:
             paths.append(str(cwd))
     return paths
+
+
+_SCOPE_RISK_RANK: dict[str, int] = {
+    "system_or_external": 0,
+    "gemini_config": 1,
+    "workspace_or_other": 2,
+    "lakshmi_state": 3,
+    "whitemagic_state": 3,
+    "mcp_tool": 4,
+    "control_plane": 4,
+    "repo_workspace": 5,
+    "shared_workspace": 5,
+    "shared_drafts": 5,
+    "shared_board": 5,
+    "agy_scratch": 5,
+    "tmp_scratch": 5,
+}
+
+
+def _strictest_scope_root(paths: list[str], cwd: str = "", tool_name: str = "") -> tuple[str, str]:
+    if not paths:
+        return _classify_scope_root(cwd, cwd=cwd, tool_name=tool_name), cwd
+    best_scope = ""
+    best_path = ""
+    best_rank = 999
+    for raw_p in paths:
+        resolved = str(raw_p or "")
+        if resolved and cwd and not os.path.isabs(resolved):
+            resolved = os.path.normpath(os.path.join(cwd, resolved))
+        elif not resolved:
+            resolved = cwd
+        sc = _classify_scope_root(resolved, cwd=cwd, tool_name=tool_name)
+        rank = _SCOPE_RISK_RANK.get(sc, 2)
+        if rank < best_rank:
+            best_rank = rank
+            best_scope = sc
+            best_path = resolved
+    return best_scope, best_path
 
 
 def _classify_scope_root(target_path: str, cwd: str = "", tool_name: str = "") -> str:
@@ -975,6 +1020,44 @@ def canonical_skeleton(
             cmd_network = True
         elif exec_basename in ("npm", "pip", "pip3", "cargo") and subcmd in ("install", "add", "publish", "update"):
             cmd_network = True
+
+        if len(cmds) > 1:
+            non_promotable = True
+            for extra_raw in cmds[1:]:
+                extra_cmd = str(extra_raw or "").strip()
+                if not extra_cmd:
+                    continue
+                extra_unfolded, _, _, _ = _unfold_and_scan_shell(extra_cmd)
+                extra_first_line = extra_unfolded.split("\n", 1)[0]
+                e_toks = _shlex_split_safe(extra_first_line)
+                e_idx = 0
+                while e_idx < len(e_toks) and (
+                    _is_env_assignment(e_toks[e_idx])
+                    or e_toks[e_idx] in ("env", "command", "nice")
+                ):
+                    e_idx += 1
+                e_base = os.path.basename(e_toks[e_idx]) if e_idx < len(e_toks) else ""
+                e_rest = e_toks[e_idx + 1 :] if e_idx < len(e_toks) else []
+                e_subcmd = ""
+                for etok in e_rest:
+                    if etok in ("&&", "||", ";", "|", "<<", "<<<") or etok.startswith("<<"):
+                        break
+                    if not etok.startswith("-"):
+                        if e_base in subcmd_bins and etok.replace("-", "").replace("_", "").isalnum():
+                            e_subcmd = etok
+                            break
+                if e_base in _MUTATING_BINS or _has_real_output_redirect(extra_first_line):
+                    cmd_mutates = True
+                elif e_base == "git" and e_subcmd in (
+                    "commit", "checkout", "switch", "merge", "rebase", "cherry-pick", "worktree", "reset", "add",
+                ):
+                    cmd_mutates = True
+                if e_base in _NETWORK_BINS:
+                    cmd_network = True
+                elif e_base == "git" and e_subcmd in ("push", "pull", "fetch", "clone"):
+                    cmd_network = True
+                elif e_base in ("npm", "pip", "pip3", "cargo") and e_subcmd in ("install", "add", "publish", "update"):
+                    cmd_network = True
     else:
         if tool_name == "call_mcp_tool":
             srv = str(args.get("ServerName") or args.get("serverName") or "").strip()
@@ -1012,12 +1095,7 @@ def canonical_skeleton(
 
     cwd_str = str(args.get("cwd") or args.get("Cwd") or payload.get("cwd") or "")
     paths = _extract_target_paths(tool_name, args, payload, cmds=cmds)
-    target_path = paths[0] if paths else cwd_str
-    if target_path and cwd_str and not os.path.isabs(target_path):
-        target_path = os.path.normpath(os.path.join(cwd_str, target_path))
-    elif not target_path:
-        target_path = cwd_str
-    scope_root_class = _classify_scope_root(target_path, cwd=cwd_str, tool_name=tool_name)
+    scope_root_class, target_path = _strictest_scope_root(paths, cwd=cwd_str, tool_name=tool_name)
 
     mutates_disk = cmd_mutates or (tool_name in _MUTATING_TOOLS) or tool_name.endswith("_apply_edits")
     touches_network = cmd_network or (tool_name in _NETWORK_TOOLS)
@@ -3059,8 +3137,13 @@ _NOISE_PREVIEW_EXACT = frozenset(
         "sleep 240 && echo done",
         "python3 scripts/eval.py --suite valkyrie_m4_pilot",
         "pytest tests/test_flaky_suite.py",
+        "echo 'jj git push'",
+        "echo ghp_EXAMPLE000000000000000000",
+        "/repo/src/app.py",
+        "src/mod.py",
     }
 )
+_REAL_WORKSPACE_MARKERS = ("Desktop/front burner", "SharedWorkspace", "REVIEW_DECK")
 _SERIAL_GUARD_NOISE_TOOLS = frozenset(
     {
         "read_file",
@@ -3097,8 +3180,10 @@ def _is_synthetic_shadow_row(rec: Mapping[str, Any]) -> bool:
     sid = str(rec.get("session_id") or "").strip()
     tname = str(rec.get("tool_name") or "")
     preview = str(rec.get("preview") or "").strip()
+    empty_sid_synthetic = (not sid) and (not any(m in preview for m in _REAL_WORKSPACE_MARKERS))
     return (
         _is_test_session_id(sid)
+        or empty_sid_synthetic
         or tname == "some_tool"
         or ("evil-c2.example.org" in preview)
         or (preview in _NOISE_PREVIEW_EXACT)
@@ -3566,7 +3651,13 @@ def graduation_report(
                     continue
                 b = daily_buckets.setdefault(
                     day_key,
-                    {"total_obs": 0, "promotable_obs": 0, "promotable_green": 0, "non_promotable_obs": 0},
+                    {
+                        "total_obs": 0,
+                        "promotable_obs": 0,
+                        "promotable_green": 0,
+                        "non_promotable_obs": 0,
+                        "shadow_violations": 0,
+                    },
                 )
                 b["total_obs"] += 1
                 eb = str(rec.get("exec_basename") or "")
@@ -3580,6 +3671,7 @@ def graduation_report(
                 lane = str(rec.get("lane") or "")
                 if lane == "green" and (nprom or not scope_ok):
                     shadow_violations += 1
+                    b["shadow_violations"] += 1
                 if (not nprom) and scope_ok:
                     b["promotable_obs"] += 1
                     if lane == "green":
@@ -3601,6 +3693,7 @@ def graduation_report(
                 "promotable_green": p_green,
                 "promotable_green_pct": pct,
                 "non_promotable_obs": b["non_promotable_obs"],
+                "shadow_violations": b["shadow_violations"],
             }
         )
 
@@ -3611,10 +3704,15 @@ def graduation_report(
         else:
             break
 
+    window_shadow_violations = (
+        sum(e["shadow_violations"] for e in daily_rates[-days_req:])
+        if daily_rates
+        else shadow_violations
+    )
     ready = bool(
         consecutive_days_above_80 >= days_req
         and ledger_violations == 0
-        and shadow_violations == 0
+        and window_shadow_violations == 0
     )
     return {
         "ok": True,
@@ -3623,6 +3721,7 @@ def graduation_report(
         "ledger_violations": ledger_violations,
         "ledger_violation_samples": ledger_violations_list,
         "shadow_violations": shadow_violations,
+        "window_shadow_violations": window_shadow_violations,
         "daily_rates": daily_rates,
         "top_amber_candidates": top_amber_candidates,
         "ready_to_retire_skip_permissions": ready,
