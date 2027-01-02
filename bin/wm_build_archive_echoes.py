@@ -35,7 +35,7 @@ EMBED_DIM = 384
 # Birth-time policy filters (case-insensitive)
 _POLICY_PATTERNS: Dict[str, re.Pattern[str]] = {
     "ZERO_EA": re.compile(
-        r"\b(?:corrigibility\s*r2|lightcone\s+commons|lesswrong|less\s+wrong|"
+        r"\b(?:corrigibility\w*|lightcone\w*|lesswrong|less\s+wrong|"
         r"effective\s+altruism|rationalist\w*)\b",
         re.IGNORECASE,
     ),
