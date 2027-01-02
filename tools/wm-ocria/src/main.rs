@@ -5,6 +5,8 @@
 //! Python site-packages, or system paths). Eliminates Python PIL + BFS post-processing (~240x faster
 //! connected-component labeling) while preserving 100% JSON protocol parity with `cua-ocr-helper.py`.
 
+mod airlock;
+
 use base64::Engine as _;
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView, GrayImage, RgbImage};
@@ -691,6 +693,8 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut model_dir = default_model_dir();
     let mut worker = false;
+    let mut airlock_mode = false;
+    let mut dom_text: Option<String> = None;
     let mut find = String::new();
     let mut long_side: u32 = 960;
     let mut threads: usize = 4;
@@ -700,6 +704,11 @@ fn main() {
     while i < args.len() {
         match args[i].as_str() {
             "--worker" => worker = true,
+            "--airlock" => airlock_mode = true,
+            "--dom-text" if i + 1 < args.len() => {
+                dom_text = Some(args[i + 1].clone());
+                i += 1;
+            }
             "--model-dir" if i + 1 < args.len() => {
                 model_dir = PathBuf::from(&args[i + 1]);
                 i += 1;
@@ -718,7 +727,7 @@ fn main() {
             }
             "--json" => {}
             "-h" | "--help" => {
-                println!("Usage: wm-ocria [--worker] [--model-dir DIR] [--find TEXT] [--long-side 960] [--threads 4] [image.png]");
+                println!("Usage: wm-ocria [--worker] [--airlock [--dom-text TEXT]] [--model-dir DIR] [--find TEXT] [--long-side 960] [--threads 4] [image.png]");
                 return;
             }
             s if !s.starts_with('-') && image_path.is_none() => {
@@ -738,9 +747,44 @@ fn main() {
     }
 
     let Some(img_p) = image_path else {
-        eprintln!("Usage: wm-ocria [--worker] [--model-dir DIR] [--find TEXT] <image.png>");
+        eprintln!("Usage: wm-ocria [--worker] [--airlock [--dom-text TEXT]] [--model-dir DIR] [--find TEXT] <image.png>");
         std::process::exit(2);
     };
+
+    if airlock_mode {
+        let img = match image::open(&img_p) {
+            Ok(im) => im,
+            Err(e) => {
+                let fallback = airlock::canonicalize_image(
+                    &DynamicImage::new_rgb8(1, 1),
+                    airlock::MAX_CANONICAL_LONG_SIDE,
+                );
+                let err_msg = format!("open {img_p}: {e}");
+                let verdict = airlock::evaluate_airlock(
+                    &fallback,
+                    airlock::AirlockInput {
+                        ocr_error: Some(&err_msg),
+                        ..Default::default()
+                    },
+                );
+                println!("{}", serde_json::to_string_pretty(&verdict).unwrap());
+                std::process::exit(1);
+            }
+        };
+        let canon = airlock::canonicalize_image(&img, long_side.min(airlock::MAX_CANONICAL_LONG_SIDE));
+        let verdict = airlock::evaluate_airlock(
+            &canon,
+            airlock::AirlockInput {
+                dom_text: dom_text.as_deref(),
+                ..Default::default()
+            },
+        );
+        println!("{}", serde_json::to_string_pretty(&verdict).unwrap());
+        if verdict.blocked {
+            std::process::exit(3);
+        }
+        return;
+    }
 
     let mut engine = match OcriaEngine::load(&model_dir, threads) {
         Ok(e) => e,
