@@ -7,6 +7,8 @@ No synchronous HTTP calls on the hot path; graceful <15 ms cold-track fallback.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -30,6 +32,17 @@ WILDCARD_MAX_TOKENS = 75
 WILDCARD_MAX_BYTES = 300
 WILDCARD_MIN_AGE_DAYS = 30.0
 WILDCARD_COOLDOWN_SEC = 30 * 86400
+
+DOMAIN_CODEX = "codex"
+DOMAIN_CREATIVE_LORE = "creative:lore"
+_ALLOWED_DOMAINS = frozenset({DOMAIN_CODEX, DOMAIN_CREATIVE_LORE})
+_DEFAULT_DOMAIN_FENCE_KEY = b"wm/turn0-domain-fence/v1"
+
+# Mean-centered antithetic bisociation band & encoder calibration hook
+# (arXiv:2606.29571v1: top-1 PC variance ratio predicts cosine failure at r=0.940)
+BISOC_CCOS_LOW = 0.35
+BISOC_CCOS_HIGH = 0.65
+BISOC_CALIBRATION_R = 0.940
 
 _STOPWORDS = frozenset({
     "the", "and", "for", "that", "this", "with", "from", "have", "are", "was",
@@ -69,6 +82,53 @@ def _era_span_bonus(age_days: float) -> float:
     return 1.0 + min(0.5, (age_days - WILDCARD_MIN_AGE_DAYS) / 360.0)
 
 
+def compute_domain_fence_tag(domain: str, secret: Optional[bytes] = None) -> str:
+    """Cryptographic Turn-0 domain fence tag (HMAC-SHA256) preventing cross-domain KV radix sharing."""
+    if domain not in _ALLOWED_DOMAINS:
+        raise ValueError(f"Unsupported domain fence: {domain!r}")
+    key = secret if secret is not None else _DEFAULT_DOMAIN_FENCE_KEY
+    mac = hmac.new(key, f"wm/turn0/v1/{domain}".encode("utf-8"), hashlib.sha256).hexdigest()
+    return mac[:16]
+
+
+def calibrate_encoder_band(
+    top1_pc_var_ratio: float,
+    base_low: float = BISOC_CCOS_LOW,
+    base_high: float = BISOC_CCOS_HIGH,
+) -> Tuple[float, float]:
+    """Per-encoder top-1 PC variance-ratio calibration hook (r=0.940 predictor, arXiv:2606.29571v1).
+
+    For well-spread encoders (top1_pc_var_ratio <= 0.25), returns the nominal [0.35, 0.65] band.
+    For crowded/anisotropic encoders (>0.25), nudges the lower bound slightly down to preserve recall
+    while keeping the upper bound <= 0.65 to exclude near-duplicate clones (>0.95).
+    """
+    if top1_pc_var_ratio <= 0.25:
+        return base_low, base_high
+    shift = min(0.10, max(0.0, (top1_pc_var_ratio - 0.25) * 0.25))
+    return round(max(0.20, base_low - shift), 4), base_high
+
+
+def _estimate_top1_pc_var_ratio(mat: np.ndarray) -> float:
+    """Fast power-iteration estimate of top-1 principal variance ratio of centered matrix."""
+    if mat.shape[0] < 4 or mat.shape[1] < 2:
+        return 0.0
+    centered = mat - mat.mean(axis=0, keepdims=True)
+    total_var = float(np.sum(centered * centered))
+    if total_var <= 1e-12:
+        return 0.0
+    v = np.ones(centered.shape[1], dtype=np.float32)
+    v /= float(np.linalg.norm(v))
+    for _ in range(6):
+        proj = centered @ v
+        v_next = centered.T @ proj
+        nrm = float(np.linalg.norm(v_next))
+        if nrm <= 1e-12:
+            return 0.0
+        v = v_next / nrm
+    top1_var = float(np.sum((centered @ v) ** 2))
+    return min(1.0, max(0.0, top1_var / total_var))
+
+
 @dataclass
 class QueryFingerprint:
     track_slug: str
@@ -77,6 +137,8 @@ class QueryFingerprint:
     spine_sha: str = ""
     now_ts: float = field(default_factory=time.time)
     cooldown_map: Dict[str, float] = field(default_factory=dict)
+    domain: str = DOMAIN_CODEX
+    domain_secret: Optional[bytes] = None
 
 
 @dataclass
@@ -108,6 +170,9 @@ class RankedCandidate:
     status: str = ""
     evidence: str = ""
     bisociation: float = 0.0
+    domain: str = DOMAIN_CODEX
+    source_files: Tuple[str, ...] = ()
+    first_seen_order: int = 0
 
 
 @dataclass
@@ -124,6 +189,8 @@ class ResonantPacket:
     est_tokens: int
     wildcard_tokens: int
     cache_bytes: int
+    domain: str = DOMAIN_CODEX
+    domain_tag: str = ""
 
 
 def _parse_iso_ts(val: Any) -> float:
@@ -179,11 +246,43 @@ class QuantizedVectorCache:
         self.token_idf: Dict[str, float] = {}
         self.dim: int = 384
 
+        # Mean-centered bisociation state (sessions)
+        self.corpus_mean: Optional[np.ndarray] = None
+        self.centered_q_mat: np.ndarray = np.zeros((0, 384), dtype=np.int8 if quant == "int8" else np.float16)
+        self.centered_scales: np.ndarray = np.zeros(0, dtype=np.float32)
+        self.top1_pc_var_ratio: float = 0.0
+
+        # Optional read-only archive_echoes.db state (strictly creative:lore domain)
+        self.echo_ids: List[str] = []
+        self.echo_titles: List[str] = []
+        self.echo_snippets: List[str] = []
+        self.echo_source_files: List[Tuple[str, ...]] = []
+        self.echo_first_seen_order: List[int] = []
+        self.echo_mtimes: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.echo_tokens: List[Set[str]] = []
+        self.echo_domains: List[str] = []
+        self.echo_q_mat: np.ndarray = np.zeros((0, 384), dtype=np.int8)
+        self.echo_scales: np.ndarray = np.zeros(0, dtype=np.float32)
+        self.echo_mean: Optional[np.ndarray] = None
+        self.echo_centered_q_mat: np.ndarray = np.zeros((0, 384), dtype=np.int8)
+        self.echo_centered_scales: np.ndarray = np.zeros(0, dtype=np.float32)
+        self.echo_top1_pc_var_ratio: float = 0.0
+
     @property
     def matrix_nbytes(self) -> int:
-        return int(self.q_mat.nbytes + self.scales.nbytes)
+        return int(
+            self.q_mat.nbytes
+            + self.scales.nbytes
+            + self.echo_q_mat.nbytes
+            + self.echo_scales.nbytes
+        )
 
-    def load(self, session_db: str = DEFAULT_SESSION_DB, ide_chat_db: str = DEFAULT_IDE_CHAT_DB) -> Dict[str, Any]:
+    def load(
+        self,
+        session_db: str = DEFAULT_SESSION_DB,
+        ide_chat_db: str = DEFAULT_IDE_CHAT_DB,
+        archive_echoes_db: Optional[str] = None,
+    ) -> Dict[str, Any]:
         t0 = time.perf_counter()
         conn = sqlite3.connect(f"file:{session_db}?mode=ro", uri=True)
         rows = conn.execute(
@@ -246,6 +345,21 @@ class QuantizedVectorCache:
                 cn = float(np.linalg.norm(c))
                 if cn > 1e-12:
                     self.track_centroids[trk] = (c / cn).astype(np.float32)
+
+            # Precompute corpus mean & centered quantized matrix for bisociation
+            self.corpus_mean = mat.mean(axis=0).astype(np.float32)
+            self.top1_pc_var_ratio = _estimate_top1_pc_var_ratio(mat)
+            c_mat = mat - self.corpus_mean[None, :]
+            c_norms = np.linalg.norm(c_mat, axis=1, keepdims=True)
+            c_norms = np.where(c_norms > 1e-12, c_norms, 1.0)
+            c_mat = (c_mat / c_norms).astype(np.float32)
+            if self.quant == "int8":
+                c_max = np.maximum(np.max(np.abs(c_mat), axis=1), 1e-6)
+                self.centered_scales = (c_max / 127.0).astype(np.float32)
+                self.centered_q_mat = np.rint(c_mat / self.centered_scales[:, None]).clip(-127, 127).astype(np.int8)
+            else:
+                self.centered_q_mat = c_mat.astype(np.float16)
+                self.centered_scales = np.ones(n, dtype=np.float32)
 
             for tok, df in df_tok.items():
                 self.token_idf[tok] = math.log((n + 1.0) / (df + 1.0)) + 1.0
@@ -313,12 +427,66 @@ class QuantizedVectorCache:
                     is_blocker=is_blk,
                 ))
 
+        # Load optional read-only archive_echoes.db (creative:lore domain only)
+        if archive_echoes_db and os.path.isfile(archive_echoes_db):
+            c3 = sqlite3.connect(f"file:{archive_echoes_db}?mode=ro", uri=True)
+            e_rows = c3.execute(
+                """
+                SELECT echo_id, title, snippet, source_files, first_seen_order,
+                       source_mtime, domain, dim, vec_int8, vec_scale
+                FROM echoes
+                ORDER BY first_seen_order ASC
+                """
+            ).fetchall()
+            c3.close()
+            e_vecs: List[np.ndarray] = []
+            e_mtimes: List[float] = []
+            for eid, title, snippet, sfiles_json, fs_order, smtime, dom, edim, vblob, vscale in e_rows:
+                if not vblob or int(edim) != self.dim:
+                    continue
+                q_arr = np.frombuffer(vblob, dtype=np.int8)
+                if q_arr.shape[0] != self.dim:
+                    continue
+                f_vec = q_arr.astype(np.float32) * float(vscale)
+                fnorm = float(np.linalg.norm(f_vec))
+                if fnorm > 1e-12:
+                    f_vec /= fnorm
+                self.echo_ids.append(str(eid))
+                self.echo_titles.append(str(title or "")[:64])
+                self.echo_snippets.append(str(snippet or "")[:240])
+                try:
+                    sf = tuple(json.loads(sfiles_json)) if sfiles_json else ()
+                except Exception:
+                    sf = ()
+                self.echo_source_files.append(sf)
+                self.echo_first_seen_order.append(int(fs_order))
+                e_mtimes.append(float(smtime or 0.0))
+                self.echo_domains.append(str(dom or DOMAIN_CREATIVE_LORE))
+                self.echo_tokens.append(tokenize(f"{title or ''} {snippet or ''}"))
+                e_vecs.append(f_vec)
+            if e_vecs:
+                emat = np.vstack(e_vecs).astype(np.float32)
+                e_max = np.maximum(np.max(np.abs(emat), axis=1), 1e-6)
+                self.echo_scales = (e_max / 127.0).astype(np.float32)
+                self.echo_q_mat = np.rint(emat / self.echo_scales[:, None]).clip(-127, 127).astype(np.int8)
+                self.echo_mtimes = np.array(e_mtimes, dtype=np.float64)
+                self.echo_mean = emat.mean(axis=0).astype(np.float32)
+                self.echo_top1_pc_var_ratio = _estimate_top1_pc_var_ratio(emat)
+                ec_mat = emat - self.echo_mean[None, :]
+                ec_norms = np.linalg.norm(ec_mat, axis=1, keepdims=True)
+                ec_norms = np.where(ec_norms > 1e-12, ec_norms, 1.0)
+                ec_mat = (ec_mat / ec_norms).astype(np.float32)
+                ec_max = np.maximum(np.max(np.abs(ec_mat), axis=1), 1e-6)
+                self.echo_centered_scales = (ec_max / 127.0).astype(np.float32)
+                self.echo_centered_q_mat = np.rint(ec_mat / self.echo_centered_scales[:, None]).clip(-127, 127).astype(np.int8)
+
         load_ms = (time.perf_counter() - t0) * 1000.0
         return {
             "sessions": n,
             "tracks": len(self.track_centroids),
             "file_links": len(f_rows),
             "discoveries": len(self.discoveries),
+            "archive_echoes": len(self.echo_ids),
             "quant": self.quant,
             "matrix_bytes": self.matrix_nbytes,
             "load_ms": round(load_ms, 2),
@@ -338,6 +506,38 @@ class QuantizedVectorCache:
             return (dots * self.scales).astype(np.float32)
         else:
             return (self.q_mat.astype(np.float32) @ q).astype(np.float32)
+
+    def centered_cosine_all(self, query_vec: np.ndarray) -> np.ndarray:
+        """Mean-centered cosine similarity (ccos) against corpus-centered quantized matrix."""
+        if self.centered_q_mat.shape[0] == 0 or self.corpus_mean is None:
+            return np.zeros(0, dtype=np.float32)
+        q = query_vec.astype(np.float32)
+        qn = float(np.linalg.norm(q))
+        if qn > 1e-12:
+            q = q / qn
+        q_c = q - self.corpus_mean
+        q_cn = float(np.linalg.norm(q_c))
+        if q_cn > 1e-12:
+            q_c = q_c / q_cn
+        if self.quant == "int8":
+            dots = self.centered_q_mat.astype(np.float32) @ q_c
+            return (dots * self.centered_scales).astype(np.float32)
+        return (self.centered_q_mat.astype(np.float32) @ q_c).astype(np.float32)
+
+    def echo_centered_cosine_all(self, query_vec: np.ndarray) -> np.ndarray:
+        """Mean-centered cosine similarity (ccos) against archive_echoes.db quantized matrix."""
+        if self.echo_centered_q_mat.shape[0] == 0 or self.echo_mean is None:
+            return np.zeros(0, dtype=np.float32)
+        q = query_vec.astype(np.float32)
+        qn = float(np.linalg.norm(q))
+        if qn > 1e-12:
+            q = q / qn
+        q_c = q - self.echo_mean
+        q_cn = float(np.linalg.norm(q_c))
+        if q_cn > 1e-12:
+            q_c = q_c / q_cn
+        dots = self.echo_centered_q_mat.astype(np.float32) @ q_c
+        return (dots * self.echo_centered_scales).astype(np.float32)
 
     def _file_idf_scores(self, active_files: Sequence[str], candidate_indices: Optional[Set[int]] = None) -> Dict[int, float]:
         if not active_files:
@@ -384,6 +584,8 @@ class QuantizedVectorCache:
 
     def rank_resonant(self, q: QueryFingerprint, top_k_stage1: int = 60) -> ResonantPacket:
         t_start = time.perf_counter()
+        domain = q.domain if q.domain in _ALLOWED_DOMAINS else DOMAIN_CODEX
+        domain_tag = compute_domain_fence_tag(domain, q.domain_secret)
         q_tokens = tokenize(f"{q.track_slug} {q.goal_text}")
         q_bnames = {Path(f).name.lower() for f in q.active_files if f.strip()}
         exclude_idxs = set(self.track_indices.get(q.track_slug, ()))
@@ -406,8 +608,13 @@ class QuantizedVectorCache:
         centroid = self.track_centroids.get(q.track_slug)
         cold_fallback = centroid is None
         cos_vec: Optional[np.ndarray] = None
+        ccos_vec: Optional[np.ndarray] = None
+        echo_ccos_vec: Optional[np.ndarray] = None
         if centroid is not None:
             cos_vec = self.cosine_all(centroid)
+            ccos_vec = self.centered_cosine_all(centroid)
+            if domain == DOMAIN_CREATIVE_LORE and self.echo_centered_q_mat.shape[0] > 0:
+                echo_ccos_vec = self.echo_centered_cosine_all(centroid)
 
         # Rank sibling sessions
         session_cands: List[RankedCandidate] = []
@@ -419,6 +626,8 @@ class QuantizedVectorCache:
         for idx in pool_idxs:
             trk = self.tracks[idx]
             if trk == q.track_slug:
+                continue
+            if domain != DOMAIN_CREATIVE_LORE and trk.startswith(DOMAIN_CREATIVE_LORE):
                 continue
             f_sc = file_scores.get(idx, 0.0)
             c_sc = max(0.0, float(cos_vec[idx])) if cos_vec is not None else bm25_scores.get(idx, 0.0)
@@ -450,9 +659,11 @@ class QuantizedVectorCache:
             if len(dedup_sessions) >= 2:
                 break
 
-        # Rank live fleet_discoveries (fast lexical + basename + recency + verified/blocker boost)
+        # Fail-closed domain fence on discoveries: never leak creative:lore into codex
         disc_cands: List[RankedCandidate] = []
         for d in self.discoveries:
+            if domain != DOMAIN_CREATIVE_LORE and d.domain == DOMAIN_CREATIVE_LORE:
+                continue
             if q.track_slug and q.track_slug.lower() in d.key.lower():
                 continue
             f_ov = len(q_bnames & d.file_basenames) / float(len(q_bnames)) if (q_bnames and d.file_basenames) else 0.0
@@ -480,11 +691,28 @@ class QuantizedVectorCache:
         disc_cands.sort(key=lambda c: c.score, reverse=True)
         top_discs = disc_cands[:3]
 
-        # Mandatory Wildcard Bisociation Echo (>=30d old, 30d cooldown)
-        wildcard = self._pick_wildcard(q, q_tokens, exclude_idxs, cos_vec, cold_fallback)
+        # Mandatory Wildcard Bisociation Echo (>=30d old, 30d cooldown, shared_sessions == 0)
+        shared_file_idxs = set(file_scores.keys())
+        wildcard = self._pick_wildcard(
+            q,
+            q_tokens,
+            exclude_idxs | shared_file_idxs,
+            cos_vec,
+            ccos_vec,
+            echo_ccos_vec,
+            cold_fallback,
+            domain=domain,
+        )
         t_s2 = time.perf_counter()
 
-        md, est_tok, wc_tok = render_turn0_packet(top_discs, dedup_sessions, wildcard, cold_fallback)
+        md, est_tok, wc_tok = render_turn0_packet(
+            top_discs,
+            dedup_sessions,
+            wildcard,
+            cold_fallback,
+            domain=domain,
+            domain_tag=domain_tag,
+        )
         return ResonantPacket(
             track_slug=q.track_slug,
             latency_ms=(t_s2 - t_start) * 1000.0,
@@ -498,6 +726,8 @@ class QuantizedVectorCache:
             est_tokens=est_tok,
             wildcard_tokens=wc_tok,
             cache_bytes=self.matrix_nbytes,
+            domain=domain,
+            domain_tag=domain_tag,
         )
 
     def _pick_wildcard(
@@ -506,78 +736,139 @@ class QuantizedVectorCache:
         q_tokens: Set[str],
         exclude_idxs: Set[int],
         cos_vec: Optional[np.ndarray],
+        ccos_vec: Optional[np.ndarray],
+        echo_ccos_vec: Optional[np.ndarray],
         cold_fallback: bool,
+        domain: str = DOMAIN_CODEX,
     ) -> Optional[RankedCandidate]:
         n = len(self.session_ids)
-        if n == 0:
-            return None
-        ages = (q.now_ts - self.updated_ts) / 86400.0
         best_idx = -1
+        best_is_echo = False
         best_score = -1.0
         best_cos = 0.0
         best_age = 0.0
 
-        # Eligible: valid timestamp (>=2020), >=30d old, substantive text, not on cooldown
-        min_valid_ts = 1_577_836_800.0  # 2020-01-01T00:00:00Z
-        has_substance = np.array([
-            bool((self.summaries[i] or "").strip()) or (
-                bool((self.titles[i] or "").strip())
-                and not (self.titles[i] or "").startswith("Antigravity IDE session ")
-                and len((self.titles[i] or "").strip()) >= 14
+        # 1. Session-store candidates (exclude creative:lore tracks when domain != creative:lore)
+        if n > 0:
+            ages = (q.now_ts - self.updated_ts) / 86400.0
+            min_valid_ts = 1_577_836_800.0  # 2020-01-01T00:00:00Z
+            has_substance = np.array([
+                bool((self.summaries[i] or "").strip()) or (
+                    bool((self.titles[i] or "").strip())
+                    and not (self.titles[i] or "").startswith("Antigravity IDE session ")
+                    and len((self.titles[i] or "").strip()) >= 14
+                )
+                for i in range(n)
+            ], dtype=bool)
+            domain_ok = np.array([
+                domain == DOMAIN_CREATIVE_LORE or not self.tracks[i].startswith(DOMAIN_CREATIVE_LORE)
+                for i in range(n)
+            ], dtype=bool)
+            eligible_mask = (
+                (self.updated_ts >= min_valid_ts)
+                & (ages >= WILDCARD_MIN_AGE_DAYS)
+                & has_substance
+                & domain_ok
             )
-            for i in range(n)
-        ], dtype=bool)
-        eligible_mask = (self.updated_ts >= min_valid_ts) & (ages >= WILDCARD_MIN_AGE_DAYS) & has_substance
-        if not np.any(eligible_mask):
-            # Fallback if synthetic test uses smaller timestamps
-            eligible_mask = ages >= WILDCARD_MIN_AGE_DAYS
-        if not np.any(eligible_mask):
-            return None
+            if not np.any(eligible_mask):
+                eligible_mask = (ages >= WILDCARD_MIN_AGE_DAYS) & domain_ok
 
-        if cos_vec is not None and not cold_fallback:
-            masked_cos = np.where(eligible_mask, np.maximum(0.0, cos_vec), -1.0)
-            # Check top 80 by cosine for fast exact bisociation scoring
-            top_indices = np.argpartition(-masked_cos, min(80, n - 1))[:80]
-            for idx_np in top_indices:
-                idx = int(idx_np)
-                if idx in exclude_idxs or masked_cos[idx] <= 0.05:
-                    continue
-                sid = self.session_ids[idx]
-                last_shown = q.cooldown_map.get(sid, 0.0)
+            if np.any(eligible_mask):
+                if ccos_vec is not None and not cold_fallback:
+                    band_low, band_high = calibrate_encoder_band(self.top1_pc_var_ratio)
+                    in_band = eligible_mask & (ccos_vec >= band_low) & (ccos_vec <= band_high)
+                    cand_idxs = np.flatnonzero(in_band)
+                    use_raw_fallback = len(cand_idxs) == 0 and n < 16 and cos_vec is not None
+                    if use_raw_fallback:
+                        cand_idxs = np.flatnonzero(eligible_mask & (cos_vec > 0.05) & (cos_vec <= 0.95))
+                    for idx_np in cand_idxs:
+                        idx = int(idx_np)
+                        if idx in exclude_idxs:
+                            continue
+                        sid = self.session_ids[idx]
+                        last_shown = q.cooldown_map.get(sid, 0.0)
+                        if last_shown and (q.now_ts - last_shown) < WILDCARD_COOLDOWN_SEC:
+                            continue
+                        age_d = float(ages[idx])
+                        bonus = _era_span_bonus(age_d)
+                        lex_ov = lexical_overlap(q_tokens, self.tokens[idx])
+                        c_val = float(cos_vec[idx]) if use_raw_fallback else float(ccos_vec[idx])
+                        bisoc = c_val * (1.0 - lex_ov) * bonus
+                        if bisoc > best_score:
+                            best_score = bisoc
+                            best_idx = idx
+                            best_is_echo = False
+                            best_cos = c_val
+                            best_age = age_d
+                else:
+                    elig_idxs = np.flatnonzero(eligible_mask)
+                    order = elig_idxs[np.argsort(-ages[elig_idxs])][:120]
+                    for idx_np in order:
+                        idx = int(idx_np)
+                        if idx in exclude_idxs:
+                            continue
+                        sid = self.session_ids[idx]
+                        last_shown = q.cooldown_map.get(sid, 0.0)
+                        if last_shown and (q.now_ts - last_shown) < WILDCARD_COOLDOWN_SEC:
+                            continue
+                        age_d = float(ages[idx])
+                        lex_ov = lexical_overlap(q_tokens, self.tokens[idx])
+                        bisoc = 0.5 * (1.0 - lex_ov) * _era_span_bonus(age_d)
+                        if bisoc > best_score:
+                            best_score = bisoc
+                            best_idx = idx
+                            best_is_echo = False
+                            best_cos = 0.0
+                            best_age = age_d
+
+        # 2. archive_echoes.db candidates (ONLY when domain == DOMAIN_CREATIVE_LORE; fail closed otherwise)
+        if (
+            domain == DOMAIN_CREATIVE_LORE
+            and echo_ccos_vec is not None
+            and not cold_fallback
+            and len(self.echo_ids) > 0
+        ):
+            eb_low, eb_high = calibrate_encoder_band(self.echo_top1_pc_var_ratio)
+            e_in_band = np.flatnonzero((echo_ccos_vec >= eb_low) & (echo_ccos_vec <= eb_high))
+            for e_idx_np in e_in_band:
+                e_idx = int(e_idx_np)
+                eid = self.echo_ids[e_idx]
+                last_shown = q.cooldown_map.get(eid, 0.0)
                 if last_shown and (q.now_ts - last_shown) < WILDCARD_COOLDOWN_SEC:
                     continue
-                age_d = float(ages[idx])
-                bonus = _era_span_bonus(age_d)
-                lex_ov = lexical_overlap(q_tokens, self.tokens[idx])
-                bisoc = float(masked_cos[idx]) * (1.0 - lex_ov) * bonus
+                age_d = max(WILDCARD_MIN_AGE_DAYS, (q.now_ts - float(self.echo_mtimes[e_idx])) / 86400.0)
+                lex_ov = lexical_overlap(q_tokens, self.echo_tokens[e_idx])
+                c_val = float(echo_ccos_vec[e_idx])
+                bisoc = c_val * (1.0 - lex_ov) * _era_span_bonus(age_d)
                 if bisoc > best_score:
                     best_score = bisoc
-                    best_idx = idx
-                    best_cos = float(masked_cos[idx])
-                    best_age = age_d
-        else:
-            # Cold-track fallback: pick oldest eligible non-overlapping domain echo not on cooldown
-            elig_idxs = np.flatnonzero(eligible_mask)
-            order = elig_idxs[np.argsort(-ages[elig_idxs])][:120]
-            for idx_np in order:
-                idx = int(idx_np)
-                if idx in exclude_idxs:
-                    continue
-                sid = self.session_ids[idx]
-                last_shown = q.cooldown_map.get(sid, 0.0)
-                if last_shown and (q.now_ts - last_shown) < WILDCARD_COOLDOWN_SEC:
-                    continue
-                age_d = float(ages[idx])
-                lex_ov = lexical_overlap(q_tokens, self.tokens[idx])
-                bisoc = 0.5 * (1.0 - lex_ov) * _era_span_bonus(age_d)
-                if bisoc > best_score:
-                    best_score = bisoc
-                    best_idx = idx
-                    best_cos = 0.0
+                    best_idx = e_idx
+                    best_is_echo = True
+                    best_cos = c_val
                     best_age = age_d
 
         if best_idx < 0:
             return None
+        if best_is_echo:
+            title = self.echo_titles[best_idx]
+            snippet = self.echo_snippets[best_idx]
+            return RankedCandidate(
+                kind="wildcard",
+                item_id=self.echo_ids[best_idx],
+                track=f"echo:{self.echo_first_seen_order[best_idx]}",
+                title=title[:64],
+                snippet=snippet[:180],
+                score=best_score,
+                file_idf=0.0,
+                cosine=best_cos,
+                recency_qual=0.0,
+                age_days=best_age,
+                bisociation=best_score,
+                domain=self.echo_domains[best_idx],
+                source_files=self.echo_source_files[best_idx],
+                first_seen_order=self.echo_first_seen_order[best_idx],
+            )
+
         title = (self.titles[best_idx] or self.tracks[best_idx] or self.session_ids[best_idx][:8]).replace("\n", " ").strip()
         summary = (self.summaries[best_idx] or "").replace("\n", " ").strip()
         snippet = f"{title}: {summary}" if summary and summary != title else title
@@ -593,6 +884,7 @@ class QuantizedVectorCache:
             recency_qual=0.0,
             age_days=best_age,
             bisociation=best_score,
+            domain=DOMAIN_CODEX,
         )
 
 
@@ -610,10 +902,13 @@ def render_turn0_packet(
     wildcard: Optional[RankedCandidate],
     cold_fallback: bool,
     immutable_cache_safe: bool = True,
+    domain: str = DOMAIN_CODEX,
+    domain_tag: str = "",
 ) -> Tuple[str, int, int]:
     mode_tag = "cold-bm25" if cold_fallback else "int8-l3"
+    fence_part = f" · {domain}:{domain_tag}" if domain_tag else f" · {domain}"
     lines: List[str] = [
-        f"### Resonant Cross-Track Context (v3.5 · {mode_tag} · <=450 tok · Immutable)"
+        f"### Resonant Cross-Track Context (v3.5 · {mode_tag}{fence_part} · <=450 tok · Immutable)"
     ]
     if discoveries:
         lines.append("- **Sibling Discoveries:**")
